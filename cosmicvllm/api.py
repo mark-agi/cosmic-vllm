@@ -1063,8 +1063,26 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
         t0 = time.perf_counter()
 
         if not stream:
-            async with httpx.AsyncClient(timeout=300.0) as client:
-                r = await client.post(url, json=body)
+            try:
+                async with httpx.AsyncClient(timeout=300.0) as client:
+                    r = await client.post(url, json=body)
+            except httpx.HTTPError as e:
+                dt_ms = round((time.perf_counter() - t0) * 1000, 1)
+                gateway_logs.appendleft({
+                    "id": uuid.uuid4().hex[:8],
+                    "ts": time.time(),
+                    "path": "/v1/chat/completions",
+                    "engine": eng_label,
+                    "model": st["served_model_id"],
+                    "status": 502,
+                    "latency_ms": dt_ms,
+                    "completion_tokens": 0,
+                    "stream": False,
+                })
+                return JSONResponse(
+                    status_code=502,
+                    content={"error": {"message": f"推理核心连接中断或未响应: {e}", "type": "backend_error"}},
+                )
             dt_ms = round((time.perf_counter() - t0) * 1000, 1)
             try:
                 resp_json = r.json()
