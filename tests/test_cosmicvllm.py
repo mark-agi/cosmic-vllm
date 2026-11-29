@@ -1,0 +1,676 @@
+import json
+import os
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from unittest import mock
+
+from fastapi.testclient import TestClient
+
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+
+import cosmicvllm
+import cosmicvllm.config as cfg_mod
+from cosmicvllm.api import create_app
+from cosmicvllm.downloads import DownloadManager
+from cosmicvllm.engines.adapters import detect_all_engines, resolve_launch_spec
+from cosmicvllm.plugins import get_addons, get_doctor_report
+from cosmicvllm.tunnel import import_to_local_cosmic_bot, login_cosmicapi_with_password
+
+
+class CosmicVLLMV2Tests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp_unauth = tempfile.TemporaryDirectory()
+        cls.unauth_app = create_app(data_dir=Path(cls._tmp_unauth.name))
+        cls.unauth_client = TestClient(cls.unauth_app)
+
+        cls._tmp_auth = tempfile.TemporaryDirectory()
+        # Seed an authenticated Cosmic account config for full workstation feature tests
+        cfg_file = Path(cls._tmp_auth.name) / "config.json"
+        cfg_file.write_text(
+            json.dumps(
+                {
+                    "cosmic_account": {
+                        "logged_in": True,
+                        "auth_method": "password",
+                        "site": "global",
+                        "account_id": "test-user",
+                        "username": "test-user",
+                        "display_name": "Test User",
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        cls.app = create_app(data_dir=Path(cls._tmp_auth.name))
+        cls.client = TestClient(cls.app)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._tmp_unauth.cleanup()
+        cls._tmp_auth.cleanup()
+
+    def test_mandatory_cosmic_login_gate_blocks_unauthenticated_access(self):
+        # Health & gate-info & HEAD / are accessible for rendering the login gate
+        h = self.unauth_client.get("/api/health")
+        self.assertEqual(h.status_code, 200)
+        self.assertFalse(h.json()["account_logged_in"])
+
+        g = self.unauth_client.get("/api/account/gate-info")
+        self.assertEqual(g.status_code, 200)
+        self.assertFalse(g.json()["logged_in"])
+
+        head_root = self.unauth_client.head("/")
+        self.assertIn(head_root.status_code, (200, 404))  # 200 when dist/renderer built
+
+        # Protected operational endpoints MUST reject unauthenticated requests with 401
+        for path in ("/api/engines", "/api/library", "/api/plugins", "/api/hardware"):
+            resp = self.unauth_client.get(path)
+            self.assertEqual(resp.status_code, 401, f"{path} must require Cosmic login")
+            self.assertEqual(resp.json()["detail"], "COSMIC_AUTH_REQUIRED")
+
+        calc_unauth = self.unauth_client.post("/api/calculator/estimate", json={"gpu_model": "rtx_4090_48g"})
+        self.assertEqual(calc_unauth.status_code, 401)
+
+        # Tunnel status must mask api_key when not logged in
+        tun = self.unauth_client.get("/api/tunnel/status")
+        self.assertEqual(tun.status_code, 200)
+        self.assertEqual(tun.json()["api_key"], "")
+
+        # Bogus API key MUST be rejected (no bypass!)
+        bad_tok = self.unauth_client.post(
+            "/api/account/login-token",
+            json={"site": "global", "username": "attacker", "api_token": "not-a-real-key"},
+        )
+        self.assertEqual(bad_tok.status_code, 400)
+
+        # Unchecked terms MUST be rejected
+        no_terms = self.unauth_client.post(
+            "/api/account/login-password",
+            json={"site": "global", "identifier": "test", "password": "wrong", "terms_accepted": False},
+        )
+        self.assertEqual(no_terms.status_code, 400)
+
+    def test_remote_tunnel_locked_account_and_pin_unlock_flow(self):
+        hdrs = {"x-cosmic-tunnel-prefix": "/vllm-tunnel/deadbeef01"}
+        # Remote browser hitting a bound host without cookie MUST be blocked with REMOTE_UNLOCK_REQUIRED
+        r_block = self.client.get("/api/engines", headers=hdrs)
+        self.assertEqual(r_block.status_code, 401)
+        self.assertEqual(r_block.json()["detail"], "REMOTE_UNLOCK_REQUIRED")
+
+        # Gate-info exposes locked bound account identity safely
+        gi = self.client.get("/api/account/gate-info", headers=hdrs).json()
+        self.assertTrue(gi["is_remote"])
+        self.assertTrue(gi["logged_in"])
+        self.assertFalse(gi["remote_unlocked"])
+        self.assertEqual(gi["bound_account"]["username"], "test-user")
+
+        # Remote browser CANNOT hijack/replace host account via login-password
+        hijack = self.client.post(
+            "/api/account/login-password",
+            headers=hdrs,
+            json={"site": "cn", "identifier": "other-user", "password": "secret", "terms_accepted": True},
+        )
+        self.assertEqual(hijack.status_code, 403)
+
+        # Fetch host's auto-generated 6-digit PIN from local host
+        pin_info = self.client.get("/api/account/dashboard-pin").json()
+        pin = pin_info["pin"]
+        self.assertTrue(pin.isdigit() and 4 <= len(pin) <= 6)
+
+        # Wrong PIN is rejected
+        bad = self.client.post("/api/account/remote-unlock", headers=hdrs, json={"method": "pin", "pin": "000000" if pin != "000000" else "999999"})
+        self.assertEqual(bad.status_code, 400)
+
+        # Correct PIN unlocks remote browser via HttpOnly cookie
+        ok = self.client.post("/api/account/remote-unlock", headers=hdrs, json={"method": "pin", "pin": pin})
+        self.assertEqual(ok.status_code, 200)
+        cookie_val = ok.cookies.get("cvllm_remote_session")
+        self.assertTrue(bool(cookie_val))
+
+        # Subsequent remote request with cookie succeeds!
+        r_ok = self.client.get("/api/engines", headers=hdrs, cookies={"cvllm_remote_session": cookie_val})
+        self.assertEqual(r_ok.status_code, 200)
+
+        # Updating PIN on host immediately invalidates old remote cookie
+        upd = self.client.post("/api/account/dashboard-pin", json={"pin": "246810"})
+        self.assertEqual(upd.status_code, 200)
+        r_revoked = self.client.get("/api/engines", headers=hdrs, cookies={"cvllm_remote_session": cookie_val})
+        self.assertEqual(r_revoked.status_code, 401)
+        self.assertEqual(r_revoked.json()["detail"], "REMOTE_UNLOCK_REQUIRED")
+
+    def test_health_version_and_hardware(self):
+        r = self.client.get("/api/health")
+        self.assertEqual(r.status_code, 200)
+        body = r.json()
+        self.assertTrue(body["ok"])
+        self.assertTrue(body["account_logged_in"])
+        self.assertEqual(body["version"], cosmicvllm.__version__)
+
+        hw = self.client.get("/api/hardware").json()
+        self.assertGreaterEqual(hw["ram"]["total_gib"], 8)
+        self.assertIn("cpu_model", hw)
+        self.assertTrue(bool(hw["cpu_model"]))
+
+    def test_windows_vs_linux_editions_zero_leak(self):
+        win = self.client.get("/api/engines?edition=windows").json()
+        win_ids = {e["id"] for e in win["engines"]}
+        self.assertEqual(win_ids, {"cosmic_turbo", "cosmic_compress", "vllm", "standard"})
+
+        lin = self.client.get("/api/engines?edition=linux").json()
+        lin_ids = {e["id"] for e in lin["engines"]}
+        self.assertEqual(lin_ids, {"cosmic_turbo", "cosmic_compress", "cosmic_universe", "vllm", "standard"})
+
+        for payload in (win, lin):
+            blob = json.dumps(payload, ensure_ascii=False).lower()
+            self.assertNotIn("strata", blob)
+            self.assertNotIn("freetoken", blob)
+            self.assertNotIn("ktransformers", blob)
+
+    def test_plugins_addons_linux_exclusive_gpu_unlock_and_zero_leak(self):
+        win_plg = self.client.get("/api/plugins?edition=windows").json()
+        lin_plg = self.client.get("/api/plugins?edition=linux").json()
+
+        win_addon_ids = {a["id"] for a in win_plg["addons"]}
+        lin_addon_ids = {a["id"] for a in lin_plg["addons"]}
+        self.assertNotIn("gpu_unlock", win_addon_ids)
+        self.assertIn("gpu_unlock", lin_addon_ids)
+        self.assertFalse(win_plg["gpu_unlock"]["platform_supported"])
+        self.assertTrue(lin_plg["gpu_unlock"]["platform_supported"])
+
+        for payload in (win_plg, lin_plg):
+            blob = json.dumps(payload, ensure_ascii=False).lower()
+            self.assertNotIn("strata", blob)
+            self.assertNotIn("freetoken", blob)
+            self.assertNotIn("ktransformers", blob)
+            self.assertNotIn("3080 20g 实测", blob)
+
+    def test_calculator_44_gpus_05b_to_3000b_and_concurrency(self):
+        r = self.client.post(
+            "/api/calculator/estimate",
+            json={
+                "gpu_model": "rtx_4090_48g",
+                "gpu_count": 1,
+                "ram_gb": 128,
+                "pcie_gen": 4,
+                "ram_type": "ddr5",
+                "ram_channels": 4,
+                "ssd_gb": 2000,
+                "hdd_gb": 4000,
+                "quant_level": "q4",
+                "concurrency": 4,
+                "context_k": 16,
+                "linux_gpu_unlock": True,
+                "edition": "linux",
+            },
+        ).json()
+
+        self.assertEqual(len(r["catalog"]["gpus"]), 44)
+        params = [m["params_b"] for m in r["models"]]
+        self.assertEqual(len(params), 19)
+        self.assertEqual(params[0], 0.5)
+        self.assertEqual(params[-1], 3000.0)
+        self.assertEqual(params, sorted(params))
+        m35 = next(m for m in r["models"] if m["id"] == "m-35b-moe")
+        self.assertGreaterEqual(m35["max_concurrency"], 4)
+        self.assertGreater(m35["total_concurrent_tps"], m35["decode_tps"])
+        self.assertNotIn("advice", r)
+        blob = json.dumps(r, ensure_ascii=False).lower()
+        self.assertNotIn("strata", blob)
+        self.assertNotIn("freetoken", blob)
+        self.assertNotIn("ktransformers", blob)
+
+        r_3t = self.client.post(
+            "/api/calculator/estimate",
+            json={
+                "gpu_model": "b200_192g",
+                "gpu_count": 8,
+                "ram_gb": 2048,
+                "pcie_gen": 5,
+                "ram_type": "ddr5",
+                "ram_channels": 12,
+                "ssd_gb": 8000,
+                "hdd_gb": 0,
+                "quant_level": "q4",
+                "concurrency": 8,
+                "context_k": 32,
+                "linux_gpu_unlock": False,
+                "edition": "linux",
+            },
+        ).json()
+        self.assertEqual(r_3t["summary"]["max_deployable_b"], 3000.0)
+
+    def test_tunnel_account_and_triple_hub(self):
+        tun = self.client.get("/api/tunnel/status").json()
+        self.assertIn("tunnel_id", tun)
+        self.assertIn("dashboard_url", tun)
+
+        acc = self.client.get("/api/account/status").json()
+        self.assertTrue(acc["logged_in"])
+
+        feat = self.client.get("/api/hub/featured").json()
+        feat_blob = json.dumps(feat, ensure_ascii=False).lower()
+        self.assertNotIn("3080 20g", feat_blob)
+        self.assertNotIn("strata", feat_blob)
+        self.assertNotIn("freetoken", feat_blob)
+        self.assertNotIn("ktransformers", feat_blob)
+
+        ms = self.client.get("/api/hub/search?source=modelscope&q=Qwen3&page_size=4")
+        self.assertEqual(ms.status_code, 200)
+        self.assertGreaterEqual(len(ms.json()["items"]), 1)
+
+    def test_config_readonly_opt_fallback_and_lmstudio_discovery(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "home"
+            fake_home.mkdir()
+            (fake_home / ".lmstudio" / "models" / "repo").mkdir(parents=True)
+            backends = fake_home / ".lmstudio" / "extensions" / "backends"
+            exe_name = "llama-server.exe" if cfg_mod.IS_WINDOWS else "llama-server"
+            for dname in [
+                "llama.cpp-linux-x86_64-vulkan-avx2-2.56.0",
+                "llama.cpp-linux-x86_64-nvidia-cuda-avx2-2.71.0",
+                "llama.cpp-linux-x86_64-nvidia-cuda-avx2-2.83.0",
+            ]:
+                p = backends / dname
+                p.mkdir(parents=True)
+                (p / exe_name).write_text("bin", encoding="utf-8")
+
+            # Cross-platform TurboQuant venv detection
+            linux_venv = Path(tmp) / "linvenv"
+            (linux_venv / "bin").mkdir(parents=True)
+            lin_py = linux_venv / "bin" / "python3"
+            lin_py.write_text("", encoding="utf-8")
+            (linux_venv / "lib" / "python3.10" / "site-packages" / "multi_turboquant").mkdir(parents=True)
+            self.assertTrue(cfg_mod.has_multi_turboquant(str(lin_py)))
+
+            win_venv = Path(tmp) / "winvenv"
+            (win_venv / "Scripts").mkdir(parents=True)
+            win_py = win_venv / "Scripts" / "python.exe"
+            win_py.write_text("", encoding="utf-8")
+            (win_venv / "Lib" / "site-packages" / "multi_turboquant").mkdir(parents=True)
+            self.assertTrue(cfg_mod.has_multi_turboquant(str(win_py)))
+
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("COSMICVLLM_DATA_DIR", None)
+                with mock.patch.object(Path, "home", return_value=fake_home):
+                    with mock.patch.object(cfg_mod, "__file__", "/opt/CosmicVLLM/resources/backend/cosmicvllm/config.py"):
+                        self.assertEqual(cfg_mod.default_data_dir(), fake_home / ".cosmicvllm")
+                    found_bins = cfg_mod.discover_lmstudio_llama_server()
+                    self.assertTrue(found_bins)
+                    self.assertIn("nvidia-cuda-avx2-2.83.0", found_bins[0])
+
+                    # Upgrade migration: existing config without ~/.lmstudio/models picks it up automatically
+                    cfg_dir = Path(tmp) / "appdata"
+                    cfg_dir.mkdir()
+                    (cfg_dir / "config.json").write_text(json.dumps({"model_dirs": [str(tmp)]}), encoding="utf-8")
+                    store = cfg_mod.ConfigStore(data_dir=cfg_dir)
+                    self.assertIn(str(fake_home / ".lmstudio" / "models"), store.config.model_dirs)
+
+    def test_2fa_flow_token_does_not_raise_unbound_local_is_phone(self):
+        class _DummyResp:
+            status = 200
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def read(self):
+                return json.dumps({
+                    "success": True,
+                    "data": {"user": {"id": "u-1", "username": "mark", "display_name": "Mark"}},
+                }).encode("utf-8")
+
+        with mock.patch("urllib.request.urlopen", return_value=_DummyResp()):
+            res = login_cosmicapi_with_password(
+                site="cn",
+                identifier="mark",
+                password="",
+                terms_accepted=True,
+                totp_code="654321",
+                flow_token="ft-2fa-test",
+            )
+        self.assertTrue(res["logged_in"])
+        self.assertEqual(res["phone"], "")
+
+    def test_linux_doctor_thresholds_and_addons_and_universe_gate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_bin_dir = Path(tmp) / "bin"
+            fake_bin_dir.mkdir(parents=True)
+            fake_llama = fake_bin_dir / ("llama-server.exe" if os.name == "nt" else "llama-server")
+            fake_llama.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+            cfg = cfg_mod.CosmicConfig(llamacpp_bin=str(fake_llama))
+            hw = {
+                "driver_version": "535.309.01",
+                "cuda_version": "12.2",
+                "gpus": [{
+                    "name": "NVIDIA GeForce RTX 3080",
+                    "vram_total_mib": 20480.0,
+                    "pcie_gen": 3,
+                    "pcie_width": 16,
+                    "gpu_unlock_supported": True,
+                    "gpu_unlock_family": "GA102",
+                    "gpu_unlock_status": "Stable",
+                    "pci_device_id": "0x220610DE",
+                }],
+                "ram": {"total_gib": 63.0, "available_gib": 58.0},
+                "disks": [{"mount": "/", "free_gib": 45.0, "total_gib": 234.0}],
+            }
+            doc = get_doctor_report(cfg, hw, edition="linux")
+            self.assertEqual(doc["overall"], "ok")
+
+            with mock.patch("cosmicvllm.config.shutil.which", return_value=None):
+                with mock.patch.object(cfg_mod, "detect_binary", side_effect=lambda k, p, c: str(fake_llama) if k == "COSMIC_LLAMACPP_BIN" else None):
+                    addons = get_addons(cfg, hw, edition="linux")
+                    fa = next(a for a in addons if a["id"] == "flash_attention")
+                    self.assertTrue(fa["installed"])
+                    self.assertEqual(fa["action_label"], "已就绪")
+                    td = next(a for a in addons if a["id"] == "todesk_addon")
+                    self.assertTrue(td["available_on_edition"])
+
+                    # With native CUDA core discovered, all 4 GGUF engines are usable immediately!
+                    engs = detect_all_engines(cfg, edition="linux")
+                    for eid in ("cosmic_turbo", "cosmic_compress", "cosmic_universe", "standard"):
+                        e = next(x for x in engs if x["id"] == eid)
+                        self.assertTrue(e["available"], f"{eid} should be available via native_builtin")
+                        self.assertEqual(e["runtime_tier"], "native_builtin")
+                    vllm_eng = next(x for x in engs if x["id"] == "vllm")
+                    self.assertFalse(vllm_eng["available"])
+                    self.assertEqual(vllm_eng["runtime_tier"], "not_installed")
+
+                # Without any binary at all, no fake 'bundled' status is claimed
+                with mock.patch.object(cfg_mod, "detect_binary", return_value=None):
+                    blank_cfg = cfg_mod.CosmicConfig()
+                    blank_engs = detect_all_engines(blank_cfg, edition="linux")
+                    for eid in ("cosmic_turbo", "cosmic_compress", "cosmic_universe", "standard"):
+                        e = next(x for x in blank_engs if x["id"] == eid)
+                        self.assertFalse(e["available"])
+                        self.assertEqual(e["runtime_tier"], "not_installed")
+
+            if os.name != "nt":
+                with mock.patch("cosmicvllm.engines.adapters.platform.system", return_value="Linux"):
+                    for eid in ("cosmic_turbo", "cosmic_compress", "cosmic_universe", "standard"):
+                        spec = resolve_launch_spec(
+                            model={"name": "Qwen3.6-27B-Q4_K_M", "path": "/tmp/demo.gguf", "format": "gguf", "is_moe": False, "size_gib": 15.4},
+                            cfg=cfg,
+                            port=18089,
+                            engine_override=eid,
+                        )
+                        self.assertEqual(spec.engine_id, eid)
+                        self.assertIn(str(fake_bin_dir), spec.env.get("LD_LIBRARY_PATH", ""))
+
+    def test_sharded_gguf_delete_and_range_fallback_and_safe_502(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mdir = Path(tmp) / "models"
+            mdir.mkdir()
+            s1 = mdir / "Qwen3-Demo-00001-of-00002.gguf"
+            s2 = mdir / "Qwen3-Demo-00002-of-00002.gguf"
+            s1.write_bytes(b"a" * 32)
+            s2.write_bytes(b"b" * 32)
+
+            self.client.patch("/api/config", json={"model_dirs": [str(mdir)]})
+            lib = self.client.get("/api/library").json()
+            self.assertEqual(len(lib["models"]), 1)
+            mid = lib["models"][0]["id"]
+            self.assertEqual(lib["models"][0]["shards"], 2)
+
+            del_res = self.client.delete(f"/api/library/{mid}")
+            self.assertEqual(del_res.status_code, 200)
+            self.assertFalse(s1.exists())
+            self.assertFalse(s2.exists())
+
+            # Test DownloadManager HEAD 405 -> Range 0-0 fallback + non-JSON upstream safe error
+            payload = b"0123456789"
+            class _Handler(BaseHTTPRequestHandler):
+                def log_message(self, *a): return
+                def do_HEAD(self):
+                    self.send_response(405)
+                    self.end_headers()
+                def do_GET(self):
+                    if self.headers.get("Range") == "bytes=0-0":
+                        self.send_response(206)
+                        self.send_header("Content-Range", f"bytes 0-0/{len(payload)}")
+                        self.send_header("Content-Length", "1")
+                        self.end_headers()
+                        self.wfile.write(payload[:1])
+                        return
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                def do_POST(self):
+                    self.send_response(502)
+                    self.send_header("Content-Type", "text/plain")
+                    self.end_headers()
+                    self.wfile.write(b"backend crashed plain text")
+
+            srv = HTTPServer(("127.0.0.1", 0), _Handler)
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                base = f"http://127.0.0.1:{srv.server_address[1]}"
+                dm = DownloadManager(Path(tmp))
+                t = dm.start("github", "org/repo", "test.bin", f"{base}/test.bin", str(mdir))
+                deadline = time.time() + 5.0
+                status = ""
+                while time.time() < deadline:
+                    cur = next(x for x in dm.list_tasks() if x["id"] == t["id"])
+                    status = cur["status"]
+                    if status in ("completed", "failed"):
+                        break
+                    time.sleep(0.05)
+                self.assertEqual(status, "completed")
+                self.assertEqual((mdir / "repo" / "test.bin").read_bytes(), payload)
+
+                # Safe non-JSON error handling on /v1/chat/completions when upstream returns plain text
+                fake_st = {
+                    "status": "ready",
+                    "error": "",
+                    "engine_id": "standard",
+                    "engine_label": "普通模式",
+                    "mode": "balanced",
+                    "backend_url": base,
+                    "supports_anthropic_native": False,
+                    "model": {"name": "demo"},
+                    "served_model_id": "demo",
+                    "options": {},
+                    "started_at": None,
+                    "ready_at": time.time(),
+                    "load_seconds": 1.0,
+                }
+                with mock.patch("cosmicvllm.supervisor.RuntimeSupervisor.status", return_value=fake_st):
+                    chat_res = self.client.post(
+                        "/v1/chat/completions",
+                        json={"model": "demo", "messages": [{"role": "user", "content": "hi"}], "stream": False},
+                    )
+                self.assertEqual(chat_res.status_code, 502)
+                self.assertIn("backend crashed plain text", chat_res.json()["error"]["message"])
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+    def test_v21_calculator_physics_bare_gpu_finetune_gate_and_quick_download(self):
+        # 1. V100 x2 235B MoE DDR4 vs DDR5 (>=40% speed jump)
+        ddr4_res = self.client.post("/api/calculator/estimate", json={
+            "gpu_model": "v100_sxm2_32g", "gpu_count": 2, "ram_gb": 128,
+            "pcie_gen": 3, "ram_type": "ddr4", "ram_channels": 4,
+            "ssd_gb": 1000, "hdd_gb": 0, "quant_level": "q4",
+            "concurrency": 3, "context_k": 16, "linux_gpu_unlock": False, "edition": "linux",
+        }).json()
+        ddr5_res = self.client.post("/api/calculator/estimate", json={
+            "gpu_model": "v100_sxm2_32g", "gpu_count": 2, "ram_gb": 128,
+            "pcie_gen": 3, "ram_type": "ddr5", "ram_channels": 4,
+            "ssd_gb": 1000, "hdd_gb": 0, "quant_level": "q4",
+            "concurrency": 3, "context_k": 16, "linux_gpu_unlock": False, "edition": "linux",
+        }).json()
+        m235_4 = next(m for m in ddr4_res["models"] if m["id"] == "m-235b-moe")
+        m235_5 = next(m for m in ddr5_res["models"] if m["id"] == "m-235b-moe")
+        self.assertGreaterEqual(m235_5["decode_tps"], m235_4["decode_tps"] * 1.40)
+
+        # 2. Context 8K vs 128K measurably changes max_concurrency & decode_tps
+        ctx8 = self.client.post("/api/calculator/estimate", json={
+            "gpu_model": "rtx_3080_20g", "gpu_count": 1, "ram_gb": 63,
+            "pcie_gen": 3, "ram_type": "ddr4", "ram_channels": 4,
+            "quant_level": "q4", "concurrency": 1, "context_k": 8, "linux_gpu_unlock": False, "edition": "linux",
+        }).json()
+        ctx128 = self.client.post("/api/calculator/estimate", json={
+            "gpu_model": "rtx_3080_20g", "gpu_count": 1, "ram_gb": 63,
+            "pcie_gen": 3, "ram_type": "ddr4", "ram_channels": 4,
+            "quant_level": "q4", "concurrency": 1, "context_k": 128, "linux_gpu_unlock": False, "edition": "linux",
+        }).json()
+        m27_8 = next(m for m in ctx8["models"] if m["id"] == "m-27b")
+        m27_128 = next(m for m in ctx128["models"] if m["id"] == "m-27b")
+        self.assertGreater(m27_8["max_concurrency"], m27_128["max_concurrency"] * 4)
+        self.assertGreater(m27_8["decode_tps"], m27_128["decode_tps"])
+
+        # 3. 3080 20G + 63G DDR4 4ch on 125B MoE realistic (10-30 tok/s) & GPU Unlock prefill +38%
+        m125 = next(m for m in ctx8["models"] if m["id"] == "m-125b-moe")
+        self.assertGreaterEqual(m125["decode_tps"], 10.0)
+        self.assertLessEqual(m125["decode_tps"], 30.0)
+
+        ctx8_unlock = self.client.post("/api/calculator/estimate", json={
+            "gpu_model": "rtx_3080_20g", "gpu_count": 1, "ram_gb": 63,
+            "pcie_gen": 3, "ram_type": "ddr4", "ram_channels": 4,
+            "quant_level": "q4", "concurrency": 1, "context_k": 8, "linux_gpu_unlock": True, "edition": "linux",
+        }).json()
+        m27_u = next(m for m in ctx8_unlock["models"] if m["id"] == "m-27b")
+        self.assertGreater(m27_u["prefill_tps"], m27_8["prefill_tps"] * 1.30)
+
+        # 4. Bare-metal lspci NVIDIA detection & check-driver & sudo prompt
+        from cosmicvllm.hardware import detect_bare_nvidia_gpus
+        from cosmicvllm.hub import infer_model_vendor, pick_recommended_file
+        from cosmicvllm.plugins import check_nvidia_driver, install_addon
+        lspci_sample = "03:00.0 VGA compatible controller [0300]: NVIDIA Corporation GA102 [GeForce RTX 3080] [10de:2206] (rev a1)\n"
+        with mock.patch("os.name", "posix"), mock.patch("subprocess.check_output", return_value=lspci_sample):
+            bare = detect_bare_nvidia_gpus()
+            self.assertEqual(len(bare), 1)
+            self.assertEqual(bare[0]["device_hex"], "2206")
+            self.assertTrue(bare[0]["gpu_unlock_supported"])
+
+        drv_chk = check_nvidia_driver({"gpus": [], "bare_gpus": bare, "driver_version": None}, edition="linux")
+        self.assertFalse(drv_chk["driver_installed"])
+        self.assertEqual(len(drv_chk["gpus"]), 1)
+
+        with mock.patch("platform.system", return_value="Linux"), \
+             mock.patch("cosmicvllm.plugins._can_sudo_nopasswd", return_value=False), \
+             mock.patch("cosmicvllm.plugins._can_pkexec_local", return_value=False):
+            need_pwd = install_addon("nvidia_driver", cfg_mod.CosmicConfig(), edition="linux", is_remote=True)
+            self.assertTrue(need_pwd["needs_sudo_password"])
+
+        # 5. Vendor inference, quick file selection & /finetune-ui/ remote gate
+        self.assertEqual(infer_model_vendor("unsloth/Qwen3.6-27B-GGUF"), "qwen")
+        self.assertEqual(infer_model_vendor("deepseek-ai/DeepSeek-R1"), "deepseek")
+        picked = pick_recommended_file([
+            {"name": "model-Q8_0.gguf", "path": "model-Q8_0.gguf", "size_bytes": 18 * 1024**3, "format": "gguf"},
+            {"name": "model-Q4_K_M.gguf", "path": "model-Q4_K_M.gguf", "size_bytes": 10 * 1024**3, "format": "gguf"},
+        ], {"total_vram_gib": 20.0, "ram": {"total_gib": 64.0}})
+        self.assertEqual(picked[0]["name"], "model-Q4_K_M.gguf")
+
+        ft_st = self.client.get("/api/finetune/status")
+        self.assertEqual(ft_st.status_code, 200)
+        self.assertEqual(ft_st.json()["url_path"], "/finetune-ui/")
+
+        remote_block = self.client.get("/finetune-ui/", headers={"x-cosmic-tunnel-prefix": "/vllm-tunnel/deadbeef01"})
+        self.assertEqual(remote_block.status_code, 401)
+
+    def test_finetune_proxy_single_base_external_root_and_manifest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            class _GradioMockHandler(BaseHTTPRequestHandler):
+                def log_message(self, *a): return
+                def do_GET(self):
+                    if self.path == "/manifest.json":
+                        self.send_response(404)
+                        self.end_headers()
+                        return
+                    if self.path == "/config":
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.end_headers()
+                        self.wfile.write(json.dumps({"root": "https://127.0.0.1:0", "version": "5.31.0"}).encode("utf-8"))
+                        return
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.end_headers()
+                    port = self.server.server_address[1]
+                    html = (
+                        f'<html><head><link rel="manifest" href="/manifest.json" />'
+                        f'<script>window.gradio_config={{"root":"https://127.0.0.1:{port}"}};</script></head>'
+                        f'<body><script src="./assets/app.js"></script></body></html>'
+                    )
+                    self.wfile.write(html.encode("utf-8"))
+
+            srv = HTTPServer(("127.0.0.1", 0), _GradioMockHandler)
+            port = srv.server_address[1]
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                mock_ft = {"installed": True, "installing": False, "running": True, "status": "running", "port": port, "url_path": "/finetune-ui/"}
+                with mock.patch("cosmicvllm.finetune.LlamaFactoryManager.status", return_value=mock_ft):
+                    res = self.client.get("/finetune-ui/", headers={"host": "127.0.0.1:1234"})
+                    self.assertEqual(res.status_code, 200)
+                    body = res.text
+                    self.assertIn('<base href="/finetune-ui/" />', body)
+                    self.assertNotIn("/finetune-ui/finetune-ui/", body)
+                    self.assertIn('href="/finetune-ui/manifest.json"', body)
+                    self.assertIn('"root":"http://127.0.0.1:1234/finetune-ui"', body)
+
+                    mf = self.client.get("/finetune-ui/manifest.json")
+                    self.assertEqual(mf.status_code, 200)
+                    self.assertEqual(mf.json()["short_name"], "LLaMA-Factory")
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+    def test_remote_account_endpoints_locked_and_pin_bruteforce_rate_limited(self):
+        hdrs = {
+            "x-cosmic-tunnel-prefix": "/vllm-tunnel/deadbeef01",
+            "x-forwarded-for": "203.0.113.77",
+        }
+        # Unauthenticated remote caller MUST NOT be able to logout, unbind, bind, or start OAuth
+        for path, payload in (
+            ("/api/account/logout", {}),
+            ("/api/account/unbind-channel", {}),
+            ("/api/account/bind-channel", {"channel_name": "evil"}),
+            ("/api/account/oauth/start", {"site": "cn"}),
+        ):
+            r = self.client.post(path, headers=hdrs, json=payload)
+            self.assertEqual(r.status_code, 401, f"{path} must block locked remote caller")
+            self.assertEqual(r.json()["detail"], "REMOTE_UNLOCK_REQUIRED")
+
+        # 5 wrong PIN attempts from same IP must trigger 429 lockout
+        for i in range(4):
+            r_bad = self.client.post("/api/account/remote-unlock", headers=hdrs, json={"method": "pin", "pin": "000001"})
+            self.assertEqual(r_bad.status_code, 400, f"attempt {i + 1} expected 400")
+        r_lock = self.client.post("/api/account/remote-unlock", headers=hdrs, json={"method": "pin", "pin": "000001"})
+        self.assertEqual(r_lock.status_code, 429)
+        r_still_locked = self.client.post("/api/account/remote-unlock", headers=hdrs, json={"method": "pin", "pin": "000001"})
+        self.assertEqual(r_still_locked.status_code, 429)
+
+    def test_import_to_local_cosmic_bot_writes_native_config_instance(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp)
+            with mock.patch.object(Path, "home", return_value=fake_home):
+                res = import_to_local_cosmic_bot(
+                    base_url="http://127.0.0.1:1234/v1",
+                    api_key="sk-cvllm-testkey123456",
+                    models=["Qwen3.6-27B-Q4_K_M"],
+                    active_model="Qwen3.6-27B-Q4_K_M",
+                    tunnel_url="https://cosmicagi.online/vllm-tunnel/abc1234567/v1",
+                    account={"site": "cn", "account_id": "tibomark", "username": "TiboMark"},
+                )
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["config_synced"])
+            cfg_path = fake_home / ".cosmic-bots" / "config.json"
+            self.assertTrue(cfg_path.is_file())
+            cb_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            inst = cb_cfg["instances"]["openai-compat-cosmicvllm-local"]
+            self.assertEqual(inst["driver"], "openai-compat")
+            self.assertEqual(inst["access"], "api")
+            self.assertEqual(inst["config"]["url"], "http://127.0.0.1:1234/v1")
+            self.assertEqual(inst["config"]["key"], "sk-cvllm-testkey123456")
+            self.assertIn("Qwen3.6-27B-Q4_K_M", inst["config"]["managedModels"])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

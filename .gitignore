@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+var/
+.tmp/
+*.tar.gz
+*.log
+desktop/node_modules/
+desktop/dist/
+desktop/release/
+.DS_Store
+._*

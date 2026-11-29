@@ -1,0 +1,278 @@
+import type {
+  AddonItem,
+  AddonTask,
+  CloudChannel,
+  CosmicAccountStatus,
+  DownloadTask,
+  DriverCheckResult,
+  EngineInfo,
+  EngineInstallState,
+  FeaturedModel,
+  FinetuneStatus,
+  GateInfo,
+  GatewayLogEntry,
+  HardwareCalcPayload,
+  HardwareSnapshot,
+  HubFileItem,
+  HubModelItem,
+  LocalModel,
+  PerformanceMode,
+  PerformanceModeId,
+  PluginsPayload,
+  RuntimeStatus,
+  TunnelStatus,
+} from "../types";
+
+declare global {
+  interface Window {
+    cosmic?: { apiBase: string; platform: string };
+    __COSMIC_BASE_PATH__?: string;
+  }
+}
+
+export function getApiBase(): string {
+  if (typeof window !== "undefined" && window.cosmic?.apiBase) {
+    return window.cosmic.apiBase;
+  }
+  if (typeof window !== "undefined" && window.__COSMIC_BASE_PATH__) {
+    return window.__COSMIC_BASE_PATH__;
+  }
+  if (typeof window !== "undefined" && window.location.protocol.startsWith("http")) {
+    const m = /^(\/vllm-tunnel\/[a-z0-9]+)/i.exec(window.location.pathname);
+    if (m) return m[1];
+    return "";
+  }
+  return "http://127.0.0.1:1234";
+}
+
+export function formatEngineLabel(engineId?: string | null): string {
+  if (!engineId) return "未加载";
+  switch (engineId.toLowerCase()) {
+    case "cosmic_turbo":
+      return "Cosmic 极速狂飙";
+    case "cosmic_compress":
+      return "Cosmic 超级压缩";
+    case "cosmic_universe":
+      return "压缩宇宙";
+    case "vllm":
+      return "vLLM 官方";
+    case "standard":
+      return "普通模式";
+    default:
+      return engineId;
+  }
+}
+
+async function req<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(getApiBase() + path, {
+    ...init,
+    headers: { "Content-Type": "application/json", ...(init?.headers || {}) },
+  });
+  if (!res.ok) {
+    let msg = `HTTP ${res.status}`;
+    try {
+      const err = await res.json();
+      msg = err.detail || err.message || msg;
+    } catch {
+      /* noop */
+    }
+    throw new Error(msg);
+  }
+  return res.json() as Promise<T>;
+}
+
+export const api = {
+  hardware: (force = false) => req<HardwareSnapshot>(force ? "/api/hardware?force=true" : "/api/hardware"),
+  engines: (edition?: "windows" | "linux") =>
+    req<{ edition: "windows" | "linux"; engines: EngineInfo[]; modes: PerformanceMode[] }>(
+      edition ? `/api/engines?edition=${edition}` : "/api/engines",
+    ),
+  enginesInstall: (engine_id: string) =>
+    req<{ ok: boolean; already_running?: boolean; state?: EngineInstallState; message?: string }>(
+      "/api/engines/install",
+      { method: "POST", body: JSON.stringify({ engine_id }) },
+    ),
+  enginesInstallStatus: () => req<{ tasks: Record<string, EngineInstallState> }>("/api/engines/install-status"),
+  library: () => req<{ models: LocalModel[]; model_dirs: string[]; count: number }>("/api/library"),
+  deleteModel: (id: string) => req<{ deleted: boolean }>(`/api/library/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  runtimeStatus: () => req<RuntimeStatus>("/api/runtime/status"),
+  runtimeLogs: (tail = 120) => req<{ lines: string[] }>(`/api/runtime/logs?tail=${tail}`),
+  loadModel: (payload: {
+    model_id: string;
+    mode: PerformanceModeId;
+    engine?: string;
+    context_length?: number;
+    kv_cache?: string;
+    speculative?: boolean;
+  }) => req<RuntimeStatus>("/api/runtime/load", { method: "POST", body: JSON.stringify(payload) }),
+  ejectModel: () => req<RuntimeStatus>("/api/runtime/eject", { method: "POST" }),
+  config: () => req<Record<string, unknown>>("/api/config"),
+  patchConfig: (patch: Record<string, unknown>) =>
+    req<Record<string, unknown>>("/api/config", { method: "PATCH", body: JSON.stringify(patch) }),
+  plugins: (edition?: "windows" | "linux") =>
+    req<PluginsPayload>(edition ? `/api/plugins?edition=${edition}` : "/api/plugins"),
+  addons: (edition?: "windows" | "linux") =>
+    req<{ edition: string; addons: AddonItem[] }>(edition ? `/api/addons?edition=${edition}` : "/api/addons"),
+  checkDriver: (edition?: "windows" | "linux") =>
+    req<DriverCheckResult>(edition ? `/api/addons/check-driver?edition=${edition}` : "/api/addons/check-driver", { method: "POST" }),
+  addonTasks: () => req<{ tasks: AddonTask[] }>("/api/addons/tasks"),
+  addonTaskDetail: (taskId: string) => req<AddonTask>(`/api/addons/tasks/${encodeURIComponent(taskId)}`),
+  installAddon: (addon_id: string, edition?: "windows" | "linux", sudo_password = "") =>
+    req<{
+      ok: boolean;
+      message: string;
+      command?: string;
+      open_url?: string;
+      manual_required?: boolean;
+      needs_sudo_password?: boolean;
+      addon_id?: string;
+      task?: AddonTask;
+      output?: string;
+    }>(
+      "/api/addons/install",
+      { method: "POST", body: JSON.stringify({ addon_id, edition, sudo_password }) },
+    ),
+  // Zero-Login Built-in Tunnel
+  tunnelStatus: () => req<TunnelStatus>("/api/tunnel/status"),
+  tunnelStart: () => req<TunnelStatus>("/api/tunnel/start", { method: "POST" }),
+  tunnelStop: () => req<TunnelStatus>("/api/tunnel/stop", { method: "POST" }),
+  tunnelRegenerateKey: () => req<{ api_key: string; tunnel: TunnelStatus }>("/api/tunnel/regenerate-key", { method: "POST" }),
+  // One-Click Local Cosmic Bot Import
+  importCosmicBot: (use_tunnel = false) =>
+    req<{
+      ok: boolean;
+      cosmic_bots_detected: boolean;
+      provider_file: string;
+      models_file: string;
+      base_url: string;
+      remote_url: string;
+      model_count: number;
+      default_model: string;
+      message: string;
+    }>("/api/integrations/cosmic-bot/import", { method: "POST", body: JSON.stringify({ use_tunnel }) }),
+  // CosmicAPI Account Login & Cloud Compute Binding
+  gateInfo: (edition?: "windows" | "linux") =>
+    req<GateInfo>(edition ? `/api/account/gate-info?edition=${edition}` : "/api/account/gate-info"),
+  accountStatus: () => req<CosmicAccountStatus>("/api/account/status"),
+  accountOAuthStart: (site: "global" | "cn") =>
+    req<{ auth_url: string; state: string; site: string; origin: string }>("/api/account/oauth/start", {
+      method: "POST",
+      body: JSON.stringify({ site }),
+    }),
+  accountLoginPassword: (payload: {
+    site: "global" | "cn";
+    identifier: string;
+    password: string;
+    terms_accepted: boolean;
+    totp_code?: string;
+    flow_token?: string;
+  }) =>
+    req<{
+      ok: boolean;
+      two_fa_required?: boolean;
+      flow_token?: string;
+      message?: string;
+      account?: CosmicAccountStatus["account"];
+      tunnel?: TunnelStatus;
+      cloud_binding?: { ok?: boolean; channel?: CloudChannel };
+    }>("/api/account/login-password", { method: "POST", body: JSON.stringify(payload) }),
+  accountLoginToken: (payload: { site: "global" | "cn"; username: string; api_token: string }) =>
+    req<{ ok: boolean; account: CosmicAccountStatus["account"]; dashboard_pin?: string; tunnel: TunnelStatus; cloud_binding: { ok?: boolean; channel?: CloudChannel } }>(
+      "/api/account/login-token",
+      { method: "POST", body: JSON.stringify(payload) },
+    ),
+  accountRemoteUnlock: (payload: {
+    method: "pin" | "password";
+    pin?: string;
+    password?: string;
+    totp_code?: string;
+    flow_token?: string;
+  }) =>
+    req<{ ok: boolean; remote_unlocked?: boolean; two_fa_required?: boolean; flow_token?: string; message?: string }>(
+      "/api/account/remote-unlock",
+      { method: "POST", body: JSON.stringify(payload) },
+    ),
+  accountRemoteLock: () => req<{ ok: boolean; remote_unlocked: boolean }>("/api/account/remote-lock", { method: "POST" }),
+  getDashboardPin: () => req<{ pin: string; version: number }>("/api/account/dashboard-pin"),
+  setDashboardPin: (pin: string) =>
+    req<{ ok: boolean; pin: string; version: number }>("/api/account/dashboard-pin", {
+      method: "POST",
+      body: JSON.stringify({ pin }),
+    }),
+  accountBindChannel: (channel_name = "") =>
+    req<{ ok: boolean; channel: CloudChannel; tunnel: TunnelStatus }>("/api/account/bind-channel", {
+      method: "POST",
+      body: JSON.stringify({ channel_name }),
+    }),
+  accountUnbindChannel: () => req<{ ok: boolean }>("/api/account/unbind-channel", { method: "POST" }),
+  accountLogout: () => req<{ ok: boolean }>("/api/account/logout", { method: "POST" }),
+  // Hardware Tokens Calculator
+  estimateHardware: (payload: {
+    gpu_model: string;
+    gpu_count: number;
+    ram_gb: number;
+    pcie_gen: number;
+    ram_type: "ddr4" | "ddr5";
+    ram_channels: number;
+    ssd_gb: number;
+    hdd_gb: number;
+    quant_level: "q4" | "q8" | "fp16";
+    concurrency: number;
+    context_k: number;
+    linux_gpu_unlock: boolean;
+    edition?: "windows" | "linux";
+  }) =>
+    req<HardwareCalcPayload>("/api/calculator/estimate", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  // Triple Hub: ModelScope + GitHub + HuggingFace
+  hubFeatured: () => req<{ items: FeaturedModel[] }>("/api/hub/featured"),
+  hubSearch: (source: "modelscope" | "github" | "huggingface", q: string, page = 1) =>
+    req<{ source: string; query: string; total: number; items: HubModelItem[] }>(
+      `/api/hub/search?source=${source}&q=${encodeURIComponent(q)}&page=${page}&page_size=18`,
+    ),
+  hubQuickDownload: (source: "modelscope" | "github" | "huggingface", repo_id: string, preferred_file = "") =>
+    req<{ ok: boolean; source: string; repo_id: string; selected_files: HubFileItem[]; tasks: DownloadTask[] }>(
+      "/api/hub/quick-download",
+      { method: "POST", body: JSON.stringify({ source, repo_id, preferred_file }) },
+    ),
+  hubFiles: (source: "modelscope" | "github" | "huggingface", repoId: string) =>
+    req<{ source: string; repo_id: string; files: HubFileItem[]; total_files: number }>(
+      `/api/hub/files?source=${source}&repo_id=${encodeURIComponent(repoId)}`,
+    ),
+  downloads: () => req<{ tasks: DownloadTask[] }>("/api/downloads"),
+  startDownload: (payload: {
+    source: string;
+    repo_id: string;
+    filename: string;
+    url: string;
+    total_bytes: number;
+    expected_sha256?: string;
+  }) => req<DownloadTask>("/api/downloads", { method: "POST", body: JSON.stringify(payload) }),
+  cancelDownload: (id: string) => req<DownloadTask>(`/api/downloads/${id}/cancel`, { method: "POST" }),
+  deleteDownload: (id: string) => req<{ deleted: boolean }>(`/api/downloads/${id}`, { method: "DELETE" }),
+  gatewayLogs: () => req<{ entries: GatewayLogEntry[] }>("/api/gateway/logs"),
+  finetuneStatus: () => req<FinetuneStatus>("/api/finetune/status"),
+  finetuneInstall: () => req<{ ok: boolean; already_running?: boolean; status: FinetuneStatus }>("/api/finetune/install", { method: "POST" }),
+  finetuneStart: (port = 7860) => req<FinetuneStatus>("/api/finetune/start", { method: "POST", body: JSON.stringify({ port }) }),
+  finetuneStop: () => req<FinetuneStatus>("/api/finetune/stop", { method: "POST" }),
+};
+
+export function fmtBytes(bytes: number): string {
+  if (!bytes || bytes <= 0) return "0 B";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let v = bytes;
+  let i = 0;
+  while (v >= 1024 && i < units.length - 1) {
+    v /= 1024;
+    i += 1;
+  }
+  return `${v.toFixed(v >= 100 ? 0 : v >= 10 ? 1 : 2)} ${units[i]}`;
+}
+
+export function fmtCount(n: number): string {
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
+  return String(n || 0);
+}

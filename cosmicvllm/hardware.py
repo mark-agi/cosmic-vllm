@@ -1,0 +1,461 @@
+from __future__ import annotations
+
+import ctypes
+import os
+import platform
+import re
+import shutil
+import subprocess
+import threading
+import time
+from typing import Any
+
+# Supported NVIDIA consumer GPU PCI device IDs for Linux kernel GPU Unlock
+GPU_UNLOCK_SUPPORTED_IDS: dict[str, tuple[str, str, str]] = {
+    "2200": ("GA102", "RTX 3090", "Stable"),
+    "2203": ("GA102", "RTX 3090 Ti", "Stable"),
+    "2204": ("GA102", "RTX 3090", "Stable"),
+    "2205": ("GA102", "RTX 3080 12G", "Stable"),
+    "2206": ("GA102", "RTX 3080 (10G/20G)", "Stable"),
+    "2207": ("GA102", "RTX 3080 Ti", "Stable"),
+    "2208": ("GA102", "RTX 3080 Ti", "Stable"),
+    "220A": ("GA102", "RTX 3080 LHR", "Stable"),
+    "2216": ("GA102", "RTX 3080 LHR", "Stable"),
+    "2482": ("GA104", "RTX 3070 Ti", "Stable"),
+    "2484": ("GA104", "RTX 3070", "Stable"),
+    "2486": ("GA104", "RTX 3060 Ti", "Stable"),
+    "2488": ("GA104", "RTX 3070 LHR", "Stable"),
+    "2489": ("GA104", "RTX 3060 Ti LHR", "Stable"),
+    "2503": ("GA106", "RTX 3060 12G", "Stable"),
+    "2504": ("GA106", "RTX 3060 12G LHR", "Stable"),
+    "2684": ("AD102", "RTX 4090", "Experimental"),
+    "2685": ("AD102", "RTX 4090 D", "Experimental"),
+    "2702": ("AD103", "RTX 4080 SUPER", "Experimental"),
+    "2704": ("AD103", "RTX 4080", "Experimental"),
+    "2705": ("AD103", "RTX 4070 Ti SUPER", "Experimental"),
+    "2782": ("AD104", "RTX 4070 Ti", "Experimental"),
+    "2783": ("AD104", "RTX 4070 SUPER", "Experimental"),
+    "2786": ("AD104", "RTX 4070", "Experimental"),
+    "2803": ("AD106", "RTX 4060 Ti 8G", "Experimental"),
+    "2805": ("AD106", "RTX 4060 Ti 16G", "Experimental"),
+    "2882": ("AD107", "RTX 4060", "Experimental"),
+    "1E02": ("TU102", "TITAN RTX", "Experimental"),
+    "1E04": ("TU102", "RTX 2080 Ti", "Experimental"),
+    "1E07": ("TU102", "RTX 2080 Ti", "Experimental"),
+    "1E81": ("TU104", "RTX 2080 SUPER", "Experimental"),
+    "1E82": ("TU104", "RTX 2080", "Experimental"),
+    "1E84": ("TU104", "RTX 2070 SUPER", "Experimental"),
+    "1F08": ("TU106", "RTX 2060", "Experimental"),
+}
+
+_CACHE: dict[str, Any] = {"ts": 0.0, "data": None}
+_CPU_MODEL_CACHE: str | None = None
+_NVSMI_LOCK = threading.Lock()
+_NVSMI_COOLDOWN_UNTIL: float = 0.0
+_NVSMI_DEGRADED: bool = False
+
+
+def _safe_float(val: str, default: float = 0.0) -> float:
+    try:
+        return float(val.strip())
+    except Exception:
+        return default
+
+
+def query_cpu_model() -> str:
+    global _CPU_MODEL_CACHE
+    if _CPU_MODEL_CACHE is not None:
+        return _CPU_MODEL_CACHE
+    model = platform.processor() or ""
+    if os.name == "nt":
+        try:
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\CentralProcessor\0") as k:
+                val, _ = winreg.QueryValueEx(k, "ProcessorNameString")
+                if val:
+                    model = str(val).strip()
+        except Exception:
+            pass
+    elif os.path.isfile("/proc/cpuinfo"):
+        try:
+            with open("/proc/cpuinfo", "r", encoding="utf-8", errors="ignore") as f:
+                for line in f:
+                    if line.lower().startswith("model name"):
+                        model = line.split(":", 1)[1].strip()
+                        break
+        except Exception:
+            pass
+    elif platform.system().lower() == "darwin":
+        try:
+            out = subprocess.check_output(["sysctl", "-n", "machdep.cpu.brand_string"], encoding="utf-8", timeout=2)
+            if out.strip():
+                model = out.strip()
+        except Exception:
+            pass
+    _CPU_MODEL_CACHE = re.sub(r"\s+", " ", model).strip() or f"{platform.machine()} Processor"
+    return _CPU_MODEL_CACHE
+
+
+def query_gpus() -> tuple[list[dict[str, Any]], str | None]:
+    global _NVSMI_COOLDOWN_UNTIL, _NVSMI_DEGRADED
+    now = time.time()
+    if now < _NVSMI_COOLDOWN_UNTIL:
+        return [], None
+    if not _NVSMI_LOCK.acquire(blocking=False):
+        return [], None
+    try:
+        fields = [
+            "index", "name", "driver_version", "pci.device_id",
+            "memory.used", "memory.total", "memory.free",
+            "utilization.gpu", "temperature.gpu", "power.draw", "power.limit",
+            "pcie.link.gen.current", "pcie.link.width.current",
+        ]
+        try:
+            out = subprocess.check_output(
+                ["nvidia-smi", f"--query-gpu={','.join(fields)}", "--format=csv,noheader,nounits"],
+                encoding="utf-8", errors="replace", timeout=5,
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+            )
+            _NVSMI_DEGRADED = False
+        except subprocess.TimeoutExpired:
+            # Prevent spawning pileups of stuck D-state nvidia-smi processes if kernel driver wedges
+            _NVSMI_DEGRADED = True
+            _NVSMI_COOLDOWN_UNTIL = time.time() + 60.0
+            return [], None
+        except Exception:
+            return [], None
+
+        cuda_ver: str | None = None
+        try:
+            hdr = subprocess.check_output(
+                ["nvidia-smi"], encoding="utf-8", errors="replace", timeout=4,
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+            )
+            m = re.search(r"CUDA\s+(?:UMD\s+)?Version:\s*([0-9.]+)", hdr)
+            if m:
+                cuda_ver = m.group(1)
+        except subprocess.TimeoutExpired:
+            _NVSMI_DEGRADED = True
+            _NVSMI_COOLDOWN_UNTIL = time.time() + 60.0
+        except Exception:
+            pass
+    finally:
+        _NVSMI_LOCK.release()
+
+    gpus: list[dict[str, Any]] = []
+    for line in out.strip().splitlines():
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) < len(fields):
+            continue
+        raw_pci = parts[3].upper().replace("0X", "")
+        dev_id = raw_pci[:4] if len(raw_pci) >= 4 else raw_pci
+        unlock_info = GPU_UNLOCK_SUPPORTED_IDS.get(dev_id)
+        gpus.append({
+            "index": int(_safe_float(parts[0])),
+            "name": parts[1],
+            "driver_version": parts[2],
+            "pci_device_id": f"0x{raw_pci}",
+            "device_hex": dev_id,
+            "vram_used_mib": round(_safe_float(parts[4]), 1),
+            "vram_total_mib": round(_safe_float(parts[5]), 1),
+            "vram_free_mib": round(_safe_float(parts[6]), 1),
+            "utilization_pct": round(_safe_float(parts[7]), 1),
+            "temperature_c": round(_safe_float(parts[8]), 1),
+            "power_draw_w": round(_safe_float(parts[9]), 1),
+            "power_limit_w": round(_safe_float(parts[10]), 1),
+            "pcie_gen": int(_safe_float(parts[11])),
+            "pcie_width": int(_safe_float(parts[12])),
+            "gpu_unlock_supported": unlock_info is not None,
+            "gpu_unlock_family": unlock_info[0] if unlock_info else None,
+            "gpu_unlock_status": unlock_info[2] if unlock_info else "Unsupported",
+        })
+    return gpus, cuda_ver
+
+
+def detect_bare_nvidia_gpus() -> list[dict[str, Any]]:
+    """Detect NVIDIA GPUs at PCI/OS bus level even before NVIDIA drivers are installed."""
+    detected: list[dict[str, Any]] = []
+    if os.name == "nt":
+        try:
+            cmd = [
+                "powershell", "-NoProfile", "-Command",
+                "Get-CimInstance Win32_VideoController | Where-Object { $_.Name -like '*NVIDIA*' } | ForEach-Object { \"$($_.Name)|$($_.PNPDeviceID)|$($_.DriverVersion)\" }",
+            ]
+            out = subprocess.check_output(cmd, encoding="utf-8", errors="replace", timeout=5, creationflags=subprocess.CREATE_NO_WINDOW)
+            for idx, line in enumerate(out.strip().splitlines()):
+                parts = [p.strip() for p in line.split("|")]
+                if not parts or not parts[0]:
+                    continue
+                pnp = parts[1] if len(parts) > 1 else ""
+                m_dev = re.search(r"DEV_([0-9A-Fa-f]{4})", pnp)
+                dev_hex = m_dev.group(1).upper() if m_dev else ""
+                unlock_info = GPU_UNLOCK_SUPPORTED_IDS.get(dev_hex)
+                detected.append({
+                    "index": idx,
+                    "name": parts[0],
+                    "device_hex": dev_hex,
+                    "pci_device_id": f"0x{dev_hex}10DE" if dev_hex else "",
+                    "driver_version": parts[2] if len(parts) > 2 else "",
+                    "gpu_unlock_supported": unlock_info is not None,
+                    "gpu_unlock_family": unlock_info[0] if unlock_info else None,
+                    "gpu_unlock_status": unlock_info[2] if unlock_info else "Unsupported",
+                })
+        except Exception:
+            pass
+        return detected
+
+    try:
+        out = subprocess.check_output(["lspci", "-nn"], encoding="utf-8", errors="replace", timeout=4)
+        for line in out.splitlines():
+            low = line.lower()
+            if "10de:" not in low and "nvidia" not in low:
+                continue
+            m_id = re.search(r"\[10de:([0-9a-fA-F]{4})\]", line)
+            dev_hex = m_id.group(1).upper() if m_id else ""
+            if not any(k in low for k in ("vga", "3d", "display")) and not dev_hex:
+                continue
+            m_name = re.search(r"NVIDIA Corporation.*?\[([^\]]+)\]\s*\[10de:", line)
+            unlock_info = GPU_UNLOCK_SUPPORTED_IDS.get(dev_hex)
+            friendly = (
+                f"NVIDIA {m_name.group(1)}" if m_name else (
+                    f"NVIDIA {unlock_info[1]}" if unlock_info else f"NVIDIA GPU (0x{dev_hex})"
+                )
+            )
+            detected.append({
+                "index": len(detected),
+                "name": friendly,
+                "device_hex": dev_hex,
+                "pci_device_id": f"0x{dev_hex}10DE" if dev_hex else "",
+                "driver_version": "",
+                "gpu_unlock_supported": unlock_info is not None,
+                "gpu_unlock_family": unlock_info[0] if unlock_info else None,
+                "gpu_unlock_status": unlock_info[2] if unlock_info else "Unsupported",
+                "raw_lspci": line.strip(),
+            })
+    except Exception:
+        pass
+    return detected
+
+
+def query_ram() -> dict[str, float]:
+    if os.name == "nt":
+        class MEMORYSTATUSEX(ctypes.Structure):
+            _fields_ = [
+                ("dwLength", ctypes.c_ulong),
+                ("dwMemoryLoad", ctypes.c_ulong),
+                ("ullTotalPhys", ctypes.c_ulonglong),
+                ("ullAvailPhys", ctypes.c_ulonglong),
+                ("ullTotalPageFile", ctypes.c_ulonglong),
+                ("ullAvailPageFile", ctypes.c_ulonglong),
+                ("ullTotalVirtual", ctypes.c_ulonglong),
+                ("ullAvailVirtual", ctypes.c_ulonglong),
+                ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+            ]
+        st = MEMORYSTATUSEX()
+        st.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
+        ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st))
+        gib = 1024 ** 3
+        return {
+            "total_gib": round(st.ullTotalPhys / gib, 2),
+            "available_gib": round(st.ullAvailPhys / gib, 2),
+            "used_gib": round((st.ullTotalPhys - st.ullAvailPhys) / gib, 2),
+            "used_pct": round(float(st.dwMemoryLoad), 1),
+            "commit_total_gib": round(st.ullTotalPageFile / gib, 2),
+            "commit_avail_gib": round(st.ullAvailPageFile / gib, 2),
+        }
+    if os.path.isfile("/proc/meminfo"):
+        mem: dict[str, int] = {}
+        try:
+            with open("/proc/meminfo", "r", encoding="utf-8") as f:
+                for line in f:
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        mem[parts[0].rstrip(":")] = int(parts[1]) * 1024
+            tot = mem.get("MemTotal", 0)
+            avail = mem.get("MemAvailable", mem.get("MemFree", 0))
+            gib = 1024 ** 3
+            return {
+                "total_gib": round(tot / gib, 2),
+                "available_gib": round(avail / gib, 2),
+                "used_gib": round((tot - avail) / gib, 2),
+                "used_pct": round(100.0 * (tot - avail) / tot, 1) if tot else 0.0,
+                "commit_total_gib": round(tot / gib, 2),
+                "commit_avail_gib": round(avail / gib, 2),
+            }
+        except Exception:
+            pass
+    if platform.system().lower() == "darwin":
+        try:
+            tot = int(subprocess.check_output(["sysctl", "-n", "hw.memsize"], encoding="utf-8", timeout=2).strip())
+            gib = 1024 ** 3
+            tot_g = round(tot / gib, 2)
+            return {"total_gib": tot_g, "available_gib": round(tot_g * 0.5, 2), "used_gib": round(tot_g * 0.5, 2), "used_pct": 50.0, "commit_total_gib": tot_g, "commit_avail_gib": round(tot_g * 0.5, 2)}
+        except Exception:
+            pass
+    return {"total_gib": 0.0, "available_gib": 0.0, "used_gib": 0.0, "used_pct": 0.0, "commit_total_gib": 0.0, "commit_avail_gib": 0.0}
+
+
+def _posix_mount_point(path: str) -> str:
+    cur = os.path.abspath(path)
+    while not os.path.exists(cur) and cur != os.path.dirname(cur):
+        cur = os.path.dirname(cur)
+    cur = os.path.realpath(cur)
+    while cur != os.path.dirname(cur) and not os.path.ismount(cur):
+        cur = os.path.dirname(cur)
+    return cur or "/"
+
+
+def _linux_proc_mountpoints() -> list[str]:
+    mounts: list[str] = []
+    if not os.path.isfile("/proc/mounts"):
+        return mounts
+    local_fs = {"ext4", "ext3", "xfs", "btrfs", "zfs", "f2fs", "ntfs", "ntfs3", "exfat", "vfat"}
+    try:
+        with open("/proc/mounts", "r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) < 3:
+                    continue
+                mp = parts[1].replace("\\040", " ")
+                fstype = parts[2].lower()
+                if fstype not in local_fs:
+                    continue
+                if mp.startswith("/boot") or mp.startswith("/snap") or mp.startswith("/var/lib/docker"):
+                    continue
+                if mp == "/" or mp.startswith(("/home", "/data", "/mnt", "/media")):
+                    mounts.append(mp)
+    except Exception:
+        pass
+    return mounts
+
+
+def query_disks(paths: list[str]) -> list[dict[str, Any]]:
+    seen: set[Any] = set()
+    out: list[dict[str, Any]] = []
+    candidates = list(paths)
+    if os.name != "nt":
+        candidates.extend(_linux_proc_mountpoints())
+    for p in candidates:
+        if not os.path.exists(p):
+            continue
+        if os.name == "nt":
+            mount = os.path.splitdrive(os.path.abspath(p))[0].upper() or os.path.abspath(p)
+            dedupe_key: Any = mount
+        else:
+            mount = _posix_mount_point(p)
+            try:
+                dedupe_key = (os.stat(mount).st_dev, mount)
+            except Exception:
+                dedupe_key = mount
+        if dedupe_key in seen:
+            continue
+        seen.add(dedupe_key)
+        try:
+            du = shutil.disk_usage(mount)
+            gib = 1024 ** 3
+            out.append({
+                "mount": mount,
+                "path": p,
+                "total_gib": round(du.total / gib, 1),
+                "free_gib": round(du.free / gib, 1),
+                "used_gib": round(du.used / gib, 1),
+                "used_pct": round(100.0 * du.used / du.total, 1) if du.total else 0.0,
+            })
+        except Exception:
+            pass
+    return out
+
+
+def get_hardware_snapshot(extra_paths: list[str] | None = None, force: bool = False) -> dict[str, Any]:
+    now = time.time()
+    if not force and _CACHE["data"] is not None and (now - _CACHE["ts"]) < 1.5:
+        return _CACHE["data"]
+
+    gpus, cuda_ver = query_gpus()
+    bare_gpus = gpus if gpus else detect_bare_nvidia_gpus()
+    ram = query_ram()
+    disk_paths = [os.path.abspath(os.sep)]
+    if os.name == "nt":
+        for drv in ["C:\\", "D:\\", "E:\\", "F:\\", "G:\\", "H:\\", "I:\\"]:
+            if os.path.exists(drv):
+                disk_paths.append(drv)
+    if extra_paths:
+        disk_paths.extend(extra_paths)
+
+    total_vram_gib = round(sum(g["vram_total_mib"] for g in gpus) / 1024.0, 2)
+    free_vram_gib = round(sum(g["vram_free_mib"] for g in gpus) / 1024.0, 2)
+    used_vram_gib = round(sum(g["vram_used_mib"] for g in gpus) / 1024.0, 2)
+
+    snap = {
+        "hostname": platform.node(),
+        "os": platform.system(),
+        "os_release": platform.release(),
+        "arch": platform.machine(),
+        "cpu_model": query_cpu_model(),
+        "cpu_count": os.cpu_count() or 1,
+        "cuda_version": cuda_ver,
+        "driver_version": gpus[0]["driver_version"] if gpus else None,
+        "driver_installed": bool(gpus and gpus[0].get("driver_version")),
+        "gpu_driver_degraded": _NVSMI_DEGRADED,
+        "gpus": gpus,
+        "bare_gpus": bare_gpus,
+        "total_vram_gib": total_vram_gib,
+        "free_vram_gib": free_vram_gib,
+        "used_vram_gib": used_vram_gib,
+        "ram": ram,
+        "unified_budget_gib": round(total_vram_gib + ram["total_gib"], 1),
+        "disks": query_disks(disk_paths),
+        "timestamp": now,
+    }
+    _CACHE["ts"] = now
+    _CACHE["data"] = snap
+    return snap
+
+
+def parse_driver_num(ver: str | None) -> float:
+    if not ver:
+        return 0.0
+    try:
+        return float(".".join(ver.strip().split(".")[:2]))
+    except Exception:
+        return 0.0
+
+
+def evaluate_model_fit(size_bytes: int, is_moe: bool, name: str, hw: dict[str, Any]) -> dict[str, Any]:
+    """Objective hardware-neutral memory sizing without single-GPU marketing badges."""
+    size_gib = size_bytes / (1024 ** 3) if size_bytes else 0.0
+    vram_gib = hw.get("total_vram_gib") or 0.0
+    ram_gib = (hw.get("ram") or {}).get("total_gib") or 0.0
+    low = name.lower()
+
+    if size_gib <= 0:
+        return {
+            "fit": "unknown",
+            "badge": "查看文件规格",
+            "recommended_mode": "balanced",
+            "recommended_engine": "Cosmic 极速狂飙模式" if is_moe else "普通模式",
+        }
+
+    if vram_gib > 0 and size_gib <= (vram_gib - 1.8):
+        return {
+            "fit": "full_vram",
+            "badge": f"显存可全装 ({size_gib:.1f} GiB)",
+            "recommended_mode": "max_speed" if is_moe else "balanced",
+            "recommended_engine": "Cosmic 极速狂飙模式" if is_moe else ("vLLM 官方" if low.endswith("safetensors") else "普通模式"),
+        }
+
+    usable_pool = vram_gib + max(ram_gib - 8.0, 0.0)
+    if size_gib <= usable_pool:
+        return {
+            "fit": "hybrid_ok",
+            "badge": f"显存+内存可运行 ({size_gib:.1f} GiB)",
+            "recommended_mode": "balanced" if is_moe else "memory_tier",
+            "recommended_engine": "Cosmic 超级压缩模式" if is_moe else "普通模式",
+        }
+
+    return {
+        "fit": "overflow",
+        "badge": f"需 {size_gib:.0f} GiB+ 显存/内存",
+        "recommended_mode": "memory_tier",
+        "recommended_engine": "Cosmic 超级压缩模式" if is_moe else "普通模式",
+    }

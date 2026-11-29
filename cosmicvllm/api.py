@@ -1,0 +1,1409 @@
+from __future__ import annotations
+
+import collections
+import hashlib
+import hmac
+import os
+import re
+import secrets
+import shutil
+import threading
+import time
+import urllib.parse
+import uuid
+from dataclasses import asdict
+from pathlib import Path
+from typing import Any
+
+import httpx
+from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+from . import __version__
+from .calculator import estimate_hardware_performance
+from .config import ConfigStore
+from .downloads import DownloadManager
+from .engines.adapters import detect_all_engines, engine_display_name, get_performance_modes, resolve_edition
+from .finetune import LlamaFactoryManager
+from .hardware import get_hardware_snapshot
+from .hub import (
+    get_featured_models,
+    list_github_files,
+    list_huggingface_files,
+    list_modelscope_files,
+    pick_recommended_file,
+    search_github,
+    search_huggingface,
+    search_modelscope,
+)
+from .library import SHARD_RE, scan_library
+from .plugins import ADDON_TASKS, calc_turboquant_vram, check_nvidia_driver, get_addons, get_all_plugins, get_doctor_report, install_addon
+from .runtimes import get_install_states, install_engine_async
+from .supervisor import RuntimeSupervisor
+from .tunnel import (
+    COSMIC_API_SITES,
+    CosmicTunnelManager,
+    bind_cloud_compute_channel,
+    detect_preferred_site,
+    exchange_cosmicapi_oauth,
+    fetch_cloud_compute_channels,
+    import_to_local_cosmic_bot,
+    login_cosmicapi_with_password,
+    login_cosmicapi_with_token,
+    start_cosmicapi_oauth,
+    unbind_cloud_compute_channel,
+)
+
+
+class LoadRequest(BaseModel):
+    model_id: str
+    mode: str = "balanced"
+    engine: str | None = "auto"
+    context_length: int | None = None
+    kv_cache: str | None = None
+    speculative: bool | None = None
+
+
+class DownloadStartRequest(BaseModel):
+    source: str
+    repo_id: str
+    filename: str
+    url: str
+    total_bytes: int = 0
+    expected_sha256: str = ""
+    dest_dir: str | None = None
+
+
+class TurboQuantCalcRequest(BaseModel):
+    layers: int = 64
+    kv_heads: int = 8
+    head_dim: int = 128
+    context_tokens: int = 32768
+
+
+class HardwareCalcRequest(BaseModel):
+    gpu_model: str = "rtx_3080_20g"
+    gpu_count: int = 1
+    ram_gb: int = 128
+    pcie_gen: int | str = 4
+    ram_type: str = "ddr5"
+    ram_channels: int = 4
+    ssd_gb: int = 1000
+    hdd_gb: int = 4000
+    hdd_tb: float | None = None
+    quant_level: str = "q4"
+    concurrency: int = 1
+    context_k: int = 8
+    linux_gpu_unlock: bool = False
+    edition: str | None = None
+
+
+class AddonInstallRequest(BaseModel):
+    addon_id: str
+    edition: str | None = None
+    sudo_password: str = ""
+
+
+class QuickDownloadRequest(BaseModel):
+    source: str = "modelscope"
+    repo_id: str
+    preferred_file: str = ""
+
+
+class EngineInstallRequest(BaseModel):
+    engine_id: str
+
+
+class FinetuneStartRequest(BaseModel):
+    port: int = 7860
+
+
+class CosmicBotImportRequest(BaseModel):
+    use_tunnel: bool = False
+
+
+class AccountOAuthStartRequest(BaseModel):
+    site: str = "global"
+
+
+class AccountPasswordLoginRequest(BaseModel):
+    site: str = "global"
+    identifier: str = ""
+    password: str = ""
+    terms_accepted: bool = False
+    totp_code: str = ""
+    flow_token: str = ""
+
+
+class AccountTokenLoginRequest(BaseModel):
+    site: str = "global"
+    username: str = ""
+    api_token: str = ""
+
+
+class RemoteUnlockRequest(BaseModel):
+    method: str = "pin"  # "pin" | "password"
+    pin: str = ""
+    password: str = ""
+    totp_code: str = ""
+    flow_token: str = ""
+
+
+class DashboardPinUpdateRequest(BaseModel):
+    pin: str = ""
+
+
+class CloudBindRequest(BaseModel):
+    channel_name: str = ""
+
+
+def create_app(data_dir: Path | None = None) -> FastAPI:
+    app = FastAPI(title="CosmicVLLM", version=__version__)
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    store = ConfigStore(data_dir)
+    _pin_lock = threading.Lock()
+    _pin_failures: dict[str, list[float]] = {}
+    _pin_locked_until: dict[str, float] = {}
+
+    def _auto_sync_cloud_channel(_event: Any = None) -> None:
+        acc = store.config.cosmic_account or {}
+        if not (acc.get("logged_in") and acc.get("channel_bound")):
+            return
+        t_st = tunnel.status()
+        if not t_st.get("connected"):
+            return
+        try:
+            _sync_cloud_channel(acc, t_st)
+        except Exception:
+            pass
+
+    supervisor = RuntimeSupervisor(lambda: store.config, on_state_change=_auto_sync_cloud_channel)
+    downloads = DownloadManager(store.data_dir)
+    tunnel = CosmicTunnelManager(lambda: store.config, store.update, on_registered=_auto_sync_cloud_channel)
+    finetune = LlamaFactoryManager(store.data_dir)
+    gateway_logs: collections.deque[dict[str, Any]] = collections.deque(maxlen=100)
+
+    if store.config.tunnel_enabled:
+        try:
+            tunnel.start()
+        except Exception:
+            pass
+
+    def _is_account_logged_in() -> bool:
+        return bool((store.config.cosmic_account or {}).get("logged_in"))
+
+    def _is_remote_request(request: Request) -> bool:
+        return bool((request.headers.get("x-cosmic-tunnel-prefix") or "").strip())
+
+    def _remote_cookie_name() -> str:
+        return "cvllm_remote_session"
+
+    def _expected_remote_token() -> str:
+        cfg = store.config
+        acc = cfg.cosmic_account or {}
+        acc_id = str(acc.get("account_id") or acc.get("username") or "")
+        msg = f"{cfg.tunnel_id}:{acc_id}:{cfg.dashboard_pin_version}".encode("utf-8")
+        key = (cfg.tunnel_secret or "cosmic-secret").encode("utf-8")
+        return hmac.new(key, msg, hashlib.sha256).hexdigest()
+
+    def _is_remote_unlocked(request: Request) -> bool:
+        if not _is_remote_request(request):
+            return True
+        if not _is_account_logged_in():
+            return False
+        cookie_val = request.cookies.get(_remote_cookie_name()) or ""
+        if not cookie_val:
+            return False
+        return hmac.compare_digest(cookie_val, _expected_remote_token())
+
+    def _set_remote_cookie(response: Response, request: Request) -> None:
+        prefix = (request.headers.get("x-cosmic-tunnel-prefix") or "").rstrip("/")
+        cookie_path = f"{prefix}/" if prefix else "/"
+        response.set_cookie(
+            key=_remote_cookie_name(),
+            value=_expected_remote_token(),
+            max_age=7 * 86400,
+            path=cookie_path,
+            httponly=True,
+            samesite="lax",
+            secure=bool(prefix),
+        )
+
+    def _clear_remote_cookie(response: Response, request: Request) -> None:
+        prefix = (request.headers.get("x-cosmic-tunnel-prefix") or "").rstrip("/")
+        cookie_path = f"{prefix}/" if prefix else "/"
+        response.delete_cookie(key=_remote_cookie_name(), path=cookie_path)
+
+    def _mask_identifier(val: str) -> str:
+        v = (val or "").strip()
+        if not v:
+            return ""
+        if "@" in v:
+            local, dom = v.split("@", 1)
+            return (local[:2] + "***@" + dom) if len(local) > 2 else ("***@" + dom)
+        if len(v) >= 7 and v.replace("+", "").replace("-", "").isdigit():
+            return v[:3] + "****" + v[-4:]
+        return v
+
+    def _public_bound_account() -> dict[str, Any] | None:
+        acc = store.config.cosmic_account or {}
+        if not acc.get("logged_in"):
+            return None
+        site = "cn" if acc.get("site") == "cn" else "global"
+        raw_ident = str(acc.get("login_identifier") or acc.get("phone") or acc.get("email") or acc.get("username") or "")
+        return {
+            "username": str(acc.get("username") or acc.get("display_name") or "Cosmic 用户"),
+            "display_name": str(acc.get("display_name") or acc.get("username") or "Cosmic 用户"),
+            "masked_identifier": _mask_identifier(raw_ident),
+            "site": site,
+            "site_label": "🇨🇳 中国站 · 牛来API" if site == "cn" else "🌐 国际站 · cosmicapi.cn",
+        }
+
+    @app.middleware("http")
+    async def cosmic_account_login_gate(request: Request, call_next):
+        if request.method == "OPTIONS":
+            return await call_next(request)
+        path = request.url.path or "/"
+        is_api = path.startswith("/api/")
+        is_v1 = path.startswith("/v1/")
+        is_ft_ui = path == "/finetune-ui" or path.startswith("/finetune-ui/")
+        if is_api or is_v1 or is_ft_ui:
+            is_auth_exempt = (
+                path == "/api/health"
+                or path == "/api/tunnel/status"
+                or path.startswith("/api/account/")
+            )
+            if not is_auth_exempt:
+                if not _is_account_logged_in():
+                    return JSONResponse(
+                        status_code=401,
+                        content={
+                            "detail": "COSMIC_AUTH_REQUIRED",
+                            "message": "请先在主机端登录并绑定 Cosmic 账号后再进入 CosmicVLLM 工作台。",
+                        },
+                    )
+                if (is_api or is_ft_ui) and _is_remote_request(request) and not _is_remote_unlocked(request):
+                    return JSONResponse(
+                        status_code=401,
+                        content={
+                            "detail": "REMOTE_UNLOCK_REQUIRED",
+                            "message": "远程控制台已锁定，请输入 4–6 位控制台数字密码或已绑定 Cosmic 账号密码解锁。",
+                        },
+                    )
+        return await call_next(request)
+
+    def _hw(force: bool = False) -> dict[str, Any]:
+        return get_hardware_snapshot(extra_paths=store.config.model_dirs + [store.config.download_dir], force=force)
+
+    def _require_api_key(request: Request) -> None:
+        key = (store.config.api_key or "").strip()
+        if not key:
+            return
+        # Allow local loopback without key if not proxied through remote tunnel
+        is_tunneled = bool(request.headers.get("x-cosmic-tunnel-prefix"))
+        if not is_tunneled and request.client and request.client.host in ("127.0.0.1", "::1"):
+            return
+        # Allow authenticated remote dashboard users to chat from built-in Web UI
+        if is_tunneled and _is_remote_unlocked(request):
+            return
+        auth = request.headers.get("authorization") or ""
+        xkey = request.headers.get("x-api-key") or ""
+        if auth == f"Bearer {key}" or xkey == key:
+            return
+        raise HTTPException(status_code=401, detail="Invalid or missing CosmicVLLM API key")
+
+    # ---------------- Core System & Config ----------------
+
+    @app.api_route("/api/health", methods=["GET", "HEAD"])
+    def api_health():
+        return {
+            "ok": True,
+            "product": "CosmicVLLM",
+            "version": __version__,
+            "edition": resolve_edition(),
+            "runtime": supervisor.status()["status"],
+            "tunnel_connected": tunnel.status().get("connected", False),
+            "account_logged_in": _is_account_logged_in(),
+        }
+
+    @app.get("/api/hardware")
+    def api_hardware(force: bool = False):
+        return _hw(force=force)
+
+    @app.get("/api/doctor")
+    def api_doctor(edition: str | None = None):
+        return get_doctor_report(store.config, _hw(force=True), edition=edition)
+
+    @app.get("/api/config")
+    def api_get_config():
+        d = asdict(store.config)
+        d["edition"] = resolve_edition()
+        for k in ("tunnel_secret", "freetoken_bin", "strata_bin", "strata_data_dir", "kt_bin", "llamacpp_bin", "vllm_python"):
+            d.pop(k, None)
+        return d
+
+    @app.patch("/api/config")
+    def api_patch_config(patch: dict[str, Any]):
+        for k in ("tunnel_secret", "freetoken_bin", "strata_bin", "strata_data_dir", "kt_bin"):
+            patch.pop(k, None)
+        cfg = store.update(patch)
+        d = asdict(cfg)
+        for k in ("tunnel_secret", "freetoken_bin", "strata_bin", "strata_data_dir", "kt_bin", "llamacpp_bin", "vllm_python"):
+            d.pop(k, None)
+        return d
+
+    @app.get("/api/engines")
+    def api_engines(edition: str | None = None):
+        ed = resolve_edition(edition)
+        return {"edition": ed, "engines": detect_all_engines(store.config, edition=ed), "modes": get_performance_modes(edition=ed)}
+
+    @app.get("/api/engines/install-status")
+    def api_engines_install_status():
+        return {"tasks": get_install_states()}
+
+    @app.post("/api/engines/install")
+    def api_engines_install(req: EngineInstallRequest):
+        return install_engine_async(req.engine_id, store.config)
+
+    @app.get("/api/plugins")
+    def api_plugins(edition: str | None = None):
+        return get_all_plugins(store.config, _hw(), edition=edition)
+
+    @app.get("/api/addons")
+    def api_addons(edition: str | None = None):
+        return {"edition": resolve_edition(edition), "addons": get_addons(store.config, _hw(), edition=edition)}
+
+    @app.post("/api/addons/check-driver")
+    def api_check_driver(edition: str | None = None):
+        return check_nvidia_driver(_hw(force=True), edition=edition)
+
+    @app.get("/api/addons/tasks")
+    def api_addon_tasks():
+        return {"tasks": ADDON_TASKS.list_recent()}
+
+    @app.get("/api/addons/tasks/{task_id}")
+    def api_addon_task_detail(task_id: str):
+        t = ADDON_TASKS.get(task_id)
+        if not t:
+            raise HTTPException(status_code=404, detail="Addon task not found")
+        return t
+
+    @app.post("/api/addons/install")
+    def api_install_addon(req: AddonInstallRequest, request: Request):
+        return install_addon(
+            req.addon_id,
+            store.config,
+            edition=req.edition,
+            sudo_password=req.sudo_password,
+            is_remote=_is_remote_request(request),
+        )
+
+    # ---------------- Embedded LLaMA-Factory Finetune WebUI ----------------
+
+    @app.get("/api/finetune/status")
+    def api_finetune_status():
+        return finetune.status()
+
+    @app.post("/api/finetune/install")
+    def api_finetune_install():
+        return finetune.install()
+
+    @app.post("/api/finetune/start")
+    def api_finetune_start(req: FinetuneStartRequest):
+        try:
+            return finetune.start(port=req.port)
+        except Exception as e:
+            raise HTTPException(status_code=400, detail=str(e))
+
+    @app.post("/api/finetune/stop")
+    def api_finetune_stop():
+        return finetune.stop()
+
+    @app.post("/api/plugins/turboquant/calc")
+    def api_tq_calc(req: TurboQuantCalcRequest):
+        return calc_turboquant_vram(req.layers, req.kv_heads, req.head_dim, req.context_tokens)
+
+    # ---------------- Built-in Zero-Login Reverse Tunnel ----------------
+
+    @app.get("/api/tunnel/status")
+    def api_tunnel_status(request: Request):
+        st = tunnel.status()
+        if not _is_account_logged_in() or (_is_remote_request(request) and not _is_remote_unlocked(request)):
+            st["api_key"] = ""
+        return st
+
+    @app.post("/api/tunnel/start")
+    def api_tunnel_start():
+        st = tunnel.start()
+        # Auto-refresh cloud binding if CosmicAPI account already bound
+        acc = store.config.cosmic_account or {}
+        if acc.get("logged_in") and acc.get("channel_bound") and st.get("connected"):
+            try:
+                _sync_cloud_channel(acc, st)
+            except Exception:
+                pass
+        return st
+
+    @app.post("/api/tunnel/stop")
+    def api_tunnel_stop():
+        return tunnel.stop()
+
+    @app.post("/api/tunnel/regenerate-key")
+    def api_tunnel_regen_key():
+        new_key = tunnel.regenerate_api_key()
+        return {"api_key": new_key, "tunnel": tunnel.status()}
+
+    # ---------------- One-Click Local Cosmic Bot Import ----------------
+
+    @app.post("/api/integrations/cosmic-bot/import")
+    def api_import_cosmic_bot(req: CosmicBotImportRequest):
+        t_st = tunnel.status()
+        hw = _hw()
+        items = scan_library(store.config.model_dirs, hw)
+        st = supervisor.status()
+        active_id = st.get("served_model_id") or (st.get("model") or {}).get("name")
+        model_names = [m["name"] for m in items]
+        key = tunnel.ensure_api_key()
+        local_url = f"http://127.0.0.1:{store.config.gateway_port}/v1"
+        remote_url = t_st.get("api_url") or ""
+        target_url = remote_url if (req.use_tunnel and remote_url) else local_url
+        return import_to_local_cosmic_bot(
+            base_url=target_url,
+            api_key=key,
+            models=model_names,
+            active_model=active_id,
+            tunnel_url=remote_url,
+            account=store.config.cosmic_account,
+        )
+
+    # ---------------- CosmicAPI Account Login & Cloud Compute Channel Binding ----------------
+
+    def _sync_cloud_channel(acc: dict[str, Any], t_st: dict[str, Any], custom_name: str = "") -> dict[str, Any]:
+        hw = _hw()
+        items = scan_library(store.config.model_dirs, hw)
+        st = supervisor.status()
+        active_id = st.get("served_model_id") or (st.get("model") or {}).get("name") or ""
+        model_names = [m["name"] for m in items]
+        if active_id and active_id not in model_names:
+            model_names.insert(0, active_id)
+        key = tunnel.ensure_api_key()
+        gpus = hw.get("gpus") or []
+        gpu_summary = f"{len(gpus)}× {gpus[0]['name']} ({round(hw.get('total_vram_gib', 0))}G VRAM)" if gpus else f"CPU ({round((hw.get('ram') or {}).get('total_gib', 0))}G RAM)"
+        os_info = f"{hw.get('os') or ''} {hw.get('arch') or ''}".strip()
+        res = bind_cloud_compute_channel(
+            relay_origin=store.config.tunnel_public_origin,
+            account=acc,
+            device_id=store.config.device_id,
+            machine_name=custom_name or hw.get("hostname") or "CosmicVLLM",
+            dashboard_url=t_st.get("dashboard_url") or t_st.get("lan_dashboard_url") or "",
+            base_url=t_st.get("api_url") or t_st.get("lan_api_url") or "",
+            api_key=key,
+            models=model_names,
+            active_model=active_id,
+            tunnel_id=t_st.get("tunnel_id") or "",
+            gpu_summary=gpu_summary,
+            tunnel_secret=store.config.tunnel_secret,
+            os_info=os_info,
+            vram_gb=float(hw.get("total_vram_gib") or 0.0),
+        )
+        updated_acc = dict(acc)
+        updated_acc["channel_bound"] = True
+        updated_acc["channel"] = res.get("channel")
+        updated_acc["channel_synced_at"] = time.time()
+        store.update({"cosmic_account": updated_acc})
+        return res
+
+    @app.get("/api/account/gate-info")
+    def api_account_gate_info(request: Request, edition: str | None = None):
+        hw = _hw()
+        gpus = hw.get("gpus") or []
+        t_st = tunnel.status()
+        is_remote = _is_remote_request(request)
+        return {
+            "logged_in": _is_account_logged_in(),
+            "is_remote": is_remote,
+            "remote_unlocked": _is_remote_unlocked(request),
+            "bound_account": _public_bound_account(),
+            "version": __version__,
+            "edition": resolve_edition(edition),
+            "hostname": hw.get("hostname") or "CosmicVLLM",
+            "gpu_name": gpus[0]["name"] if gpus else "",
+            "gpu_count": len(gpus),
+            "total_vram_gib": hw.get("total_vram_gib") or 0,
+            "ram_total_gib": round((hw.get("ram") or {}).get("total_gib") or 0),
+            "tunnel_connected": bool(t_st.get("connected")),
+            "default_site": detect_preferred_site(),
+            "sites": COSMIC_API_SITES,
+        }
+
+    @app.get("/api/account/status")
+    def api_account_status(request: Request):
+        is_remote = _is_remote_request(request)
+        remote_unlocked = _is_remote_unlocked(request)
+        acc = dict(store.config.cosmic_account or {})
+        can_view_details = bool(acc.get("logged_in")) and (not is_remote or remote_unlocked)
+        channels: list[dict[str, Any]] = []
+        if can_view_details and acc.get("account_id"):
+            try:
+                channels = fetch_cloud_compute_channels(
+                    store.config.tunnel_public_origin,
+                    str(acc["account_id"]),
+                    site=str(acc.get("site") or "") or None,
+                )
+            except Exception:
+                if acc.get("channel"):
+                    channels = [acc["channel"]]
+        return {
+            "logged_in": bool(acc.get("logged_in")),
+            "is_remote": is_remote,
+            "remote_unlocked": remote_unlocked,
+            "account": acc if can_view_details else (_public_bound_account() or {}),
+            "dashboard_pin": store.config.dashboard_pin if can_view_details else "",
+            "channels": channels,
+            "device_id": store.config.device_id,
+        }
+
+    @app.post("/api/account/login-password")
+    def api_account_login_password(req: AccountPasswordLoginRequest, request: Request, response: Response):
+        if _is_remote_request(request) and _is_account_logged_in():
+            raise HTTPException(
+                status_code=403,
+                detail="该主机已强绑定 Cosmic 账号，远程控制台不允许更换其他账号；请使用数字密码或已绑定账号密码解锁。",
+            )
+        try:
+            res = login_cosmicapi_with_password(
+                site=req.site,
+                identifier=req.identifier,
+                password=req.password,
+                terms_accepted=req.terms_accepted,
+                totp_code=req.totp_code,
+                flow_token=req.flow_token,
+            )
+            if res.get("two_fa_required"):
+                return {"ok": False, **res}
+            store.update({"cosmic_account": res})
+            _set_remote_cookie(response, request)
+            t_st = tunnel.start()
+            bound = None
+            try:
+                bound = _sync_cloud_channel(res, t_st)
+            except Exception as be:
+                bound = {"ok": False, "error": str(be)}
+            return {
+                "ok": True,
+                "account": store.config.cosmic_account,
+                "dashboard_pin": store.config.dashboard_pin,
+                "tunnel": t_st,
+                "cloud_binding": bound,
+            }
+        except Exception as e:
+            raise HTTPException(status_code=400, detail=str(e))
+
+    def _caller_ip(request: Request) -> str:
+        xff = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
+        if xff:
+            return xff
+        xri = (request.headers.get("x-real-ip") or "").strip()
+        if xri:
+            return xri
+        return (request.client.host if request.client else "unknown") or "unknown"
+
+    def _require_remote_unlocked_if_remote(request: Request) -> None:
+        if _is_remote_request(request) and not _is_remote_unlocked(request):
+            raise HTTPException(
+                status_code=401,
+                detail="REMOTE_UNLOCK_REQUIRED",
+            )
+
+    @app.post("/api/account/remote-unlock")
+    def api_account_remote_unlock(req: RemoteUnlockRequest, request: Request, response: Response):
+        acc = dict(store.config.cosmic_account or {})
+        if not acc.get("logged_in"):
+            raise HTTPException(status_code=400, detail="主机尚未绑定 Cosmic 账号，请先完成首次账号绑定。")
+        method = (req.method or "pin").strip().lower()
+        if method == "pin":
+            ip = _caller_ip(request)
+            now = time.time()
+            with _pin_lock:
+                locked_until = _pin_locked_until.get(ip, 0.0)
+                if locked_until > now:
+                    remain = max(1, int(locked_until - now))
+                    raise HTTPException(
+                        status_code=429,
+                        detail=f"远程密码连续输错次数过多，请 {remain} 秒后重试，或使用已绑定 Cosmic 账号密码解锁。",
+                    )
+            pin = (req.pin or "").strip()
+            expected = (store.config.dashboard_pin or "").strip()
+            if not pin or not expected or not hmac.compare_digest(pin, expected):
+                with _pin_lock:
+                    window = [ts for ts in _pin_failures.get(ip, []) if (now - ts) < 600.0]
+                    window.append(now)
+                    _pin_failures[ip] = window
+                    if len(window) >= 5:
+                        _pin_locked_until[ip] = now + 600.0
+                        _pin_failures[ip] = []
+                        raise HTTPException(
+                            status_code=429,
+                            detail="远程密码连续输错 5 次，已临时锁定 10 分钟；请稍后重试或使用已绑定 Cosmic 账号密码解锁。",
+                        )
+                raise HTTPException(status_code=400, detail="远程控制台数字密码（PIN）错误，请核对主机端设置的 4–6 位密码。")
+            with _pin_lock:
+                _pin_failures.pop(ip, None)
+                _pin_locked_until.pop(ip, None)
+            _set_remote_cookie(response, request)
+            return {"ok": True, "remote_unlocked": True, "method": "pin"}
+
+        if method == "password":
+            # STRICT LOCKED-ACCOUNT VERIFICATION: ONLY verifies against the host's bound account!
+            bound_site = "cn" if acc.get("site") == "cn" else "global"
+            bound_ident = str(acc.get("login_identifier") or acc.get("phone") or acc.get("username") or "").strip()
+            if not bound_ident:
+                raise HTTPException(status_code=400, detail="主机绑定账号缺少可验证标识，请使用 4–6 位数字密码解锁。")
+            try:
+                res = login_cosmicapi_with_password(
+                    site=bound_site,
+                    identifier=bound_ident,
+                    password=req.password,
+                    terms_accepted=True,
+                    totp_code=req.totp_code,
+                    flow_token=req.flow_token,
+                )
+                if res.get("two_fa_required"):
+                    return {"ok": False, **res}
+                _set_remote_cookie(response, request)
+                return {"ok": True, "remote_unlocked": True, "method": "password"}
+            except Exception as e:
+                raise HTTPException(status_code=400, detail=str(e))
+
+        raise HTTPException(status_code=400, detail="不支持的远程解锁方式")
+
+    @app.post("/api/account/remote-lock")
+    def api_account_remote_lock(request: Request, response: Response):
+        _clear_remote_cookie(response, request)
+        return {"ok": True, "remote_unlocked": False}
+
+    @app.get("/api/account/dashboard-pin")
+    def api_get_dashboard_pin(request: Request):
+        if not _is_account_logged_in() or (_is_remote_request(request) and not _is_remote_unlocked(request)):
+            raise HTTPException(status_code=401, detail="UNAUTHORIZED")
+        return {"pin": store.config.dashboard_pin, "version": store.config.dashboard_pin_version}
+
+    @app.post("/api/account/dashboard-pin")
+    def api_set_dashboard_pin(req: DashboardPinUpdateRequest, request: Request, response: Response):
+        if not _is_account_logged_in() or (_is_remote_request(request) and not _is_remote_unlocked(request)):
+            raise HTTPException(status_code=401, detail="UNAUTHORIZED")
+        raw = (req.pin or "").strip()
+        if raw.lower() == "random" or not raw:
+            new_pin = f"{secrets.randbelow(900000) + 100000}"
+        else:
+            if not raw.isdigit() or not (4 <= len(raw) <= 6):
+                raise HTTPException(status_code=400, detail="远程控制台数字密码必须为 4 至 6 位纯数字。")
+            new_pin = raw
+        next_ver = int(store.config.dashboard_pin_version or 1) + 1
+        store.update({"dashboard_pin": new_pin, "dashboard_pin_version": next_ver})
+        # Refresh current caller's remote cookie if caller is already unlocked remotely
+        if _is_remote_request(request):
+            _set_remote_cookie(response, request)
+        return {"ok": True, "pin": new_pin, "version": next_ver}
+
+    @app.post("/api/account/oauth/start")
+    def api_account_oauth_start(req: AccountOAuthStartRequest, request: Request):
+        _require_remote_unlocked_if_remote(request)
+        try:
+            return start_cosmicapi_oauth(req.site, store.config.gateway_port)
+        except Exception as e:
+            raise HTTPException(status_code=502, detail=f"CosmicAPI 授权初始化失败: {e}")
+
+    @app.get("/callback")
+    def api_oauth_callback(code: str = "", state: str = ""):
+        if not code or not state:
+            return HTMLResponse("<h3>缺少授权参数</h3>", status_code=400)
+        try:
+            acc = exchange_cosmicapi_oauth(code, state)
+            store.update({"cosmic_account": acc})
+            # Auto-start tunnel & bind channel immediately after CosmicAPI sign-in!
+            t_st = tunnel.start()
+            try:
+                _sync_cloud_channel(acc, t_st)
+            except Exception:
+                pass
+            return HTMLResponse(
+                """<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>CosmicAPI 授权成功</title>
+                <body style="margin:0;min-height:100dvh;display:grid;place-items:center;background:#eef4fb;font:15px/1.6 system-ui,-apple-system,sans-serif;color:#09111f">
+                <div style="padding:28px 34px;border-radius:20px;background:rgba(255,255,255,.88);border:1px solid rgba(14,165,233,.3);box-shadow:0 24px 60px rgba(9,17,31,.09);text-align:center">
+                <h2 style="margin:0 0 8px;color:#0284c7">CosmicAPI 账号已登录并自动绑定本机算力！</h2>
+                <p style="margin:0;color:#475569">你可以关闭此标签页并返回 CosmicVLLM 控制台。</p>
+                <script>setTimeout(()=>window.close(), 1800);</script></div></body></html>"""
+            )
+        except Exception as e:
+            return HTMLResponse(f"<h3>授权失败: {e}</h3>", status_code=400)
+
+    @app.post("/api/account/login-token")
+    def api_account_login_token(req: AccountTokenLoginRequest, request: Request, response: Response):
+        if _is_remote_request(request) and _is_account_logged_in():
+            raise HTTPException(
+                status_code=403,
+                detail="该主机已强绑定 Cosmic 账号，远程控制台不允许更换其他账号；请使用数字密码或已绑定账号密码解锁。",
+            )
+        try:
+            acc = login_cosmicapi_with_token(req.site, req.username, req.api_token)
+            store.update({"cosmic_account": acc})
+            _set_remote_cookie(response, request)
+            # Auto-enable built-in tunnel & bind cloud compute channel!
+            t_st = tunnel.start()
+            bound = None
+            try:
+                bound = _sync_cloud_channel(acc, t_st)
+            except Exception as be:
+                bound = {"ok": False, "error": str(be)}
+            return {"ok": True, "account": store.config.cosmic_account, "dashboard_pin": store.config.dashboard_pin, "tunnel": t_st, "cloud_binding": bound}
+        except Exception as e:
+            raise HTTPException(status_code=400, detail=str(e))
+
+    @app.post("/api/account/bind-channel")
+    def api_account_bind_channel(req: CloudBindRequest, request: Request):
+        _require_remote_unlocked_if_remote(request)
+        acc = dict(store.config.cosmic_account or {})
+        if not acc.get("logged_in"):
+            raise HTTPException(status_code=401, detail="请先登录 CosmicAPI 账号")
+        t_st = tunnel.status()
+        if not t_st.get("connected"):
+            t_st = tunnel.start()
+        res = _sync_cloud_channel(acc, t_st, custom_name=req.channel_name.strip())
+        return {"ok": True, "channel": res.get("channel"), "tunnel": t_st}
+
+    @app.post("/api/account/unbind-channel")
+    def api_account_unbind_channel(request: Request):
+        _require_remote_unlocked_if_remote(request)
+        acc = dict(store.config.cosmic_account or {})
+        if acc.get("account_id"):
+            try:
+                unbind_cloud_compute_channel(
+                    store.config.tunnel_public_origin,
+                    str(acc["account_id"]),
+                    store.config.device_id,
+                    tunnel_secret=store.config.tunnel_secret,
+                )
+            except Exception:
+                pass
+        acc["channel_bound"] = False
+        acc.pop("channel", None)
+        store.update({"cosmic_account": acc})
+        return {"ok": True}
+
+    @app.post("/api/account/logout")
+    def api_account_logout(request: Request, response: Response):
+        _require_remote_unlocked_if_remote(request)
+        acc = dict(store.config.cosmic_account or {})
+        if acc.get("account_id"):
+            try:
+                unbind_cloud_compute_channel(
+                    store.config.tunnel_public_origin,
+                    str(acc["account_id"]),
+                    store.config.device_id,
+                    tunnel_secret=store.config.tunnel_secret,
+                )
+            except Exception:
+                pass
+        store.update({"cosmic_account": {}})
+        _clear_remote_cookie(response, request)
+        return {"ok": True}
+
+    # ---------------- Hardware Tokens Calculator ----------------
+
+    @app.post("/api/calculator/estimate")
+    def api_calc_estimate(req: HardwareCalcRequest):
+        ed = resolve_edition(req.edition)
+        return estimate_hardware_performance(
+            gpu_model=req.gpu_model,
+            gpu_count=req.gpu_count,
+            ram_gb=req.ram_gb,
+            pcie_gen=req.pcie_gen,
+            ram_type=req.ram_type,
+            ram_channels=req.ram_channels,
+            ssd_gb=req.ssd_gb,
+            hdd_gb=req.hdd_gb,
+            hdd_tb=req.hdd_tb,
+            quant_level=req.quant_level,
+            concurrency=req.concurrency,
+            context_k=req.context_k,
+            linux_gpu_unlock=req.linux_gpu_unlock,
+            edition=ed,
+        )
+
+    # ---------------- Local Model Library ----------------
+
+    @app.get("/api/library")
+    def api_library():
+        hw = _hw()
+        items = scan_library(store.config.model_dirs, hw)
+        clean_dirs = [d for d in store.config.model_dirs if "freetoken" not in d.lower() and "strata" not in d.lower()]
+        return {"models": items, "model_dirs": clean_dirs or [store.config.download_dir], "count": len(items)}
+
+    @app.delete("/api/library/{model_id}")
+    def api_delete_model(model_id: str):
+        hw = _hw()
+        items = scan_library(store.config.model_dirs, hw)
+        target = next((m for m in items if m["id"] == model_id), None)
+        if not target:
+            raise HTTPException(status_code=404, detail="Model not found")
+        st = supervisor.status()
+        if st.get("model") and st["model"].get("id") == model_id:
+            supervisor.eject()
+        p = target["path"]
+        if target.get("format") == "gguf" and int(target.get("shards") or 1) > 1 and os.path.isfile(p):
+            fn = os.path.basename(p)
+            m = SHARD_RE.match(fn)
+            if m:
+                prefix = m.group(1)
+                parent = os.path.dirname(p)
+                for sibling in os.listdir(parent):
+                    sm = SHARD_RE.match(sibling)
+                    if sm and sm.group(1) == prefix:
+                        sp = os.path.join(parent, sibling)
+                        if os.path.isfile(sp):
+                            os.remove(sp)
+            elif os.path.isfile(p):
+                os.remove(p)
+        elif os.path.isdir(p):
+            shutil.rmtree(p)
+        elif os.path.isfile(p):
+            os.remove(p)
+        return {"deleted": True, "id": model_id}
+
+    # ---------------- Runtime Load / Eject / Logs ----------------
+
+    @app.get("/api/runtime/status")
+    def api_runtime_status():
+        return supervisor.status()
+
+    @app.get("/api/runtime/logs")
+    def api_runtime_logs(tail: int = 120):
+        return {"lines": supervisor.logs(tail=tail)}
+
+    @app.post("/api/runtime/load")
+    def api_runtime_load(req: LoadRequest):
+        hw = _hw()
+        items = scan_library(store.config.model_dirs, hw)
+        target = next((m for m in items if m["id"] == req.model_id), None)
+        if not target:
+            raise HTTPException(status_code=404, detail=f"Model {req.model_id} not found in library")
+        target = dict(target)
+        target["host_vram_gib"] = hw.get("total_vram_gib") or 0.0
+        try:
+            res = supervisor.load(
+                model=target,
+                mode=req.mode,
+                engine_override=req.engine,
+                context_length=req.context_length,
+                kv_cache=req.kv_cache,
+                speculative=req.speculative,
+            )
+            acc = store.config.cosmic_account or {}
+            if acc.get("logged_in") and acc.get("channel_bound"):
+                try:
+                    _sync_cloud_channel(acc, tunnel.status())
+                except Exception:
+                    pass
+            return res
+        except Exception as e:
+            raise HTTPException(status_code=400, detail=str(e))
+
+    @app.post("/api/runtime/eject")
+    def api_runtime_eject():
+        return supervisor.eject()
+
+    # ---------------- Triple Hub: ModelScope + GitHub + HuggingFace ----------------
+
+    @app.get("/api/hub/featured")
+    def api_hub_featured():
+        return {"items": get_featured_models(_hw())}
+
+    @app.get("/api/hub/search")
+    def api_hub_search(source: str = "modelscope", q: str = "Qwen3", page: int = 1, page_size: int = 18):
+        try:
+            hw = _hw()
+            if source == "modelscope":
+                return search_modelscope(q, page=page, page_size=page_size, hw=hw)
+            if source == "github":
+                return search_github(q, page=page, page_size=page_size)
+            return search_huggingface(q, page=page, page_size=page_size, mirror=store.config.hf_mirror)
+        except Exception as e:
+            raise HTTPException(status_code=502, detail=f"Hub search error ({source}): {e}")
+
+    @app.post("/api/hub/quick-download")
+    def api_hub_quick_download(req: QuickDownloadRequest):
+        src = (req.source or "modelscope").strip().lower()
+        repo = req.repo_id.strip()
+        if not repo:
+            raise HTTPException(status_code=400, detail="repo_id is required")
+        try:
+            hw = _hw()
+            if src == "modelscope":
+                listed = list_modelscope_files(repo, hw)
+            elif src == "github":
+                listed = list_github_files(repo, hw)
+            else:
+                listed = list_huggingface_files(repo, hw, mirror=store.config.hf_mirror)
+            files = listed.get("files") or []
+            chosen = pick_recommended_file(files, hw, req.preferred_file)
+            if not chosen:
+                raise HTTPException(status_code=404, detail=f"未在 {repo} 找到可直接下载的 GGUF / SafeTensors 权重文件")
+            started_tasks = []
+            for f in chosen:
+                started_tasks.append(
+                    downloads.start(
+                        source=src,
+                        repo_id=repo,
+                        filename=f.get("name") or f.get("path"),
+                        url=f["download_url"],
+                        dest_dir=store.config.download_dir,
+                        total_bytes=int(f.get("size_bytes") or 0),
+                        expected_sha256=str(f.get("sha256") or ""),
+                    )
+                )
+            return {
+                "ok": True,
+                "source": src,
+                "repo_id": repo,
+                "selected_files": chosen,
+                "tasks": started_tasks,
+            }
+        except HTTPException:
+            raise
+        except Exception as e:
+            raise HTTPException(status_code=502, detail=f"Quick download failed ({src}/{repo}): {e}")
+
+    @app.get("/api/hub/files")
+    def api_hub_files(source: str = "modelscope", repo_id: str = ""):
+        if not repo_id.strip():
+            raise HTTPException(status_code=400, detail="repo_id is required")
+        try:
+            hw = _hw()
+            if source == "modelscope":
+                return list_modelscope_files(repo_id, hw)
+            if source == "github":
+                return list_github_files(repo_id, hw)
+            return list_huggingface_files(repo_id, hw, mirror=store.config.hf_mirror)
+        except Exception as e:
+            raise HTTPException(status_code=502, detail=f"Hub files error ({source}/{repo_id}): {e}")
+
+    # ---------------- Downloads ----------------
+
+    @app.get("/api/downloads")
+    def api_downloads():
+        return {"tasks": downloads.list_tasks()}
+
+    @app.post("/api/downloads")
+    def api_start_download(req: DownloadStartRequest):
+        dest = req.dest_dir or store.config.download_dir
+        return downloads.start(
+            source=req.source,
+            repo_id=req.repo_id,
+            filename=req.filename,
+            url=req.url,
+            dest_dir=dest,
+            total_bytes=req.total_bytes,
+            expected_sha256=req.expected_sha256,
+        )
+
+    @app.post("/api/downloads/{task_id}/cancel")
+    def api_cancel_download(task_id: str):
+        res = downloads.cancel(task_id)
+        if not res:
+            raise HTTPException(status_code=404, detail="Download task not found")
+        return res
+
+    @app.delete("/api/downloads/{task_id}")
+    def api_delete_download(task_id: str):
+        return {"deleted": downloads.delete(task_id)}
+
+    @app.get("/api/gateway/logs")
+    def api_gateway_logs():
+        return {"entries": list(gateway_logs)}
+
+    # ---------------- Unified OpenAI & Anthropic Gateway ----------------
+
+    @app.get("/v1/models")
+    def v1_models(request: Request):
+        _require_api_key(request)
+        st = supervisor.status()
+        data = []
+        if st["status"] == "ready" and st.get("served_model_id"):
+            data.append({
+                "id": st["served_model_id"],
+                "object": "model",
+                "created": int(st.get("ready_at") or time.time()),
+                "owned_by": f"cosmicvllm:{st['engine_id']}",
+            })
+        return {"object": "list", "data": data}
+
+    @app.post("/v1/chat/completions")
+    async def v1_chat_completions(request: Request):
+        _require_api_key(request)
+        st = supervisor.status()
+        if st["status"] != "ready" or not st.get("backend_url"):
+            raise HTTPException(status_code=503, detail=f"No model ready (status={st['status']}). Load a model in CosmicVLLM first.")
+
+        body = await request.json()
+        body["model"] = st["served_model_id"]
+        stream = bool(body.get("stream"))
+        url = f"{st['backend_url']}/v1/chat/completions"
+        eng_label = engine_display_name(st["engine_id"])
+        t0 = time.perf_counter()
+
+        if not stream:
+            async with httpx.AsyncClient(timeout=300.0) as client:
+                r = await client.post(url, json=body)
+            dt_ms = round((time.perf_counter() - t0) * 1000, 1)
+            try:
+                resp_json = r.json()
+            except Exception:
+                resp_json = {
+                    "error": {
+                        "message": f"推理核心返回非 JSON 响应 (HTTP {r.status_code}): {(r.text or '')[:300]}",
+                        "type": "backend_error",
+                    }
+                }
+            usage = resp_json.get("usage") or {} if isinstance(resp_json, dict) else {}
+            gateway_logs.appendleft({
+                "id": uuid.uuid4().hex[:8],
+                "ts": time.time(),
+                "path": "/v1/chat/completions",
+                "engine": eng_label,
+                "model": st["served_model_id"],
+                "status": r.status_code,
+                "latency_ms": dt_ms,
+                "completion_tokens": usage.get("completion_tokens", 0),
+                "stream": False,
+            })
+            return JSONResponse(status_code=r.status_code if r.status_code >= 400 or isinstance(resp_json, dict) and "error" not in resp_json else 502, content=resp_json)
+
+        async def event_stream():
+            chunks_seen = 0
+            first_t = None
+            status_code = 200
+            async with httpx.AsyncClient(timeout=300.0) as client:
+                async with client.stream("POST", url, json=body) as r:
+                    status_code = r.status_code
+                    async for chunk in r.aiter_bytes():
+                        if first_t is None:
+                            first_t = time.perf_counter()
+                        chunks_seen += 1
+                        yield chunk
+            dt_ms = round((time.perf_counter() - t0) * 1000, 1)
+            ttft_ms = round((first_t - t0) * 1000, 1) if first_t else dt_ms
+            gateway_logs.appendleft({
+                "id": uuid.uuid4().hex[:8],
+                "ts": time.time(),
+                "path": "/v1/chat/completions",
+                "engine": eng_label,
+                "model": st["served_model_id"],
+                "status": status_code,
+                "latency_ms": dt_ms,
+                "ttft_ms": ttft_ms,
+                "chunks": chunks_seen,
+                "stream": True,
+            })
+
+        return StreamingResponse(event_stream(), media_type="text/event-stream")
+
+    @app.post("/v1/messages")
+    async def v1_anthropic_messages(request: Request):
+        _require_api_key(request)
+        st = supervisor.status()
+        if st["status"] != "ready" or not st.get("backend_url"):
+            raise HTTPException(status_code=503, detail="No model ready in CosmicVLLM.")
+
+        body = await request.json()
+        eng_label = engine_display_name(st["engine_id"])
+        t0 = time.perf_counter()
+
+        if st.get("supports_anthropic_native"):
+            body["model"] = st["served_model_id"]
+            url = f"{st['backend_url']}/v1/messages"
+            if body.get("stream"):
+                async def passthrough():
+                    async with httpx.AsyncClient(timeout=300.0) as client:
+                        async with client.stream("POST", url, json=body) as r:
+                            async for chunk in r.aiter_bytes():
+                                yield chunk
+                return StreamingResponse(passthrough(), media_type="text/event-stream")
+            async with httpx.AsyncClient(timeout=300.0) as client:
+                r = await client.post(url, json=body)
+            dt_ms = round((time.perf_counter() - t0) * 1000, 1)
+            try:
+                resp_json = r.json()
+            except Exception:
+                resp_json = {"error": {"type": "backend_error", "message": (r.text or "")[:300]}}
+            gateway_logs.appendleft({
+                "id": uuid.uuid4().hex[:8],
+                "ts": time.time(),
+                "path": "/v1/messages",
+                "engine": eng_label,
+                "model": st["served_model_id"],
+                "status": r.status_code,
+                "latency_ms": dt_ms,
+                "stream": False,
+            })
+            return JSONResponse(status_code=r.status_code, content=resp_json)
+
+        oai_msgs: list[dict[str, Any]] = []
+        if body.get("system"):
+            sys_txt = body["system"] if isinstance(body["system"], str) else " ".join(
+                b.get("text", "") for b in body["system"] if isinstance(b, dict)
+            )
+            oai_msgs.append({"role": "system", "content": sys_txt})
+        for m in body.get("messages") or []:
+            c = m.get("content")
+            if isinstance(c, list):
+                c = "\n".join(b.get("text", "") for b in c if isinstance(b, dict) and b.get("type") == "text")
+            oai_msgs.append({"role": m.get("role", "user"), "content": str(c or "")})
+
+        oai_payload = {
+            "model": st["served_model_id"],
+            "messages": oai_msgs,
+            "max_tokens": int(body.get("max_tokens") or 1024),
+            "temperature": float(body.get("temperature", 0.7)),
+            "stream": False,
+        }
+        async with httpx.AsyncClient(timeout=300.0) as client:
+            r = await client.post(f"{st['backend_url']}/v1/chat/completions", json=oai_payload)
+        try:
+            oai = r.json()
+        except Exception:
+            raise HTTPException(status_code=502, detail=f"推理核心返回非 JSON 响应 (HTTP {r.status_code}): {(r.text or '')[:240]}")
+        if r.status_code >= 400:
+            raise HTTPException(status_code=r.status_code, detail=(oai.get("error") or {}).get("message") if isinstance(oai, dict) else str(oai))
+        text = (((oai.get("choices") or [{}])[0].get("message") or {}).get("content")) or ""
+        usage = oai.get("usage") or {}
+        dt_ms = round((time.perf_counter() - t0) * 1000, 1)
+        gateway_logs.appendleft({
+            "id": uuid.uuid4().hex[:8],
+            "ts": time.time(),
+            "path": "/v1/messages",
+            "engine": eng_label,
+            "model": st["served_model_id"],
+            "status": 200,
+            "latency_ms": dt_ms,
+            "completion_tokens": usage.get("completion_tokens", 0),
+            "stream": False,
+        })
+        return {
+            "id": f"msg_{uuid.uuid4().hex[:16]}",
+            "type": "message",
+            "role": "assistant",
+            "model": st["served_model_id"],
+            "content": [{"type": "text", "text": text}],
+            "stop_reason": "end_turn",
+            "usage": {
+                "input_tokens": usage.get("prompt_tokens", 0),
+                "output_tokens": usage.get("completion_tokens", 0),
+            },
+        }
+
+    # ---------------- Serve Built Desktop / Web UI (Tunnel Prefix Aware!) ----------------
+
+    project_root = Path(__file__).resolve().parent.parent
+    ui_candidates = [
+        Path(os.environ["COSMICVLLM_UI_DIR"]) if os.environ.get("COSMICVLLM_UI_DIR") else None,
+        project_root / "desktop" / "dist" / "renderer",
+        project_root / "renderer",
+        project_root.parent / "renderer",
+    ]
+    ui_dir = next((c for c in ui_candidates if c and c.is_dir() and (c / "index.html").is_file()), None)
+    if ui_dir is not None:
+        assets_dir = ui_dir / "assets"
+        if assets_dir.is_dir():
+            app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
+
+        @app.api_route("/favicon.svg", methods=["GET", "HEAD"])
+        def serve_favicon():
+            fav = ui_dir / "favicon.svg"
+            if fav.is_file():
+                return FileResponse(str(fav), media_type="image/svg+xml")
+            raise HTTPException(status_code=404)
+
+        @app.api_route("/cosmic-mark.svg", methods=["GET", "HEAD"])
+        def serve_mark():
+            mk = ui_dir / "cosmic-mark.svg"
+            if mk.is_file():
+                return FileResponse(str(mk), media_type="image/svg+xml")
+            raise HTTPException(status_code=404)
+
+        @app.api_route("/", methods=["GET", "HEAD"])
+        def serve_index(request: Request):
+            idx = ui_dir / "index.html"
+            if not idx.is_file():
+                return {"product": "CosmicVLLM", "version": __version__, "status": "api_only"}
+            prefix = (request.headers.get("x-cosmic-tunnel-prefix") or "").rstrip("/")
+            if not prefix:
+                return FileResponse(str(idx))
+            html = idx.read_text(encoding="utf-8")
+            inject = f'<base href="{prefix}/" /><script>window.__COSMIC_BASE_PATH__={prefix!r};</script>'
+            html = html.replace("<head>", f"<head>\n    {inject}", 1)
+            html = html.replace('src="/assets/', 'src="assets/').replace('href="/assets/', 'href="assets/').replace('href="/favicon.svg', 'href="favicon.svg')
+            return HTMLResponse(html, headers={"Cache-Control": "no-store"})
+
+    # ---------------- Reverse Proxy for Embedded LLaMA-Factory WebUI ----------------
+
+    def _finetune_upstream_base() -> str:
+        st = finetune.status()
+        return f"http://127.0.0.1:{int(st.get('port') or 7860)}"
+
+    async def _proxy_finetune_ui(request: Request, subpath: str = ""):
+        import json as _json
+
+        ft_st = finetune.status()
+        prefix = (request.headers.get("x-cosmic-tunnel-prefix") or "").rstrip("/")
+        mount_prefix = f"{prefix}/finetune-ui"
+        if not ft_st.get("running"):
+            return HTMLResponse(
+                f"""<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+                <body style="margin:0;min-height:100dvh;display:grid;place-items:center;background:#0b1120;color:#e2e8f0;font:14px system-ui">
+                <div style="text-align:center;padding:28px;border-radius:16px;border:1px solid rgba(56,189,248,.25);background:rgba(15,23,42,.85)">
+                <h3 style="margin:0 0 8px;color:#38bdf8">LLaMA-Factory WebUI 尚未启动</h3>
+                <p style="margin:0;color:#94a3b8">请点击上方「启动微调 WebUI」按钮后自动加载界面。</p>
+                </div></body></html>""",
+                status_code=200,
+                headers={"Cache-Control": "no-store"},
+            )
+
+        port = int(ft_st.get("port") or 7860)
+        up_base = f"http://127.0.0.1:{port}"
+        ext_scheme = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip() or request.url.scheme or "http"
+        ext_host = (request.headers.get("x-forwarded-host") or "").split(",")[0].strip() or (request.headers.get("host") or "").strip()
+        if prefix:
+            dash_url = str(tunnel.status().get("dashboard_url") or "")
+            if dash_url.startswith(("http://", "https://")):
+                parsed = urllib.parse.urlparse(dash_url)
+                if parsed.scheme and parsed.netloc:
+                    ext_scheme = parsed.scheme
+                    ext_host = parsed.netloc
+            elif not ext_host:
+                ext_host = "cosmicagi.online"
+        elif not ext_host:
+            ext_host = f"127.0.0.1:{store.config.gateway_port}"
+        external_root = f"{ext_scheme}://{ext_host}{mount_prefix}"
+
+        qs = request.url.query
+        clean_sub = subpath.lstrip("/")
+        target_url = f"{up_base}/{clean_sub}" + (f"?{qs}" if qs else "")
+        strip_req_hdrs = {
+            "host",
+            "content-length",
+            "accept-encoding",
+            "connection",
+            "cookie",
+            "x-cosmic-tunnel-prefix",
+            "x-forwarded-proto",
+            "x-forwarded-host",
+            "x-forwarded-for",
+            "x-real-ip",
+            "forwarded",
+        }
+        fwd_headers = {k: v for k, v in request.headers.items() if k.lower() not in strip_req_hdrs}
+        fwd_headers["accept-encoding"] = "identity"
+        if any(k.lower() == "origin" for k in fwd_headers):
+            fwd_headers = {k: (up_base if k.lower() == "origin" else v) for k, v in fwd_headers.items()}
+        if any(k.lower() == "referer" for k in fwd_headers):
+            fwd_headers = {k: (f"{up_base}/{clean_sub}" if k.lower() == "referer" else v) for k, v in fwd_headers.items()}
+        body = await request.body()
+
+        drop_hdrs = {
+            "content-encoding",
+            "content-length",
+            "transfer-encoding",
+            "connection",
+            "x-frame-options",
+            "content-security-policy",
+        }
+        client = httpx.AsyncClient(timeout=300.0, follow_redirects=False)
+        try:
+            req_out = client.build_request(request.method, target_url, headers=fwd_headers, content=body)
+            resp = await client.send(req_out, stream=True)
+        except Exception as e:
+            await client.aclose()
+            raise HTTPException(status_code=502, detail=f"LLaMA-Factory WebUI 代理连接失败: {e}")
+
+        ct = (resp.headers.get("content-type") or "").lower()
+        out_headers = {k: v for k, v in resp.headers.items() if k.lower() not in drop_hdrs}
+        for k in list(out_headers):
+            if k.lower() == "location":
+                loc = re.sub(rf"^https?://(?:127\.0\.0\.1|localhost):{port}", "", out_headers[k])
+                if loc.startswith("/") and not loc.startswith(mount_prefix):
+                    out_headers[k] = mount_prefix + loc
+
+        if "text/event-stream" in ct:
+            async def _stream_gen():
+                try:
+                    async for chunk in resp.aiter_bytes():
+                        yield chunk
+                finally:
+                    await resp.aclose()
+                    await client.aclose()
+
+            return StreamingResponse(_stream_gen(), status_code=resp.status_code, headers=out_headers, media_type="text/event-stream")
+
+        try:
+            raw = await resp.aread()
+        finally:
+            await resp.aclose()
+            await client.aclose()
+
+        if clean_sub == "manifest.json" and resp.status_code == 404:
+            return JSONResponse(
+                {"name": "LLaMA-Factory", "short_name": "LLaMA-Factory", "display": "standalone"},
+                status_code=200,
+                headers={"Cache-Control": "no-store"},
+            )
+
+        if "text/html" in ct:
+            text = raw.decode("utf-8", errors="replace")
+            text = re.sub(rf"https?://(?:127\.0\.0\.1|localhost):{port}", external_root, text)
+            mount_tail = re.escape(mount_prefix.lstrip("/"))
+            for attr in ("src=", "href="):
+                for quote in ('"', "'"):
+                    target = f"{attr}{quote}{mount_prefix}/"
+                    text = re.sub(
+                        rf"{attr}{quote}/(?!{mount_tail}/)",
+                        lambda _m, t=target: t,
+                        text,
+                    )
+            if "<head>" in text and "<base " not in text:
+                text = text.replace("<head>", f'<head>\n    <base href="{mount_prefix}/" />', 1)
+            text = text.replace('"root":""', f'"root":"{external_root}"').replace('"root": ""', f'"root": "{external_root}"')
+            return HTMLResponse(text, status_code=resp.status_code, headers=out_headers)
+
+        if "application/json" in ct and (clean_sub == "config" or clean_sub.endswith("/config")):
+            try:
+                cfg_obj = _json.loads(raw.decode("utf-8", errors="replace"))
+                if isinstance(cfg_obj, dict):
+                    cfg_obj["root"] = external_root
+                    if cfg_obj.get("root_url"):
+                        cfg_obj["root_url"] = external_root
+                    return JSONResponse(cfg_obj, status_code=resp.status_code, headers=out_headers)
+            except Exception:
+                pass
+
+        return Response(content=raw, status_code=resp.status_code, headers=out_headers, media_type=ct.split(";")[0] or None)
+
+    @app.api_route("/finetune-ui", methods=["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"])
+    async def finetune_ui_root(request: Request):
+        return await _proxy_finetune_ui(request, "")
+
+    @app.api_route("/finetune-ui/{subpath:path}", methods=["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"])
+    async def finetune_ui_subpath(subpath: str, request: Request):
+        return await _proxy_finetune_ui(request, subpath)
+
+    return app

@@ -1,0 +1,561 @@
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import gsap from "gsap";
+import { useGSAP } from "@gsap/react";
+import { api } from "../lib/api";
+import type { HardwareCalcPayload, HardwareSnapshot } from "../types";
+import { IconBolt, IconRefresh, IconSearch } from "../components/Icons";
+
+interface Props {
+  hardware: HardwareSnapshot | null;
+  edition: "windows" | "linux";
+}
+
+function parseIntStrict(raw: string, fallback: number, min: number, max: number): number {
+  const digits = raw.replace(/[^0-9]/g, "");
+  if (!digits) return fallback;
+  const n = Number.parseInt(digits, 10);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, n));
+}
+
+function matchHardwareGpuId(gpuName: string, totalVramGib: number): string {
+  const n = gpuName.toLowerCase();
+  if (n.includes("b200")) return "b200_192g";
+  if (n.includes("h200")) return "h200_141g";
+  if (n.includes("h800")) return "h800_80g";
+  if (n.includes("h100")) return "h100_80g";
+  if (n.includes("h20")) return totalVramGib >= 120 ? "h20_141g" : "h20_96g";
+  if (n.includes("a100")) return totalVramGib >= 60 ? "a100_80g" : "a100_40g";
+  if (n.includes("6000 ada")) return "rtx_6000_ada_48g";
+  if (n.includes("l40s")) return "l40s_48g";
+  if (n.includes("l40")) return "l40_48g";
+  if (n.includes("l20")) return "l20_48g";
+  if (n.includes("l4")) return "l4_24g";
+  if (n.includes("a10")) return "a10_24g";
+  if (n.includes("v100")) return totalVramGib >= 24 ? "v100_32g" : "v100_16g";
+  if (n.includes("p40")) return "tesla_p40_24g";
+  if (n.includes("p100")) return "tesla_p100_16g";
+  if (n.includes("t4")) return "tesla_t4_16g";
+  if (n.includes("5090d")) return "rtx_5090dv2_24g";
+  if (n.includes("5090")) return "rtx_5090_32g";
+  if (n.includes("5080")) return "rtx_5080_16g";
+  if (n.includes("5070 ti")) return "rtx_5070ti_16g";
+  if (n.includes("5060 ti")) return "rtx_5060ti_16g";
+  if (n.includes("4090d")) return totalVramGib >= 36 ? "rtx_4090d_48g" : "rtx_4090d_24g";
+  if (n.includes("4090")) return totalVramGib >= 36 ? "rtx_4090_48g" : "rtx_4090_24g";
+  if (n.includes("4080 super")) return totalVramGib >= 24 ? "rtx_4080s_32g" : "rtx_4080s_16g";
+  if (n.includes("4080")) return totalVramGib >= 24 ? "rtx_4080_32g" : "rtx_4080_16g";
+  if (n.includes("4070 ti")) return "rtx_4070ti_16g";
+  if (n.includes("4070")) return "rtx_4070_12g";
+  if (n.includes("4060 ti")) return "rtx_4060ti_16g";
+  if (n.includes("3090")) return "rtx_3090_24g";
+  if (n.includes("3080")) return totalVramGib >= 16 ? "rtx_3080_20g" : "rtx_3080_10g";
+  if (n.includes("3070")) return "rtx_3070_8g";
+  if (n.includes("3060")) return "rtx_3060_12g";
+  if (n.includes("2080 ti")) return totalVramGib >= 16 ? "rtx_2080ti_22g" : "rtx_2080ti_11g";
+  return "rtx_3080_20g";
+}
+
+export const CalculatorView: React.FC<Props> = ({ hardware, edition }) => {
+  const rootRef = useRef<HTMLDivElement | null>(null);
+
+  const [gpuModel, setGpuModel] = useState("rtx_4090_48g");
+  const [gpuFilter, setGpuFilter] = useState("");
+  const [gpuCountStr, setGpuCountStr] = useState("1");
+  const [ramGbStr, setRamGbStr] = useState("128");
+  const [ramType, setRamType] = useState<"ddr4" | "ddr5">("ddr5");
+  const [ramChannelsStr, setRamChannelsStr] = useState("4");
+  const [pcieGen, setPcieGen] = useState<number>(4);
+  const [ssdGbStr, setSsdGbStr] = useState("1000");
+  const [hddGbStr, setHddGbStr] = useState("4000");
+  const [concurrencyStr, setConcurrencyStr] = useState("4");
+  const [contextKStr, setContextKStr] = useState("16");
+  const [quantLevel, setQuantLevel] = useState<"q4" | "q8" | "fp16">("q4");
+  const [gpuUnlock, setGpuUnlock] = useState<boolean>(edition === "linux");
+  const [onlyRunnable, setOnlyRunnable] = useState<boolean>(false);
+
+  const [data, setData] = useState<HardwareCalcPayload | null>(null);
+  const [loading, setLoading] = useState(false);
+
+  const gpuCount = parseIntStrict(gpuCountStr, 1, 1, 64);
+  const ramGb = parseIntStrict(ramGbStr, 128, 8, 16384);
+  const ramChannels = parseIntStrict(ramChannelsStr, 4, 1, 24);
+  const ssdGb = parseIntStrict(ssdGbStr, 1000, 0, 65536);
+  const hddGb = parseIntStrict(hddGbStr, 4000, 0, 131072);
+  const concurrency = parseIntStrict(concurrencyStr, 1, 1, 256);
+  const contextK = parseIntStrict(contextKStr, 8, 2, 256);
+
+  const syncFromLocalHardware = () => {
+    if (!hardware) return;
+    const g0 = hardware.gpus?.[0];
+    if (g0) {
+      const perCardVram = g0.vram_total_mib / 1024;
+      setGpuModel(matchHardwareGpuId(g0.name, perCardVram));
+      setGpuCountStr(String(Math.max(1, hardware.gpus.length)));
+      setPcieGen(Math.max(3, Math.min(5, g0.pcie_gen || 4)));
+    }
+    setRamGbStr(String(Math.max(16, Math.round(hardware.ram.total_gib))));
+    const totalDiskGb = hardware.disks.reduce((acc, d) => acc + d.total_gib, 0);
+    if (totalDiskGb > 0) {
+      setSsdGbStr(String(Math.min(8000, Math.round(totalDiskGb))));
+    }
+  };
+
+  useEffect(() => {
+    let alive = true;
+    const timer = window.setTimeout(() => {
+      setLoading(true);
+      api
+        .estimateHardware({
+          gpu_model: gpuModel,
+          gpu_count: gpuCount,
+          ram_gb: ramGb,
+          pcie_gen: pcieGen,
+          ram_type: ramType,
+          ram_channels: ramChannels,
+          ssd_gb: ssdGb,
+          hdd_gb: hddGb,
+          quant_level: quantLevel,
+          concurrency,
+          context_k: contextK,
+          linux_gpu_unlock: gpuUnlock,
+          edition,
+        })
+        .then((res) => {
+          if (alive) setData(res);
+        })
+        .catch(() => {})
+        .finally(() => {
+          if (alive) setLoading(false);
+        });
+    }, 100);
+    return () => {
+      alive = false;
+      window.clearTimeout(timer);
+    };
+  }, [gpuModel, gpuCount, ramGb, pcieGen, ramType, ramChannels, ssdGb, hddGb, quantLevel, concurrency, contextK, gpuUnlock, edition]);
+
+  useGSAP(
+    () => {
+      const mm = gsap.matchMedia();
+      mm.add("(prefers-reduced-motion: no-preference)", () => {
+        gsap.from(".calc-kpi", {
+          y: 12,
+          opacity: 0,
+          duration: 0.34,
+          stagger: 0.05,
+          ease: "power2.out",
+          clearProps: "transform,opacity",
+        });
+      });
+    },
+    { scope: rootRef },
+  );
+
+  const groupedGpus = useMemo(() => {
+    const list = data?.catalog?.gpus || [];
+    const q = gpuFilter.trim().toLowerCase();
+    const filtered = q ? list.filter((g) => g.name.toLowerCase().includes(q) || g.id.toLowerCase().includes(q)) : list;
+    const map = new Map<string, typeof list>();
+    for (const item of filtered) {
+      if (!map.has(item.group)) map.set(item.group, []);
+      map.get(item.group)!.push(item);
+    }
+    return Array.from(map.entries());
+  }, [data?.catalog?.gpus, gpuFilter]);
+
+  const rows = useMemo(() => {
+    const all = data?.models || [];
+    return onlyRunnable ? all.filter((r) => r.status !== "insufficient") : all;
+  }, [data?.models, onlyRunnable]);
+
+  const intInputProps = (val: string, setter: (v: string) => void) => ({
+    type: "text" as const,
+    inputMode: "numeric" as const,
+    pattern: "[0-9]*",
+    className: "input input-num",
+    value: val,
+    onChange: (e: React.ChangeEvent<HTMLInputElement>) => setter(e.target.value.replace(/[^0-9]/g, "")),
+  });
+
+  const formatParams = (p: number) => (p >= 1000 ? `${(p / 1000).toFixed(p % 1000 === 0 ? 0 : 1)}T (${p}B)` : `${p}B`);
+  const gpuSupportsUnlock = data?.inputs?.gpu_supports_unlock ?? true;
+
+  return (
+    <div ref={rootRef} className="page-scroll scroll-area">
+      <div className="page-header">
+        <div>
+          <p className="page-eyebrow">TOKENS & CONCURRENCY ENGINE</p>
+          <h1 className="page-title">Tokens 算力与并发计算器</h1>
+          <p className="page-sub">
+            内置 44 款主流消费级/魔改大显存/企业级显卡 · 覆盖 0.5B 至 3000B 全参数量 · 真实扣除 KV Cache 与内存通道带宽瓶颈
+          </p>
+        </div>
+
+        <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+          <button type="button" className="btn" onClick={syncFromLocalHardware} disabled={!hardware}>
+            <IconRefresh size={14} />
+            读取本机硬件
+          </button>
+          <button
+            type="button"
+            className={`btn ${gpuUnlock && gpuSupportsUnlock ? "btn-primary" : ""}`}
+            onClick={() => setGpuUnlock((v) => !v)}
+            title={data?.summary?.unlock_effect_note || "切换是否激活 GPU Unlock Prefill 首字算力解封"}
+          >
+            <IconBolt size={14} />
+            {!gpuSupportsUnlock
+              ? "GPU Unlock: 企业/50系免解封"
+              : gpuUnlock
+                ? "GPU Unlock: 已开启 (Prefill +38%)"
+                : "GPU Unlock: 未开启"}
+          </button>
+        </div>
+      </div>
+
+      {/* Hardware Parameter Matrix */}
+      <section className="glass-card hud-card" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: 14 }}>
+          <div style={{ gridColumn: "span 2", minWidth: 260, display: "flex", flexDirection: "column", gap: 6 }}>
+            <label style={{ fontSize: 12, fontWeight: 700, color: "var(--ink-secondary)" }}>
+              GPU 显卡型号（全系列 {data?.catalog?.gpus?.length || 44} 款）
+            </label>
+            <div style={{ display: "grid", gridTemplateColumns: "150px minmax(0, 1fr)", gap: 8 }}>
+              <div style={{ position: "relative" }}>
+                <span
+                  style={{
+                    position: "absolute",
+                    left: 10,
+                    top: "50%",
+                    transform: "translateY(-50%)",
+                    color: "var(--ink-muted)",
+                    display: "grid",
+                    placeItems: "center",
+                  }}
+                >
+                  <IconSearch size={13} />
+                </span>
+                <input
+                  type="text"
+                  className="input"
+                  style={{ paddingLeft: 30, fontSize: 12 }}
+                  placeholder="快速筛卡..."
+                  value={gpuFilter}
+                  onChange={(e) => setGpuFilter(e.target.value)}
+                />
+              </div>
+              <select
+                className="select"
+                value={gpuModel}
+                onChange={(e) => setGpuModel(e.target.value)}
+                aria-label="选择 GPU 显卡型号"
+              >
+                {groupedGpus.map(([groupName, gpus]) => (
+                  <optgroup key={groupName} label={groupName}>
+                    {gpus.map((g) => (
+                      <option key={g.id} value={g.id}>
+                        {g.name} · {g.vram_gib}G · {g.bw_gbs} GB/s
+                      </option>
+                    ))}
+                  </optgroup>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+            <label style={{ fontSize: 12, fontWeight: 700, color: "var(--ink-secondary)" }}>显卡数量 (张)</label>
+            <input {...intInputProps(gpuCountStr, setGpuCountStr)} placeholder="1" />
+          </div>
+
+          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+            <label style={{ fontSize: 12, fontWeight: 700, color: "var(--ink-secondary)" }}>系统内存 RAM (GB)</label>
+            <input {...intInputProps(ramGbStr, setRamGbStr)} placeholder="128" />
+          </div>
+
+          <div style={{ gridColumn: "span 2", minWidth: 260, display: "flex", flexDirection: "column", gap: 6 }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
+              <label style={{ fontSize: 12, fontWeight: 700, color: "var(--ink-secondary)" }}>
+                内存代数 & 通道数（影响大模型混跑速度）
+              </label>
+              <span style={{ fontSize: 11.5, fontFamily: "var(--font-mono)", fontWeight: 700, color: "var(--cyan-600)" }}>
+                实测带宽 {data?.summary?.ram_bw_gbs || "—"} GB/s
+              </span>
+            </div>
+            <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+              <div className="seg-pills">
+                <button
+                  type="button"
+                  className={`seg-btn ${ramType === "ddr4" ? "active" : ""}`}
+                  onClick={() => setRamType("ddr4")}
+                >
+                  DDR4
+                </button>
+                <button
+                  type="button"
+                  className={`seg-btn ${ramType === "ddr5" ? "active" : ""}`}
+                  onClick={() => setRamType("ddr5")}
+                >
+                  DDR5
+                </button>
+              </div>
+              <div className="seg-pills">
+                {[2, 4, 8, 12].map((ch) => (
+                  <button
+                    key={ch}
+                    type="button"
+                    className={`seg-btn ${ramChannels === ch ? "active" : ""}`}
+                    onClick={() => setRamChannelsStr(String(ch))}
+                  >
+                    {ch}通道
+                  </button>
+                ))}
+              </div>
+              <div style={{ display: "flex", alignItems: "center", gap: 5, minWidth: 84, flex: "0 0 88px" }}>
+                <input {...intInputProps(ramChannelsStr, setRamChannelsStr)} placeholder="4" title="自定义内存通道数（整数）" />
+                <span style={{ fontSize: 11.5, color: "var(--ink-muted)", whiteSpace: "nowrap" }}>通道</span>
+              </div>
+            </div>
+          </div>
+
+          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+            <label style={{ fontSize: 12, fontWeight: 700, color: "var(--ink-secondary)" }}>PCIe 总线代数</label>
+            <div className="seg-pills" style={{ width: "100%", justifyContent: "space-between" }}>
+              {[3, 4, 5].map((g) => (
+                <button
+                  key={g}
+                  type="button"
+                  style={{ flex: 1 }}
+                  className={`seg-btn ${pcieGen === g ? "active" : ""}`}
+                  onClick={() => setPcieGen(g)}
+                >
+                  PCIe {g}.0
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+            <label style={{ fontSize: 12, fontWeight: 700, color: "var(--ink-secondary)" }}>NVMe 固态 SSD (GB)</label>
+            <input {...intInputProps(ssdGbStr, setSsdGbStr)} placeholder="1000" />
+          </div>
+
+          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+            <label style={{ fontSize: 12, fontWeight: 700, color: "var(--ink-secondary)" }}>机械硬盘 HDD (GB)</label>
+            <input {...intInputProps(hddGbStr, setHddGbStr)} placeholder="4000" />
+          </div>
+
+          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+            <label style={{ fontSize: 12, fontWeight: 700, color: "var(--cyan-600)" }}>模拟并发用户数 (路)</label>
+            <input {...intInputProps(concurrencyStr, setConcurrencyStr)} placeholder="4" />
+          </div>
+
+          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+            <label style={{ fontSize: 12, fontWeight: 700, color: "var(--cyan-600)" }}>单路上下文长度 (K tokens)</label>
+            <input {...intInputProps(contextKStr, setContextKStr)} placeholder="16" />
+          </div>
+
+          <div style={{ gridColumn: "span 2", minWidth: 260, display: "flex", flexDirection: "column", gap: 6 }}>
+            <label style={{ fontSize: 12, fontWeight: 700, color: "var(--ink-secondary)" }}>模型量化压缩档位</label>
+            <div className="seg-pills" style={{ width: "100%" }}>
+              {(
+                [
+                  { id: "q4", label: "Q4 高压缩 (4-bit)" },
+                  { id: "q8", label: "Q8 均衡 (8-bit)" },
+                  { id: "fp16", label: "FP16 原生 (16-bit)" },
+                ] as const
+              ).map((q) => (
+                <button
+                  key={q.id}
+                  type="button"
+                  style={{ flex: 1 }}
+                  className={`seg-btn ${quantLevel === q.id ? "active" : ""}`}
+                  onClick={() => setQuantLevel(q.id)}
+                >
+                  {q.label}
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+
+        {(data?.inputs?.gpu_note || data?.summary?.unlock_effect_note) && (
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", paddingTop: 4, borderTop: "1px solid var(--line)" }}>
+            {data?.inputs?.gpu_note && <span className="tag cyan">💡 {data.inputs.gpu_note}</span>}
+            {data?.summary?.unlock_effect_note && <span className="tag">⚡ {data.summary.unlock_effect_note}</span>}
+          </div>
+        )}
+      </section>
+
+      {/* 4 Live Computed KPI Tiles */}
+      <div className="grid-4">
+        <div className="kpi-tile calc-kpi">
+          <div className="kpi-label">统一可用算力池 (显存 + 内存)</div>
+          <div className="kpi-value">{data ? `${data.summary.unified_pool_gib} GiB` : "—"}</div>
+          <div className="kpi-sub">
+            VRAM {data?.inputs.total_vram_gib || 0}G ({data?.summary.vram_bw_gbs || 0} GB/s) · {ramType.toUpperCase()} {ramChannels}通道{" "}
+            {data?.summary.ram_bw_gbs || 0} GB/s · PCIe {data?.summary.pcie_bw_gbs || 0} GB/s
+          </div>
+        </div>
+        <div className="kpi-tile calc-kpi">
+          <div className="kpi-label">最高可流畅部署参数量</div>
+          <div className="kpi-value" style={{ color: "var(--cyan-600)" }}>
+            {data ? (data.summary.max_deployable_b > 0 ? formatParams(data.summary.max_deployable_b) : "不足") : "—"}
+          </div>
+          <div className="kpi-sub">
+            {data?.inputs.gpu_count || 1} × {data?.inputs.gpu_name || "GPU"} · {quantLevel.toUpperCase()} · {contextK}K 上下文
+          </div>
+        </div>
+        <div className="kpi-tile calc-kpi">
+          <div className="kpi-label">单人独享峰值速度</div>
+          <div className="kpi-value" style={{ color: "var(--ok)" }}>
+            {data ? `${data.summary.peak_tps} tok/s` : "—"}
+          </div>
+          <div className="kpi-sub">
+            全显存驻留 · {data?.inputs.linux_gpu_unlock ? "GPU Unlock Prefill +38%" : "标准计算内核"}
+          </div>
+        </div>
+        <div className="kpi-tile calc-kpi">
+          <div className="kpi-label">{concurrency} 路并发合计总吞吐</div>
+          <div className="kpi-value" style={{ color: "var(--indigo-500)" }}>
+            {data ? `${data.summary.peak_total_tps} tok/s` : "—"}
+          </div>
+          <div className="kpi-sub">
+            {concurrency} 人全部总和（非单人速度）· 单路上下文 {contextK}K
+          </div>
+        </div>
+      </div>
+
+      {/* Pure Ascending 0.5B -> 3000B Matrix Table */}
+      <section style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 10 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+            <h2 style={{ margin: 0, fontSize: 16, fontWeight: 800 }}>0.5B → 3000B 全参数量速度与并发测算表</h2>
+            {loading && <span className="tag cyan">测算中...</span>}
+          </div>
+          <div className="seg-pills">
+            <button
+              type="button"
+              className={`seg-btn ${!onlyRunnable ? "active" : ""}`}
+              onClick={() => setOnlyRunnable(false)}
+            >
+              全部 {data?.models.length || 19} 档
+            </button>
+            <button
+              type="button"
+              className={`seg-btn ${onlyRunnable ? "active" : ""}`}
+              onClick={() => setOnlyRunnable(true)}
+            >
+              仅看可部署
+            </button>
+          </div>
+        </div>
+
+        <div className="glass-table-wrap">
+          <table className="glass-table">
+            <thead>
+              <tr>
+                <th>参数规模 & 代表模型</th>
+                <th>权重 / KV体积</th>
+                <th>部署状态 / 推理模式</th>
+                <th>单人速度 (1路独享)</th>
+                <th>首字速度 (Prefill)</th>
+                <th>上限并发 (防OOM)</th>
+                <th>{concurrency}路 · 每人速度</th>
+                <th>{concurrency}路 · 合计总吞吐</th>
+                <th>最大上下文</th>
+                <th>加载耗时</th>
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((r) => {
+                const badgeCls =
+                  r.status === "ready"
+                    ? "ok"
+                    : r.status === "playable"
+                      ? "cyan"
+                      : r.status === "slow"
+                        ? "warn"
+                        : "danger";
+                const speedBarPct = Math.min(100, Math.round((Math.log10(Math.max(1, r.decode_tps)) / 2.7) * 100));
+                return (
+                  <tr key={r.id} style={{ opacity: r.status === "insufficient" ? 0.56 : 1 }}>
+                    <td>
+                      <div style={{ display: "flex", alignItems: "center", gap: 7 }}>
+                        <span style={{ fontWeight: 800, fontFamily: "var(--font-mono)" }}>
+                          {r.params_b >= 1000 ? `${r.params_b / 1000}T` : `${r.params_b}B`}
+                        </span>
+                        <span className={`tag ${r.is_moe ? "indigo" : ""}`} style={{ height: 20, fontSize: 10.5 }}>
+                          {r.is_moe ? `MoE · 激活${r.active_b}B` : "稠密"}
+                        </span>
+                      </div>
+                      <div style={{ fontSize: 11.5, color: "var(--ink-muted)", marginTop: 2 }}>{r.example}</div>
+                    </td>
+                    <td style={{ fontFamily: "var(--font-mono)", fontWeight: 700 }}>
+                      <div>{r.size_gib} GiB</div>
+                      <div style={{ fontSize: 10.5, fontWeight: 500, color: "var(--ink-muted)" }}>
+                        单路KV {r.kv_cache_gib ?? "—"}G
+                      </div>
+                    </td>
+                    <td>
+                      <div style={{ display: "flex", flexDirection: "column", gap: 3, alignItems: "flex-start" }}>
+                        <span className={`tag ${badgeCls}`} style={{ height: 21, fontSize: 11 }}>
+                          {r.tier_label}
+                        </span>
+                        <span style={{ fontSize: 11, color: "var(--ink-muted)" }}>{r.mode_label}</span>
+                      </div>
+                    </td>
+                    <td>
+                      {r.status === "insufficient" ? (
+                        <span style={{ color: "var(--ink-muted)" }}>—</span>
+                      ) : (
+                        <div style={{ minWidth: 104 }}>
+                          <div style={{ fontFamily: "var(--font-mono)", fontWeight: 800, color: "var(--cyan-600)" }}>
+                            {r.decode_tps} tok/s
+                          </div>
+                          <div className="progress-track" style={{ height: 4, marginTop: 4 }}>
+                            <div className="progress-fill" style={{ width: `${speedBarPct}%` }} />
+                          </div>
+                        </div>
+                      )}
+                    </td>
+                    <td style={{ fontFamily: "var(--font-mono)", fontWeight: 700 }}>
+                      {r.prefill_tps > 0 ? (
+                        <div>
+                          <span>{r.prefill_tps} tok/s</span>
+                          {r.unlock_applied && (
+                            <div style={{ fontSize: 10, color: "var(--ok)", fontWeight: 700 }}>⚡ Unlock +38%</div>
+                          )}
+                        </div>
+                      ) : (
+                        "—"
+                      )}
+                    </td>
+                    <td style={{ fontFamily: "var(--font-mono)", fontWeight: 800 }}>
+                      {r.max_concurrency > 0 ? `${r.max_concurrency} 路` : "—"}
+                    </td>
+                    <td style={{ fontFamily: "var(--font-mono)", fontWeight: 700, color: "var(--ink-secondary)" }}>
+                      {r.concurrent_per_user_tps > 0 ? `${r.concurrent_per_user_tps} tok/s` : "—"}
+                    </td>
+                    <td style={{ fontFamily: "var(--font-mono)", fontWeight: 800, color: "var(--indigo-500)" }}>
+                      {r.total_concurrent_tps > 0 ? `${r.total_concurrent_tps} tok/s` : "—"}
+                    </td>
+                    <td style={{ fontFamily: "var(--font-mono)", fontWeight: 700 }}>
+                      {r.max_context_k > 0 ? `${r.max_context_k}K` : "—"}
+                    </td>
+                    <td>
+                      <div style={{ fontFamily: "var(--font-mono)", fontSize: 12 }}>
+                        {r.load_seconds >= 60 ? `${(r.load_seconds / 60).toFixed(1)} 分钟` : `${r.load_seconds} 秒`}
+                      </div>
+                      <div style={{ fontSize: 10.5, color: "var(--ink-muted)" }}>{r.storage_note}</div>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+  );
+};

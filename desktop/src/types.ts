@@ -1,0 +1,504 @@
+export type NavTab =
+  | "chat"
+  | "developer"
+  | "models"
+  | "discover"
+  | "calculator"
+  | "plugins"
+  | "finetune";
+
+export type PerformanceModeId = "max_speed" | "balanced" | "memory_tier";
+
+export interface GpuInfo {
+  index: number;
+  name: string;
+  driver_version: string;
+  pci_device_id: string;
+  device_hex: string;
+  vram_used_mib: number;
+  vram_total_mib: number;
+  vram_free_mib: number;
+  utilization_pct: number;
+  temperature_c: number;
+  power_draw_w: number;
+  power_limit_w: number;
+  pcie_gen: number;
+  pcie_width: number;
+  gpu_unlock_supported: boolean;
+  gpu_unlock_family: string | null;
+  gpu_unlock_status: string;
+}
+
+export interface HardwareSnapshot {
+  hostname: string;
+  os: string;
+  os_release: string;
+  arch: string;
+  cpu_model?: string;
+  cpu_count: number;
+  cuda_version: string | null;
+  driver_version: string | null;
+  driver_installed?: boolean;
+  gpus: GpuInfo[];
+  bare_gpus?: { index: number; name: string; pci_device_id?: string; device_hex?: string; gpu_unlock_supported?: boolean }[];
+  total_vram_gib: number;
+  free_vram_gib: number;
+  used_vram_gib: number;
+  ram: {
+    total_gib: number;
+    available_gib: number;
+    used_gib: number;
+    used_pct: number;
+    commit_total_gib: number;
+    commit_avail_gib: number;
+  };
+  unified_budget_gib: number;
+  disks: {
+    mount: string;
+    path: string;
+    total_gib: number;
+    free_gib: number;
+    used_gib: number;
+    used_pct: number;
+  }[];
+  timestamp: number;
+}
+
+export interface FitInfo {
+  fit: string;
+  badge: string;
+  recommended_mode: PerformanceModeId;
+  recommended_engine: string;
+}
+
+export interface LocalModel {
+  id: string;
+  name: string;
+  vendor?: string;
+  path: string;
+  display_path?: string;
+  folder?: string;
+  format: "gguf" | "safetensors";
+  quant: string;
+  params: string;
+  is_moe: boolean;
+  max_context?: number;
+  size_bytes: number;
+  size_gib: number;
+  shards: number;
+  complete_shards?: boolean;
+  has_mtp: boolean;
+  compatible_engines: string[];
+  fit: FitInfo;
+}
+
+export interface EngineInstallState {
+  engine_id: string;
+  status: "idle" | "installing" | "completed" | "failed";
+  progress: number;
+  message: string;
+  logs: string[];
+  updated_at?: number;
+}
+
+export interface EngineInfo {
+  id: string;
+  name: string;
+  role: string;
+  description: string;
+  available: boolean;
+  bundled?: boolean;
+  linux_exclusive?: boolean;
+  runtime_tier?: "dedicated" | "native_builtin" | "not_installed";
+  status_label?: string;
+  installable?: boolean;
+  install_state?: EngineInstallState | null;
+  binary: string | null;
+  version: string | null;
+  formats: string[];
+  supports_anthropic: boolean;
+  supports_moe_offload: boolean;
+  supports_speculative: boolean;
+  turboquant_ready?: boolean;
+  min_driver: string;
+  platforms: string[];
+}
+
+export interface PerformanceMode {
+  id: PerformanceModeId;
+  name: string;
+  en_name: string;
+  target_tps: string;
+  tagline: string;
+  preferred_engines: string[];
+  defaults: { context_length: number; kv_cache: string; speculative: boolean };
+}
+
+export interface RuntimeStatus {
+  status: "idle" | "loading" | "ready" | "error";
+  error: string;
+  engine_id: string | null;
+  engine_label?: string | null;
+  mode: PerformanceModeId;
+  backend_url: string | null;
+  supports_anthropic_native: boolean;
+  model: LocalModel | null;
+  served_model_id: string | null;
+  options: Record<string, unknown>;
+  started_at: number | null;
+  ready_at: number | null;
+  load_seconds: number | null;
+}
+
+export interface HubModelItem {
+  repo_id: string;
+  owner: string;
+  name: string;
+  vendor?: string;
+  chinese_name: string;
+  description: string;
+  downloads: number;
+  stars: number;
+  license: string;
+  tags: string[];
+  updated_at: number | string;
+  source: "modelscope" | "github" | "huggingface";
+  is_moe: boolean;
+  is_gguf: boolean;
+  web_url: string;
+}
+
+export interface HubFileItem {
+  path: string;
+  name: string;
+  size_bytes: number;
+  sha256: string;
+  quant: string;
+  format: string;
+  download_url: string;
+  fit: FitInfo;
+}
+
+export interface FeaturedModel {
+  id: string;
+  title: string;
+  vendor?: string;
+  source: "modelscope" | "github" | "huggingface";
+  alt_modelscope_id: string;
+  category: PerformanceModeId;
+  params: string;
+  recommended_file: string;
+  size_bytes: number;
+  is_moe: boolean;
+  benchmark_note: string;
+  recommended_engine: string;
+  tags: string[];
+  fit: FitInfo;
+}
+
+export interface DownloadTask {
+  id: string;
+  source: string;
+  repo_id: string;
+  filename: string;
+  url: string;
+  dest_path: string;
+  status: "queued" | "downloading" | "verifying" | "completed" | "paused" | "cancelled" | "failed";
+  total_bytes: number;
+  downloaded_bytes: number;
+  progress_pct: number;
+  speed_bps: number;
+  eta_seconds: number | null;
+  error: string;
+}
+
+export interface AddonItem {
+  id: string;
+  name: string;
+  category: string;
+  installed: boolean;
+  available_on_edition: boolean;
+  linux_only: boolean;
+  requires_sudo?: boolean;
+  summary: string;
+  action_label: string;
+  command: string;
+  download_url: string;
+}
+
+export interface AddonTask {
+  id: string;
+  addon_id: string;
+  title: string;
+  status: "running" | "completed" | "failed";
+  progress: number;
+  message: string;
+  logs: string[];
+  reboot_required?: boolean;
+  updated_at?: number;
+}
+
+export interface DriverCheckResult {
+  ok: boolean;
+  driver_installed: boolean;
+  driver_version: string | null;
+  cuda_version?: string | null;
+  recommended_package: string;
+  available_packages: string[];
+  upgrade_suggested?: boolean;
+  gpus: { name: string; pci_device_id?: string }[];
+  message: string;
+}
+
+export interface FinetuneStatus {
+  installed: boolean;
+  installing: boolean;
+  install_progress: number;
+  running: boolean;
+  status: "idle" | "installing" | "starting" | "running" | "error";
+  port: number;
+  url_path: string;
+  error: string;
+  venv_dir: string;
+  work_dir: string;
+  install_logs: string[];
+  runtime_logs: string[];
+}
+
+export interface PluginsPayload {
+  edition?: "windows" | "linux";
+  doctor: {
+    overall: string;
+    driver_download_url: string;
+    recommended_driver: string;
+    checks: { id: string; title: string; status: string; value: string; action: string | null }[];
+  };
+  tailscale: {
+    installed: boolean;
+    connected: boolean;
+    ip: string | null;
+    hostname?: string | null;
+    dns_name?: string | null;
+    peer_count?: number;
+    online_peers?: number;
+    openai_url?: string | null;
+    anthropic_url?: string | null;
+    note: string;
+  };
+  gpu_unlock: {
+    repo: string;
+    platform: string;
+    platform_supported: boolean;
+    hardware_supported: boolean;
+    active: boolean;
+    gpu_name: string;
+    pci_device_id: string | null;
+    gpu_family: string | null;
+    support_tier: string;
+    expected_gains: Record<string, string>;
+    linux_install_commands: string[];
+    linux_rollback_commands: string[];
+    note: string;
+  };
+  addons: AddonItem[];
+  turboquant: {
+    installed: boolean;
+    enabled: boolean;
+    active_preset: string;
+    calc_default: {
+      layers: number;
+      kv_heads: number;
+      head_dim: number;
+      context_tokens: number;
+      fp16_gib: number;
+      presets: { id: string; label: string; ratio: number; gib: number; cosine: number; calibration: boolean }[];
+    };
+    note: string;
+  };
+  speculative: {
+    enabled: boolean;
+    method: string;
+    note: string;
+  };
+}
+
+export interface TunnelStatus {
+  enabled: boolean;
+  connected: boolean;
+  status: string;
+  tunnel_id: string;
+  dashboard_url: string;
+  api_url: string;
+  anthropic_url: string;
+  lan_ips: string[];
+  lan_dashboard_url: string;
+  lan_api_url: string;
+  local_dashboard_url: string;
+  local_api_url: string;
+  api_key: string;
+  relay_origin: string;
+  error: string;
+  connected_at: number | null;
+  requests_proxied: number;
+}
+
+export interface CloudChannel {
+  device_id: string;
+  machine_name: string;
+  site: string;
+  account_id: string;
+  username: string;
+  channel_name: string;
+  dashboard_url: string;
+  base_url: string;
+  api_key: string;
+  models: string[];
+  active_model: string;
+  tunnel_id: string;
+  gpu_summary: string;
+  updated_at: string;
+  online: boolean;
+}
+
+export interface BoundAccountPublic {
+  username: string;
+  display_name: string;
+  masked_identifier: string;
+  site: "global" | "cn";
+  site_label: string;
+}
+
+export interface CosmicAccountStatus {
+  logged_in: boolean;
+  is_remote?: boolean;
+  remote_unlocked?: boolean;
+  dashboard_pin?: string;
+  device_id: string;
+  account: {
+    logged_in?: boolean;
+    auth_method?: string;
+    site?: "global" | "cn";
+    origin?: string;
+    account_id?: string;
+    username?: string;
+    display_name?: string;
+    email?: string;
+    token_verified?: boolean;
+    channel_bound?: boolean;
+    channel?: CloudChannel;
+    channel_synced_at?: number;
+  };
+  channels: CloudChannel[];
+}
+
+export interface GateInfo {
+  logged_in: boolean;
+  is_remote?: boolean;
+  remote_unlocked?: boolean;
+  bound_account?: BoundAccountPublic | null;
+  version: string;
+  edition: "windows" | "linux";
+  hostname: string;
+  gpu_name: string;
+  gpu_count: number;
+  total_vram_gib: number;
+  ram_total_gib: number;
+  tunnel_connected: boolean;
+  default_site?: "global" | "cn";
+}
+
+export interface HardwareCalcModelRow {
+  id: string;
+  name: string;
+  example: string;
+  params_b: number;
+  active_b: number;
+  size_gib: number;
+  is_moe: boolean;
+  status: "ready" | "playable" | "slow" | "insufficient";
+  tier_label: string;
+  mode_label: string;
+  decode_tps: number;
+  prefill_tps: number;
+  max_concurrency: number;
+  requested_concurrency: number;
+  concurrent_per_user_tps: number;
+  total_concurrent_tps: number;
+  max_context_k: number;
+  kv_cache_gib?: number;
+  kv_active_total_gib?: number;
+  vram_hit_pct: number;
+  unlock_applied?: boolean;
+  load_seconds: number;
+  storage_note: string;
+}
+
+export interface HardwareCalcPayload {
+  inputs: {
+    gpu_model: string;
+    gpu_name: string;
+    gpu_note?: string;
+    gpu_count: number;
+    total_vram_gib: number;
+    ram_gb: number;
+    pcie_gen: number;
+    ram_gen: "ddr4" | "ddr5";
+    ram_channels: number;
+    ssd_gb: number;
+    hdd_gb: number;
+    quant_level: "q4" | "q8" | "fp16";
+    concurrency: number;
+    context_k: number;
+    linux_gpu_unlock: boolean;
+    gpu_supports_unlock: boolean;
+  };
+  summary: {
+    unified_pool_gib: number;
+    max_deployable_b: number;
+    peak_tps: number;
+    peak_total_tps: number;
+    vram_bw_gbs: number;
+    ram_bw_gbs: number;
+    ram_eff_gbs?: number;
+    pcie_bw_gbs: number;
+    unlock_effect_note?: string;
+  };
+  models: HardwareCalcModelRow[];
+  catalog: {
+    gpus: { id: string; name: string; group: string; vram_gib: number; bw_gbs: number; gpu_unlock: boolean; note?: string }[];
+    quants: { id: string; label: string }[];
+  };
+}
+
+export interface GatewayLogEntry {
+  id: string;
+  ts: number;
+  path: string;
+  engine: string;
+  model: string;
+  status: number;
+  latency_ms: number;
+  ttft_ms?: number;
+  completion_tokens?: number;
+  chunks?: number;
+  stream: boolean;
+}
+
+export interface ChatMessage {
+  id: string;
+  role: "user" | "assistant" | "system";
+  content: string;
+  reasoning?: string;
+  tokens?: number;
+  tps?: number;
+  ttftMs?: number;
+  engine?: string;
+  ts: number;
+}
+
+export interface ChatSession {
+  id: string;
+  title: string;
+  messages: ChatMessage[];
+  updatedAt: number;
+}

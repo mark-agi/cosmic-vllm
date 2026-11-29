@@ -1,0 +1,601 @@
+import React, { useEffect, useRef, useState } from "react";
+import gsap from "gsap";
+import { useGSAP } from "@gsap/react";
+import { api, fmtBytes, fmtCount } from "../lib/api";
+import type { DownloadTask, FeaturedModel, HubFileItem, HubModelItem } from "../types";
+import { IconBolt, IconDownload, IconFolder, IconRefresh, IconSearch, IconTrash, IconX, ModelBrandIcon } from "../components/Icons";
+
+interface Props {
+  downloads: DownloadTask[];
+  onRefreshDownloads: () => void;
+}
+
+type HubSource = "modelscope" | "github" | "huggingface";
+
+const QUICK_QUERIES = ["Qwen3", "DeepSeek", "Llama", "GGUF", "MoE", "Gemma"];
+
+export const DiscoverView: React.FC<Props> = ({ downloads, onRefreshDownloads }) => {
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const filesDialogRef = useRef<HTMLDialogElement | null>(null);
+
+  const [source, setSource] = useState<HubSource>("modelscope");
+  const [query, setQuery] = useState("");
+  const [featured, setFeatured] = useState<FeaturedModel[]>([]);
+  const [results, setResults] = useState<HubModelItem[]>([]);
+  const [searching, setSearching] = useState(false);
+  const [searchErr, setSearchErr] = useState("");
+  const [quickToast, setQuickToast] = useState<{ ok: boolean; msg: string } | null>(null);
+  const [quickBusyId, setQuickBusyId] = useState<string | null>(null);
+  const [hasSearched, setHasSearched] = useState(false);
+
+  // File picker modal state
+  const [selectedRepo, setSelectedRepo] = useState<{ source: HubSource; repoId: string; title: string } | null>(null);
+  const [files, setFiles] = useState<HubFileItem[]>([]);
+  const [filesLoading, setFilesLoading] = useState(false);
+  const [filesErr, setFilesErr] = useState("");
+  const [dlStarting, setDlStarting] = useState<string | null>(null);
+
+  useEffect(() => {
+    api.hubFeatured().then((r) => setFeatured(r.items)).catch(() => {});
+  }, []);
+
+  useGSAP(
+    () => {
+      const mm = gsap.matchMedia();
+      mm.add("(prefers-reduced-motion: no-preference)", () => {
+        gsap.fromTo(
+          ".hub-card-anim",
+          { y: 10, opacity: 0 },
+          {
+            y: 0,
+            opacity: 1,
+            duration: 0.24,
+            stagger: 0.025,
+            ease: "power2.out",
+            overwrite: "auto",
+            clearProps: "transform,opacity",
+          },
+        );
+      });
+    },
+    { scope: rootRef, dependencies: [source, results.length, featured.length] },
+  );
+
+  // Native <dialog> sync
+  useEffect(() => {
+    const dialog = filesDialogRef.current;
+    if (!dialog) return;
+    if (selectedRepo && !dialog.open) {
+      dialog.showModal();
+    } else if (!selectedRepo && dialog.open) {
+      dialog.close();
+    }
+  }, [selectedRepo]);
+
+  const closeFilesDialog = () => {
+    const dialog = filesDialogRef.current;
+    if (dialog) dialog.returnValue = "";
+    setSelectedRepo(null);
+  };
+
+  const handleDialogClick = (e: React.MouseEvent<HTMLDialogElement>) => {
+    const dialog = filesDialogRef.current;
+    if (!dialog) return;
+    const rect = dialog.getBoundingClientRect();
+    const inside =
+      e.clientX >= rect.left && e.clientX <= rect.right && e.clientY >= rect.top && e.clientY <= rect.bottom;
+    if (!inside) closeFilesDialog();
+  };
+
+  const doSearch = async (qOverride?: string, srcOverride?: HubSource) => {
+    const targetQ = (qOverride ?? query).trim();
+    const targetSrc = srcOverride ?? source;
+    if (!targetQ) {
+      setHasSearched(false);
+      setResults([]);
+      return;
+    }
+    setSearching(true);
+    setSearchErr("");
+    setHasSearched(true);
+    try {
+      const res = await api.hubSearch(targetSrc, targetQ, 1);
+      setResults(res.items);
+    } catch (e) {
+      setSearchErr(e instanceof Error ? e.message : String(e));
+      setResults([]);
+    } finally {
+      setSearching(false);
+    }
+  };
+
+  const quickInstallModel = async (src: HubSource, repoId: string, preferredFile = "") => {
+    setQuickBusyId(repoId);
+    setQuickToast(null);
+    try {
+      const res = await api.hubQuickDownload(src, repoId, preferredFile);
+      const names = (res.selected_files || []).map((f) => f.name).join(" / ");
+      setQuickToast({
+        ok: true,
+        msg: `已自动匹配推荐量化文件并开始下载：${names || repoId}（完成后将自动入库到「模型库」）`,
+      });
+      onRefreshDownloads();
+    } catch (e) {
+      setQuickToast({
+        ok: false,
+        msg: `一键下载失败 (${repoId})：${e instanceof Error ? e.message : String(e)}`,
+      });
+    } finally {
+      setQuickBusyId(null);
+    }
+  };
+
+  const openRepoFiles = async (src: HubSource, repoId: string, title: string) => {
+    setSelectedRepo({ source: src, repoId, title });
+    setFiles([]);
+    setFilesErr("");
+    setFilesLoading(true);
+    try {
+      const res = await api.hubFiles(src, repoId);
+      setFiles(res.files);
+    } catch (e) {
+      setFilesErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setFilesLoading(false);
+    }
+  };
+
+  const startFileDownload = async (file: HubFileItem) => {
+    if (!selectedRepo) return;
+    setDlStarting(file.path);
+    try {
+      await api.startDownload({
+        source: selectedRepo.source,
+        repo_id: selectedRepo.repoId,
+        filename: file.name || file.path,
+        url: file.download_url,
+        total_bytes: file.size_bytes,
+        expected_sha256: file.sha256 || "",
+      });
+      onRefreshDownloads();
+      closeFilesDialog();
+    } catch (e) {
+      setFilesErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setDlStarting(null);
+    }
+  };
+
+  const sourceLabel = (s: HubSource) =>
+    s === "modelscope" ? "ModelScope 魔搭" : s === "github" ? "GitHub 开源仓库" : "HuggingFace";
+
+  return (
+    <div ref={rootRef} className="page-scroll scroll-area">
+      <div className="page-header">
+        <div>
+          <p className="page-eyebrow">TRIPLE SOURCE MODEL HUB</p>
+          <h1 className="page-title">模型广场</h1>
+          <p className="page-sub">
+            一站式检索并直连下载 ModelScope 魔搭、GitHub 与 HuggingFace 模型：按显存智能匹配最优量化，点击即可一键下载并自动入库
+          </p>
+        </div>
+
+        {/* Source Switcher */}
+        <div className="seg-pills" role="tablist" aria-label="模型下载源切换">
+          {(["modelscope", "github", "huggingface"] as HubSource[]).map((src) => (
+            <button
+              key={src}
+              type="button"
+              role="tab"
+              aria-selected={source === src}
+              className={`seg-btn ${source === src ? "active" : ""}`}
+              onClick={() => {
+                setSource(src);
+                if (query.trim()) doSearch(query, src);
+              }}
+            >
+              {src === "modelscope" ? "🇨🇳 ModelScope 魔搭" : src === "github" ? "🐙 GitHub" : "🤗 HuggingFace"}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {/* Search Bar Card */}
+      <form
+        className="glass-card"
+        style={{ padding: "14px 18px", display: "flex", flexDirection: "column", gap: 12 }}
+        onSubmit={(e) => {
+          e.preventDefault();
+          doSearch();
+        }}
+      >
+        <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
+          <div style={{ position: "relative", flex: "1 1 320px" }}>
+            <span
+              style={{
+                position: "absolute",
+                left: 13,
+                top: "50%",
+                transform: "translateY(-50%)",
+                color: "var(--ink-muted)",
+                display: "grid",
+                placeItems: "center",
+              }}
+            >
+              <IconSearch size={16} />
+            </span>
+            <input
+              type="search"
+              className="input"
+              style={{ paddingLeft: 38, height: 42 }}
+              placeholder={`在 ${sourceLabel(source)} 搜索开源模型，如 Qwen3-32B-GGUF、DeepSeek、Llama...`}
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+            />
+          </div>
+          <button type="submit" className="btn btn-primary btn-lg" disabled={searching}>
+            <IconSearch size={15} />
+            {searching ? "检索中..." : "搜索模型"}
+          </button>
+          {hasSearched && (
+            <button
+              type="button"
+              className="btn"
+              onClick={() => {
+                setQuery("");
+                setHasSearched(false);
+                setResults([]);
+                setSearchErr("");
+              }}
+            >
+              返回精选
+            </button>
+          )}
+        </div>
+
+        <div style={{ display: "flex", gap: 7, flexWrap: "wrap", alignItems: "center" }}>
+          <span style={{ fontSize: 12, color: "var(--ink-muted)" }}>热门检索:</span>
+          {QUICK_QUERIES.map((tag) => (
+            <button
+              key={tag}
+              type="button"
+              className="btn btn-sm"
+              onClick={() => {
+                setQuery(tag);
+                doSearch(tag, source);
+              }}
+            >
+              {tag}
+            </button>
+          ))}
+        </div>
+        {searchErr && <div className="tag danger" style={{ alignSelf: "flex-start" }}>{searchErr}</div>}
+        {quickToast && (
+          <div
+            style={{
+              padding: "10px 14px",
+              borderRadius: 12,
+              background: quickToast.ok ? "var(--ok-soft)" : "var(--danger-soft)",
+              border: `1px solid ${quickToast.ok ? "rgba(5,150,105,0.28)" : "rgba(220,38,38,0.28)"}`,
+              color: quickToast.ok ? "var(--ok)" : "var(--danger)",
+              fontSize: 12.5,
+              fontWeight: 600,
+            }}
+          >
+            {quickToast.msg}
+          </div>
+        )}
+      </form>
+
+      {/* Active Downloads Queue */}
+      {downloads.length > 0 && (
+        <section className="glass-card hud-card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+            <div style={{ fontWeight: 800, fontSize: 14.5 }}>
+              ⬇️ 下载与自动入库队列 ({downloads.length})
+            </div>
+            <button type="button" className="btn btn-sm" onClick={onRefreshDownloads}>
+              <IconRefresh size={13} />
+              刷新进度
+            </button>
+          </div>
+          <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+            {downloads.map((t) => (
+              <div
+                key={t.id}
+                style={{
+                  padding: "11px 14px",
+                  borderRadius: 14,
+                  background: "var(--surface-subtle)",
+                  border: "1px solid var(--line)",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 7,
+                }}
+              >
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10 }}>
+                  <div style={{ fontWeight: 700, fontSize: 13, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis" }}>
+                    {t.filename} <span style={{ fontWeight: 500, color: "var(--ink-muted)" }}>({t.repo_id})</span>
+                  </div>
+                  <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
+                    <span
+                      className={`tag ${
+                        t.status === "completed"
+                          ? "ok"
+                          : t.status === "failed" || t.status === "cancelled"
+                            ? "danger"
+                            : "cyan"
+                      }`}
+                    >
+                      {t.status === "downloading"
+                        ? `${t.progress_pct.toFixed(1)}% · ${fmtBytes(t.speed_bps)}/s`
+                        : t.status === "completed"
+                          ? "已入库就绪"
+                          : t.status}
+                    </span>
+                    {["queued", "downloading"].includes(t.status) ? (
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-danger"
+                        onClick={() => api.cancelDownload(t.id).then(onRefreshDownloads)}
+                      >
+                        取消
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={() => api.deleteDownload(t.id).then(onRefreshDownloads)}
+                      >
+                        <IconTrash size={12} />
+                      </button>
+                    )}
+                  </div>
+                </div>
+                <div className="progress-track">
+                  <div className="progress-fill" style={{ width: `${Math.min(100, t.progress_pct || 0)}%` }} />
+                </div>
+                {t.error && <div style={{ fontSize: 11.5, color: "var(--danger)" }}>{t.error}</div>}
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+
+      {/* Search Results OR Hardware-Neutral Featured Models */}
+      {hasSearched ? (
+        <section style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+            <h2 style={{ margin: 0, fontSize: 16, fontWeight: 800 }}>
+              {sourceLabel(source)} 检索结果 ({results.length})
+            </h2>
+          </div>
+
+          {results.length === 0 && !searching ? (
+            <div className="glass-card" style={{ textAlign: "center", padding: "40px 20px", color: "var(--ink-muted)" }}>
+              未在 {sourceLabel(source)} 找到与「{query}」匹配的模型仓库，请尝试切换来源或简化关键词。
+            </div>
+          ) : (
+            <div className="grid-3">
+              {results.map((item) => (
+                <article
+                  key={`${item.source}:${item.repo_id}`}
+                  className="glass-card interactive hub-card-anim"
+                  style={{ display: "flex", flexDirection: "column", gap: 10 }}
+                >
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 10 }}>
+                    <div style={{ display: "flex", alignItems: "flex-start", gap: 10, minWidth: 0, flex: 1 }}>
+                      <ModelBrandIcon vendor={item.vendor} name={item.repo_id} size={36} />
+                      <div style={{ minWidth: 0 }}>
+                        <div style={{ fontWeight: 800, fontSize: 14.5, color: "var(--ink)", wordBreak: "break-word" }}>
+                          {item.name}
+                        </div>
+                        <div style={{ fontSize: 11.5, fontFamily: "var(--font-mono)", color: "var(--ink-muted)" }}>
+                          {item.repo_id}
+                        </div>
+                      </div>
+                    </div>
+                    <span className="tag cyan">{item.source === "modelscope" ? "魔搭" : item.source === "github" ? "GitHub" : "HF"}</span>
+                  </div>
+
+                  <p
+                    style={{
+                      margin: 0,
+                      fontSize: 12.5,
+                      color: "var(--ink-secondary)",
+                      display: "-webkit-box",
+                      WebkitLineClamp: 2,
+                      WebkitBoxOrient: "vertical",
+                      overflow: "hidden",
+                      minHeight: 36,
+                    }}
+                  >
+                    {item.description || "开源大语言模型权重仓库"}
+                  </p>
+
+                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                    {item.is_gguf && <span className="tag ok">GGUF</span>}
+                    {item.is_moe && <span className="tag indigo">MoE</span>}
+                    {item.downloads > 0 && <span className="tag">⬇ {fmtCount(item.downloads)}</span>}
+                    {item.stars > 0 && <span className="tag">★ {fmtCount(item.stars)}</span>}
+                  </div>
+
+                  <div style={{ marginTop: "auto", display: "flex", gap: 8, paddingTop: 4 }}>
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      style={{ flex: 1 }}
+                      disabled={quickBusyId === item.repo_id}
+                      onClick={() => quickInstallModel(item.source, item.repo_id)}
+                    >
+                      <IconBolt size={14} />
+                      {quickBusyId === item.repo_id ? "匹配最佳量化中..." : "一键下载安装"}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn"
+                      title="手动选择其他量化文件"
+                      onClick={() => openRepoFiles(item.source, item.repo_id, item.name)}
+                    >
+                      <IconFolder size={14} />
+                      选版本
+                    </button>
+                  </div>
+                </article>
+              ))}
+            </div>
+          )}
+        </section>
+      ) : (
+        <section style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+            <h2 style={{ margin: 0, fontSize: 16, fontWeight: 800 }}>精选开源模型目录</h2>
+            <span style={{ fontSize: 12, color: "var(--ink-muted)" }}>点击「一键下载安装」自动按本机显存选最优量化并入库 · 覆盖 8B 至 671B</span>
+          </div>
+          <div className="grid-3">
+            {featured.map((f) => {
+              const fitClass =
+                f.fit.fit === "full_vram" || f.fit.fit === "vram_full"
+                  ? "ok"
+                  : f.fit.fit === "hybrid_ok" || f.fit.fit === "unified_pool"
+                    ? "cyan"
+                    : "warn";
+              const targetRepo = f.alt_modelscope_id || f.id;
+              return (
+                <article
+                  key={f.id}
+                  className="glass-card interactive hub-card-anim"
+                  style={{ display: "flex", flexDirection: "column", gap: 10 }}
+                >
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 10 }}>
+                    <div style={{ display: "flex", alignItems: "flex-start", gap: 10, minWidth: 0, flex: 1 }}>
+                      <ModelBrandIcon vendor={f.vendor} name={f.title} size={38} />
+                      <div style={{ minWidth: 0 }}>
+                        <div style={{ fontWeight: 800, fontSize: 14.5, color: "var(--ink)" }}>{f.title}</div>
+                        <div style={{ fontSize: 11.5, fontFamily: "var(--font-mono)", color: "var(--ink-muted)" }}>
+                          {targetRepo}
+                        </div>
+                      </div>
+                    </div>
+                    <span className={`tag ${fitClass}`}>{f.fit.badge}</span>
+                  </div>
+
+                  <p style={{ margin: 0, fontSize: 12.5, color: "var(--ink-secondary)", lineHeight: 1.55 }}>
+                    {f.benchmark_note}
+                  </p>
+
+                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                    <span className="tag">{f.params}</span>
+                    {f.is_moe && <span className="tag indigo">MoE</span>}
+                    <span className="tag">{fmtBytes(f.size_bytes)}</span>
+                    <span className="tag cyan">{f.recommended_engine}</span>
+                  </div>
+
+                  <div style={{ marginTop: "auto", display: "flex", gap: 8, paddingTop: 4 }}>
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      style={{ flex: 1 }}
+                      disabled={quickBusyId === targetRepo}
+                      onClick={() => quickInstallModel(f.source, targetRepo, f.recommended_file)}
+                    >
+                      <IconBolt size={14} />
+                      {quickBusyId === targetRepo ? "自动加入下载..." : "一键下载安装"}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn"
+                      title="浏览全部量化版本"
+                      onClick={() => openRepoFiles(f.source, targetRepo, f.title)}
+                    >
+                      <IconFolder size={14} />
+                      选量化
+                    </button>
+                  </div>
+                </article>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
+      {/* Native <dialog> File Picker Modal */}
+      <dialog
+        ref={filesDialogRef}
+        className="cosmic-modal"
+        closedby="any"
+        onCancel={(e) => {
+          e.preventDefault();
+          closeFilesDialog();
+        }}
+        onClick={handleDialogClick}
+      >
+        <div
+          style={{
+            padding: "18px 22px",
+            borderBottom: "1px solid var(--line)",
+            display: "flex",
+            justifyContent: "space-between",
+            alignItems: "center",
+            gap: 12,
+          }}
+        >
+          <div style={{ minWidth: 0 }}>
+            <div style={{ fontWeight: 800, fontSize: 16 }}>{selectedRepo?.title}</div>
+            <div style={{ fontSize: 12, fontFamily: "var(--font-mono)", color: "var(--ink-muted)" }}>
+              {selectedRepo?.source.toUpperCase()} · {selectedRepo?.repoId}
+            </div>
+          </div>
+          <button type="button" className="btn btn-sm" onClick={closeFilesDialog} aria-label="关闭弹窗">
+            <IconX size={15} />
+          </button>
+        </div>
+
+        <div className="scroll-area" style={{ padding: "16px 22px 22px", maxHeight: "64dvh", display: "flex", flexDirection: "column", gap: 10 }}>
+          {filesLoading && <div style={{ padding: 28, textAlign: "center", color: "var(--ink-muted)" }}>正在获取仓库文件列表...</div>}
+          {filesErr && <div className="tag danger">{filesErr}</div>}
+          {!filesLoading && !filesErr && files.length === 0 && (
+            <div style={{ padding: 28, textAlign: "center", color: "var(--ink-muted)" }}>
+              该仓库暂未发现可直接下载的 GGUF / SafeTensors 权重文件。
+            </div>
+          )}
+          {files.map((file) => (
+            <div
+              key={file.path}
+              style={{
+                padding: "12px 14px",
+                borderRadius: 14,
+                background: "var(--surface-subtle)",
+                border: "1px solid var(--line)",
+                display: "flex",
+                justifyContent: "space-between",
+                alignItems: "center",
+                gap: 12,
+              }}
+            >
+              <div style={{ minWidth: 0 }}>
+                <div style={{ fontWeight: 700, fontSize: 13, fontFamily: "var(--font-mono)", wordBreak: "break-all" }}>
+                  {file.name || file.path}
+                </div>
+                <div style={{ display: "flex", gap: 6, marginTop: 5, flexWrap: "wrap" }}>
+                  <span className="tag">{file.quant || file.format.toUpperCase()}</span>
+                  <span className="tag">{fmtBytes(file.size_bytes)}</span>
+                  <span className={`tag ${file.fit.fit === "full_vram" || file.fit.fit === "vram_full" ? "ok" : "cyan"}`}>{file.fit.badge}</span>
+                </div>
+              </div>
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                disabled={dlStarting === file.path}
+                onClick={() => startFileDownload(file)}
+              >
+                <IconDownload size={13} />
+                {dlStarting === file.path ? "加入队列..." : "下载"}
+              </button>
+            </div>
+          ))}
+        </div>
+      </dialog>
+    </div>
+  );
+};

@@ -1,0 +1,340 @@
+from __future__ import annotations
+
+import glob
+import json
+import os
+import platform
+import re
+import secrets
+import shutil
+import uuid
+from dataclasses import dataclass, field, asdict
+from pathlib import Path
+from typing import Any
+
+IS_WINDOWS = platform.system().lower() == "windows"
+IS_LINUX = platform.system().lower() == "linux"
+_READONLY_SYSTEM_PREFIXES = ("/opt/", "/usr/", "/applications/")
+
+
+def _is_dir_writable(path: Path) -> bool:
+    probe = path if path.exists() else path.parent
+    while not probe.exists() and probe.parent != probe:
+        probe = probe.parent
+    return probe.exists() and os.access(probe, os.W_OK)
+
+
+def default_data_dir() -> Path:
+    override = os.environ.get("COSMICVLLM_DATA_DIR")
+    if override:
+        return Path(override)
+    project_root = Path(__file__).resolve().parent.parent
+    root_low = str(project_root).replace("\\", "/").lower() + "/"
+    # Strip Windows drive prefix (e.g. "f:/opt/..." -> "/opt/...") for cross-platform read-only system dir detection
+    root_no_drive = re.sub(r"^[a-z]:", "", root_low)
+    if not any(root_no_drive.startswith(p) for p in _READONLY_SYSTEM_PREFIXES):
+        var_dir = project_root / "var"
+        if _is_dir_writable(var_dir):
+            return var_dir
+    return Path.home() / ".cosmicvllm"
+
+
+def _lmstudio_model_roots() -> list[str]:
+    roots = [
+        Path.home() / ".lmstudio" / "models",
+        Path.home() / ".cache" / "lm-studio" / "models",
+    ]
+    if IS_WINDOWS:
+        roots.append(Path(os.environ.get("USERPROFILE", str(Path.home()))) / ".lmstudio" / "models")
+    out: list[str] = []
+    for p in roots:
+        s = str(p)
+        if os.path.isdir(s) and s not in out:
+            out.append(s)
+    return out
+
+
+def default_model_dirs() -> list[str]:
+    candidates: list[str] = []
+    if IS_WINDOWS:
+        candidates.extend([
+            r"F:\models",
+            r"F:\vllm\models",
+        ])
+    candidates.extend([
+        str(Path.home() / ".cosmicvllm" / "models"),
+        *_lmstudio_model_roots(),
+        str(Path.home() / "models"),
+    ])
+    if IS_LINUX:
+        candidates.extend(["/data/models", "/mnt/models"])
+
+    found: list[str] = []
+    for c in candidates:
+        if os.path.isdir(c) and c not in found:
+            found.append(c)
+    if not found:
+        fallback = str(default_data_dir() / "models")
+        os.makedirs(fallback, exist_ok=True)
+        found.append(fallback)
+    return found
+
+
+def _semver_tuple(name: str) -> tuple[int, ...]:
+    m = re.search(r"(\d+(?:\.\d+)+)\s*$", name)
+    if not m:
+        return (0,)
+    return tuple(int(p) for p in m.group(1).split("."))
+
+
+def discover_lmstudio_llama_server() -> list[str]:
+    base_roots = [
+        Path.home() / ".lmstudio" / "extensions" / "backends",
+        Path.home() / ".cache" / "lm-studio" / "extensions" / "backends",
+    ]
+    if IS_WINDOWS:
+        base_roots.append(Path(os.environ.get("USERPROFILE", str(Path.home()))) / ".lmstudio" / "extensions" / "backends")
+
+    exe_name = "llama-server.exe" if IS_WINDOWS else "llama-server"
+    ranked: list[tuple[int, tuple[int, ...], str]] = []
+    seen: set[str] = set()
+    for root in base_roots:
+        if not root.is_dir():
+            continue
+        for entry in root.iterdir():
+            if not entry.is_dir() or "llama.cpp" not in entry.name.lower():
+                continue
+            cand = entry / exe_name
+            if not cand.is_file():
+                continue
+            low = entry.name.lower()
+            if "cuda" in low:
+                tier = 4
+            elif "vulkan" in low:
+                tier = 3
+            elif "rocm" in low or "hip" in low:
+                tier = 2
+            else:
+                tier = 1
+            cstr = str(cand)
+            if cstr not in seen:
+                seen.add(cstr)
+                ranked.append((tier, _semver_tuple(entry.name), cstr))
+
+    ranked.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return [item[2] for item in ranked]
+
+
+def _has_package_in_venv(python_bin: str, pkg: str) -> bool:
+    if not python_bin or not os.path.isfile(python_bin):
+        return False
+    py_dir = Path(python_bin).resolve().parent
+    venv_root = py_dir.parent
+    patterns = [
+        str(py_dir / "Lib" / "site-packages" / pkg),
+        str(venv_root / "Lib" / "site-packages" / pkg),
+        str(venv_root / "lib" / "python*" / "site-packages" / pkg),
+        str(venv_root / "lib64" / "python*" / "site-packages" / pkg),
+        str(py_dir.parent / "lib" / "python*" / "site-packages" / pkg),
+    ]
+    for pat in patterns:
+        for hit in glob.glob(pat):
+            if os.path.isdir(hit):
+                return True
+    return False
+
+
+def has_multi_turboquant(python_bin: str | None) -> bool:
+    return bool(python_bin and _has_package_in_venv(python_bin, "multi_turboquant"))
+
+
+def detect_binary(env_key: str, explicit_paths: list[str], cmd_names: list[str]) -> str | None:
+    env_val = os.environ.get(env_key)
+    if env_val and os.path.isfile(env_val):
+        return env_val
+    for p in explicit_paths:
+        if os.path.isfile(p):
+            return p
+    for name in cmd_names:
+        hit = shutil.which(name)
+        if hit:
+            return hit
+    return None
+
+
+def _default_download_dir() -> str:
+    if IS_WINDOWS and os.path.isdir(r"F:\models"):
+        return r"F:\models"
+    return str(default_data_dir() / "models")
+
+
+def _default_strata_data_dir() -> str:
+    if IS_WINDOWS and os.path.isdir(r"F:\strata-data"):
+        return r"F:\strata-data"
+    return str(default_data_dir() / "engine-data")
+
+
+@dataclass
+class CosmicConfig:
+    gateway_host: str = "0.0.0.0"
+    gateway_port: int = 1234
+    api_key: str = ""
+    default_mode: str = "balanced"
+    preferred_hub: str = "modelscope"
+    hf_mirror: str = "https://hf-mirror.com"
+    download_dir: str = field(default_factory=_default_download_dir)
+    model_dirs: list[str] = field(default_factory=default_model_dirs)
+    # Internal engine binary overrides (never exposed externally)
+    freetoken_bin: str = ""
+    strata_bin: str = ""
+    strata_data_dir: str = field(default_factory=_default_strata_data_dir)
+    vllm_python: str = ""
+    llamacpp_bin: str = ""
+    kt_bin: str = ""
+    # Runtime & add-on settings
+    turboquant_enabled: bool = True
+    turboquant_preset: str = "iso4"
+    speculative_enabled: bool = True
+    speculative_method: str = "auto"
+    gpu_unlock_linux_enabled: bool = False
+    tailscale_expose: bool = True
+    context_length: int = 16384
+    gpu_memory_utilization: float = 0.88
+    # Built-in zero-login reverse tunnel & cloud compute account binding
+    device_id: str = field(default_factory=lambda: uuid.uuid4().hex[:16])
+    tunnel_enabled: bool = False
+    tunnel_id: str = field(default_factory=lambda: secrets.token_hex(5))
+    tunnel_secret: str = field(default_factory=lambda: secrets.token_hex(16))
+    tunnel_relay_ws: str = "wss://cosmicagi.online/vllm-tunnel/_ws"
+    tunnel_public_origin: str = "https://cosmicagi.online"
+    dashboard_pin: str = field(default_factory=lambda: f"{secrets.randbelow(900000) + 100000}")
+    dashboard_pin_version: int = 1
+    cosmic_account: dict[str, Any] = field(default_factory=dict)
+
+    def resolved_binaries(self) -> dict[str, str | None]:
+        managed_root = default_data_dir() / "runtimes"
+        managed_vllm_py = str(Path.home() / ".config" / "CosmicVLLM" / "py-venv" / "bin" / "python3")
+        runtime_vllm_py = str(managed_root / "vllm" / ("Scripts" if IS_WINDOWS else "bin") / ("python.exe" if IS_WINDOWS else "python3"))
+        vllm_candidates = [
+            "/opt/cosmicvllm/runtime/vllm/bin/python3",
+            runtime_vllm_py,
+        ]
+        if _has_package_in_venv(managed_vllm_py, "vllm"):
+            vllm_candidates.append(managed_vllm_py)
+        std_exe = "llama-server.exe" if IS_WINDOWS else "llama-server"
+        project_root = Path(__file__).resolve().parent.parent
+
+        ft_candidates = [
+            str(managed_root / "turbo" / ("Scripts" if IS_WINDOWS else "bin") / ("ft.exe" if IS_WINDOWS else "ft")),
+            "/opt/cosmicvllm/runtime/turbo/bin/ft",
+        ]
+        st_candidates = [
+            str(managed_root / "compress" / ("strata.exe" if IS_WINDOWS else "strata")),
+            "/opt/cosmicvllm/runtime/compress/bin/strata",
+        ]
+        llama_candidates = [
+            str(project_root / "runtime" / "standard" / std_exe),
+            str(project_root.parent / "runtime" / "standard" / std_exe),
+            str(managed_root / "standard" / std_exe),
+            "/usr/local/bin/llama-server",
+            "/opt/cosmicvllm/runtime/standard/llama-server",
+            *discover_lmstudio_llama_server(),
+        ]
+        if IS_WINDOWS:
+            ft_candidates.append(r"F:\ft-venv-cu130\Scripts\ft.exe")
+            st_candidates.append(r"F:\strata-engine\strata.exe")
+            llama_candidates.append(r"F:\llama-cuda\llama-server.exe")
+            if _has_package_in_venv(r"F:\ft-venv-cu130\Scripts\python.exe", "vllm"):
+                vllm_candidates.append(r"F:\ft-venv-cu130\Scripts\python.exe")
+
+        return {
+            "freetoken": self.freetoken_bin or detect_binary(
+                "COSMIC_TURBO_BIN",
+                ft_candidates,
+                [],
+            ),
+            "strata": self.strata_bin or detect_binary(
+                "COSMIC_COMPRESS_BIN",
+                st_candidates,
+                [],
+            ),
+            "vllm_python": self.vllm_python or detect_binary(
+                "COSMIC_VLLM_PYTHON",
+                vllm_candidates,
+                [],
+            ),
+            "llamacpp": self.llamacpp_bin or detect_binary(
+                "COSMIC_LLAMACPP_BIN",
+                llama_candidates,
+                ["llama-server", "llama-server.exe"],
+            ),
+            "kt": self.kt_bin or detect_binary(
+                "COSMIC_UNIVERSE_BIN",
+                [
+                    str(managed_root / "universe" / "bin" / "ktransformers"),
+                    "/opt/cosmicvllm/runtime/universe/bin/ktransformers",
+                    "/usr/local/bin/ktransformers",
+                ],
+                ["ktransformers"],
+            ),
+            "tailscale": detect_binary(
+                "COSMIC_TAILSCALE_BIN",
+                [r"C:\Program Files\Tailscale\tailscale.exe", "/usr/bin/tailscale", "/usr/local/bin/tailscale"],
+                ["tailscale", "tailscale.exe"],
+            ),
+        }
+
+
+class ConfigStore:
+    def __init__(self, data_dir: Path | None = None):
+        self.data_dir = data_dir or default_data_dir()
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        self.path = self.data_dir / "config.json"
+        self.config = self._load()
+
+    def _load(self) -> CosmicConfig:
+        if self.path.is_file():
+            try:
+                raw = json.loads(self.path.read_text(encoding="utf-8"))
+                valid = {k: v for k, v in raw.items() if k in CosmicConfig.__dataclass_fields__}
+                cfg = CosmicConfig(**valid)
+                dirty = False
+                if not cfg.device_id:
+                    cfg.device_id = uuid.uuid4().hex[:16]
+                    dirty = True
+                if not cfg.tunnel_id:
+                    cfg.tunnel_id = secrets.token_hex(5)
+                    dirty = True
+                if not cfg.tunnel_secret:
+                    cfg.tunnel_secret = secrets.token_hex(16)
+                    dirty = True
+                if not cfg.dashboard_pin or not cfg.dashboard_pin.isdigit() or not (4 <= len(cfg.dashboard_pin) <= 6):
+                    cfg.dashboard_pin = f"{secrets.randbelow(900000) + 100000}"
+                    dirty = True
+                # Auto-discover existing LM Studio model folders for upgraded installs
+                for extra_dir in _lmstudio_model_roots():
+                    if extra_dir not in cfg.model_dirs:
+                        cfg.model_dirs.append(extra_dir)
+                        dirty = True
+                if dirty:
+                    self.save(cfg)
+                return cfg
+            except Exception:
+                pass
+        cfg = CosmicConfig()
+        self.save(cfg)
+        return cfg
+
+    def save(self, cfg: CosmicConfig | None = None) -> CosmicConfig:
+        if cfg is not None:
+            self.config = cfg
+        self.path.write_text(json.dumps(asdict(self.config), indent=2, ensure_ascii=False), encoding="utf-8")
+        return self.config
+
+    def update(self, patch: dict[str, Any]) -> CosmicConfig:
+        data = asdict(self.config)
+        for k, v in patch.items():
+            if k in CosmicConfig.__dataclass_fields__:
+                data[k] = v
+        self.config = CosmicConfig(**data)
+        return self.save()
