@@ -316,12 +316,17 @@ def get_gpu_unlock_status(hw: dict[str, Any], edition: str | None = None) -> dic
         except Exception:
             cmdline_enabled = False
         if not (kernel_loaded and cmdline_enabled):
-            try:
-                dkms_out = subprocess.check_output(["dkms", "status"], encoding="utf-8", errors="replace", timeout=4)
-                if re.search(r"gpu[-_]unlock.*installed", dkms_out, re.IGNORECASE):
-                    pending_reboot = True
-            except Exception:
-                pending_reboot = False
+            ko_path = f"/lib/modules/{platform.release()}/updates/dkms/gpu_unlock.ko"
+            if os.path.isfile(ko_path):
+                pending_reboot = True
+            else:
+                try:
+                    dkms_bin = shutil.which("dkms") or "/usr/sbin/dkms"
+                    dkms_out = subprocess.check_output([dkms_bin, "status"], encoding="utf-8", errors="replace", timeout=4)
+                    if re.search(r"gpu[-_]unlock.*(installed|已安装)", dkms_out, re.IGNORECASE):
+                        pending_reboot = True
+                except Exception:
+                    pending_reboot = False
     is_active = bool(kernel_loaded and (cmdline_enabled or not pending_reboot))
 
     supported_gpus = [g for g in gpus if g.get("gpu_unlock_supported")]

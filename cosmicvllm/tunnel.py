@@ -761,6 +761,13 @@ def login_cosmicapi_with_token(site: str, username: str, api_token: str) -> dict
         with urllib.request.urlopen(req, timeout=10) as r:
             verified = r.status == 200
     except urllib.error.HTTPError as he:
+        body_txt = ""
+        try:
+            body_txt = he.read().decode("utf-8", errors="replace")
+        except Exception:
+            pass
+        if he.code == 451 or "地区暂不支持访问" in body_txt:
+            raise RuntimeError(_friendly_upstream_error(body_txt, he.code, s_key))
         err_detail = f"HTTP {he.code}"
         verified = False
     except Exception as e:

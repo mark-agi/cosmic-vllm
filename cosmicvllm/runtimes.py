@@ -79,6 +79,7 @@ def probe_llama_server_caps(bin_path: str | None) -> set[str]:
             "-ub",
             "-t",
             "-tb",
+            "--alias",
         ):
             if flag in txt:
                 flags.add(flag)

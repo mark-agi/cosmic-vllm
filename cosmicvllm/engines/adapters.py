@@ -360,6 +360,8 @@ def _build_native_llama_cmd(
         "-ngl", "99",
         "-c", str(ctx),
     ]
+    if "--alias" in caps and model.get("name"):
+        cmd += ["--alias", str(model["name"])]
     if "-fa" in caps:
         cmd += ["-fa", "on"]
     if "-ctk" in caps and "-ctv" in caps:

@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import os
 import platform
+import shutil
 import signal
 import subprocess
+import sys
 import threading
 import time
 import venv
@@ -16,12 +18,98 @@ from .hardware import get_hardware_snapshot, parse_driver_num
 TSINGHUA_PYPI = "https://pypi.tuna.tsinghua.edu.cn/simple"
 
 
+def _pick_venv_dir(base_dir: Path) -> Path:
+    default_dir = base_dir / "runtimes" / "llamafactory"
+    if (default_dir / ("Scripts" if IS_WINDOWS else "bin")).exists():
+        return default_dir
+    if IS_WINDOWS:
+        # Check if already placed on another drive
+        for letter in "DEFGHIJK":
+            alt = Path(f"{letter}:\\cosmicvllm-runtimes\\llamafactory")
+            if (alt / "Scripts" / "python.exe").is_file():
+                return alt
+        # If default drive has < 10 GiB free, pick largest fixed drive with >= 15 GiB free
+        try:
+            free_gb = shutil.disk_usage(str(base_dir)).free / (1024 ** 3)
+            if free_gb < 10.0:
+                best: tuple[float, Path] | None = None
+                for letter in "DEFGHIJK":
+                    root = Path(f"{letter}:\\")
+                    if root.exists():
+                        try:
+                            fg = shutil.disk_usage(str(root)).free / (1024 ** 3)
+                            if fg >= 15.0 and (best is None or fg > best[0]):
+                                best = (fg, root / "cosmicvllm-runtimes" / "llamafactory")
+                        except OSError:
+                            continue
+                if best is not None:
+                    return best[1]
+        except OSError:
+            pass
+    return default_dir
+
+
+def _find_compatible_python() -> list[str] | None:
+    """Return a Python 3.10-3.12 command list suitable for PyTorch CUDA wheels & LLaMA-Factory."""
+    if (3, 10) <= sys.version_info[:2] <= (3, 12):
+        return [sys.executable]
+    candidates: list[list[str]] = []
+    if IS_WINDOWS:
+        for ver in ("-3.12", "-3.11", "-3.10"):
+            if shutil.which("py"):
+                candidates.append(["py", ver])
+        # Check pyvenv.cfg of common local venvs (e.g. F:\ft-venv-cu130) for base 3.10-3.12 interpreter
+        for cfg_p in (Path(r"F:\ft-venv-cu130\pyvenv.cfg"),):
+            if cfg_p.is_file():
+                try:
+                    for line in cfg_p.read_text(encoding="utf-8", errors="ignore").splitlines():
+                        if line.lower().startswith("home"):
+                            home_dir = Path(line.split("=", 1)[1].strip())
+                            exe = home_dir / "python.exe"
+                            if exe.is_file():
+                                candidates.append([str(exe)])
+                except Exception:
+                    pass
+        for root in (
+            Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "Python",
+            Path(os.environ.get("LOCALAPPDATA", "")) / "Python",
+            Path(r"C:\Program Files"),
+            Path(r"C:\\"),
+        ):
+            if root.is_dir():
+                for tag in ("Python312", "Python311", "Python310", "pythoncore-3.12-64", "pythoncore-3.11-64"):
+                    exe = root / tag / "python.exe"
+                    if exe.is_file():
+                        candidates.append([str(exe)])
+    else:
+        for name in ("python3.12", "python3.11", "python3.10"):
+            p = shutil.which(name)
+            if p:
+                candidates.append([p])
+
+    for cmd in candidates:
+        try:
+            out = subprocess.check_output(
+                [*cmd, "-c", "import sys; print(sys.version_info[0], sys.version_info[1])"],
+                text=True,
+                stderr=subprocess.DEVNULL,
+                timeout=8,
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+            ).strip()
+            parts = out.split()
+            if len(parts) == 2 and (3, 10) <= (int(parts[0]), int(parts[1])) <= (3, 12):
+                return cmd
+        except Exception:
+            continue
+    return None
+
+
 class LlamaFactoryManager:
     """Manages an isolated LLaMA-Factory installation and local Gradio WebUI subprocess."""
 
     def __init__(self, data_dir: Path | None = None):
         self.base_dir = data_dir or default_data_dir()
-        self.venv_dir = self.base_dir / "runtimes" / "llamafactory"
+        self.venv_dir = _pick_venv_dir(self.base_dir)
         self.work_dir = self.base_dir / "finetune"
         self.work_dir.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
@@ -135,7 +223,15 @@ class LlamaFactoryManager:
             self.venv_dir.parent.mkdir(parents=True, exist_ok=True)
             if not self._py_bin().is_file():
                 self._append_install_log(f"创建独立 Python 微调环境: {self.venv_dir}")
-                venv.create(str(self.venv_dir), with_pip=True)
+                compat_py = _find_compatible_python()
+                if compat_py and compat_py == [sys.executable]:
+                    venv.create(str(self.venv_dir), with_pip=True)
+                elif compat_py:
+                    self._run_step([*compat_py, "-m", "venv", str(self.venv_dir)], f"使用 {' '.join(compat_py)} 创建虚拟环境")
+                elif shutil.which("uv"):
+                    self._run_step(["uv", "venv", "--python", "3.12", "--seed", str(self.venv_dir)], "使用 uv 创建 Python 3.12 微调环境")
+                else:
+                    venv.create(str(self.venv_dir), with_pip=True)
             py = str(self._py_bin())
             self._install_progress = 18
 
@@ -164,7 +260,7 @@ class LlamaFactoryManager:
 
             self._append_install_log("正在从清华镜像源安装 LLaMA-Factory WebUI 组件...")
             self._run_step(
-                [py, "-m", "pip", "install", "llamafactory>=0.9.2,<0.10", "-i", TSINGHUA_PYPI],
+                [py, "-m", "pip", "install", "llamafactory>=0.9.2", "-i", TSINGHUA_PYPI],
                 "安装微调训练引擎",
             )
             with self._lock:

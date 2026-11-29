@@ -272,10 +272,13 @@ class RuntimeSupervisor:
                         continue
                     with self._lock:
                         if gen == self._load_gen:
-                            self._served_model_id = served_id
+                            clean_id = served_id
+                            if self._model and self._model.get("name") and ("\\" in served_id or "/" in served_id or served_id.lower().endswith(".gguf")):
+                                clean_id = str(self._model["name"])
+                            self._served_model_id = clean_id
                             self._status = "ready"
                             self._ready_at = time.time()
-                    self._append_log(f"就绪！模型 {served_id} 已挂载至 {engine_display_name(spec.engine_id)}")
+                    self._append_log(f"就绪！模型 {self._served_model_id} 已挂载至 {engine_display_name(spec.engine_id)}")
                     if self._on_state_change:
                         threading.Thread(target=self._safe_notify, args=("ready",), daemon=True).start()
                     return

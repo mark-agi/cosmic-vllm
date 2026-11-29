@@ -1,6 +1,6 @@
 import { app, BrowserWindow, dialog, shell } from "electron";
 import { ChildProcess, spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, unlinkSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 
 const IS_DEV = !app.isPackaged;
@@ -115,6 +115,14 @@ function bootstrapManagedVenv(): string | null {
   const venvDir = join(app.getPath("userData"), "py-venv");
   const venvPy = isWin ? join(venvDir, "Scripts", "python.exe") : join(venvDir, "bin", "python");
   mkdirSync(dirname(venvDir), { recursive: true });
+  try {
+    const st = lstatSync(venvDir);
+    if (st.isSymbolicLink() && !existsSync(venvDir)) {
+      unlinkSync(venvDir);
+    }
+  } catch {
+    // venvDir does not exist yet
+  }
   const bases = isWin
     ? [
         ...scanCommonWindowsPythons().map((cmd) => ({ cmd, args: [] as string[] })),

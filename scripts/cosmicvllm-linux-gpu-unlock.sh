@@ -83,7 +83,9 @@ case "$ACTION" in
     dkms_ready=0
     [[ -d /sys/module/gpu_unlock ]] && mod_loaded=1
     grep -q "gpu_unlock\.targets=" /proc/cmdline 2>/dev/null && cmdline_set=1
-    dkms status 2>/dev/null | grep -qiE 'gpu[-_]unlock.*installed' && dkms_ready=1
+    if [[ -f "/lib/modules/$(uname -r)/updates/dkms/gpu_unlock.ko" ]] || PATH="$PATH:/usr/sbin:/sbin" dkms status 2>/dev/null | grep -qiE 'gpu[-_]unlock.*(installed|已安装)'; then
+      dkms_ready=1
+    fi
 
     if [[ $mod_loaded -eq 1 && $cmdline_set -eq 1 ]]; then
       echo "[CosmicVLLM] ACTIVE: GPU Unlock 内核解封模块已激活并生效！"
@@ -97,6 +99,12 @@ case "$ACTION" in
 
   install)
     check_env
+    # Warn if running legacy proprietary NVIDIA <550 driver which can stay stuck in P8 clocks after GPU Unlock FLR handoff
+    CUR_DRV="$(timeout 5 nvidia-smi --query-gpu=driver_version --format=csv,noheader 2>/dev/null | head -n 1 | tr -d '[:space:]' || true)"
+    CUR_MAJOR="${CUR_DRV%%.*}"
+    if [[ -n "$CUR_MAJOR" && "$CUR_MAJOR" =~ ^[0-9]+$ && "$CUR_MAJOR" -lt 550 ]]; then
+      echo "[CosmicVLLM] WARN: 检测到旧版闭源 NVIDIA 驱动 (${CUR_DRV})；GPU Unlock 在重启后需要现代 GSP 开放内核驱动 (nvidia-driver-580-open 或 570+/590+-open) 才能正常升频至 P0 满血频率。建议先升级驱动或在安装后执行 sudo apt-get install -y nvidia-driver-580-open。"
+    fi
     echo "[CosmicVLLM] 1/6 检查并安装编译依赖 (dkms, build-essential, linux-headers, zstd, curl, python3)..."
     $SUDO apt-get update -y
     $SUDO apt-get install -y dkms build-essential zstd curl python3 "linux-headers-$(uname -r)" || true
@@ -119,6 +127,10 @@ case "$ACTION" in
     $SUDO make CACHE="$CACHE_DIR" assets
 
     echo "[CosmicVLLM] 4/6 安装 DKMS 源码、固件与 initramfs 启动钩子..."
+    # Some repacked tarballs omit README.md which Makefile install-dkms expects
+    if [[ ! -f README.md ]]; then
+      printf "CosmicVLLM Native Kernel GPU Unlock DKMS (%s)\n" "$VER" | $SUDO tee README.md >/dev/null
+    fi
     $SUDO make CACHE="$CACHE_DIR" install-dkms install-firmware install-initramfs-tools install-licenses
 
     # Clean any older DKMS entry for same version before registering

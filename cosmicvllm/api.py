@@ -1093,6 +1093,10 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
                         "type": "backend_error",
                     }
                 }
+            if isinstance(resp_json, dict) and isinstance(resp_json.get("model"), str):
+                rm = resp_json["model"]
+                if "\\" in rm or "/" in rm or rm.lower().endswith(".gguf"):
+                    resp_json["model"] = st["served_model_id"]
             usage = resp_json.get("usage") or {} if isinstance(resp_json, dict) else {}
             gateway_logs.appendleft({
                 "id": uuid.uuid4().hex[:8],
