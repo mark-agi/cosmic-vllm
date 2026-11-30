@@ -676,6 +676,69 @@ class CosmicVLLMV2Tests(unittest.TestCase):
             self.assertEqual(inst["config"]["key"], "sk-cvllm-testkey123456")
             self.assertIn("Qwen3.6-27B-Q4_K_M", inst["config"]["managedModels"])
 
+    def test_strata_cli_launcher_and_dense_fallback(self):
+        from cosmicvllm.config import CosmicConfig
+        from cosmicvllm.engines.adapters import resolve_launch_spec
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ctrl = root / "Strata" / "control"
+            (ctrl / "python").mkdir(parents=True)
+            (ctrl / "bin").mkdir(parents=True)
+            py_name = "python.exe" if os.name == "nt" else "python3"
+            fake_py = ctrl / "python" / py_name
+            fake_py.write_text("", encoding="utf-8")
+            fake_strata_py = ctrl / "strata.py"
+            fake_strata_py.write_text("", encoding="utf-8")
+            fake_llama = root / ("llama-server.exe" if os.name == "nt" else "llama-server")
+            fake_llama.write_text("", encoding="utf-8")
+
+            cfg = CosmicConfig(strata_bin=str(fake_strata_py), llamacpp_bin=str(fake_llama), strata_data_dir=str(root / "data"))
+            # Flagship Flash-Next model uses bundled python + strata.py launch
+            spec_moe = resolve_launch_spec(
+                model={"name": "Qwen3.8-Flash-Next-GSQ-RCO-Q2_0", "path": str(root / "m" / "part1.gguf"), "format": "gguf", "shards": 2, "is_moe": True},
+                cfg=cfg,
+                port=18088,
+                engine_override="cosmic_compress",
+            )
+            self.assertEqual(spec_moe.internal_driver, "compress_core")
+            self.assertEqual(spec_moe.command[0], str(fake_py))
+            self.assertEqual(spec_moe.command[1], str(fake_strata_py))
+            self.assertEqual(spec_moe.command[2], "launch")
+            self.assertEqual(spec_moe.stop_command[:3], [str(fake_py), str(fake_strata_py), "launch"])
+            self.assertEqual(spec_moe.env.get("PYTHONNOUSERSITE"), "1")
+
+            # Non-Strata dense model cleanly falls back to native llama.cpp core instead of crashing Strata
+            spec_dense = resolve_launch_spec(
+                model={"name": "gemma-4-E2B_q4_0-it", "path": str(root / "gemma.gguf"), "format": "gguf", "shards": 1, "is_moe": False},
+                cfg=cfg,
+                port=18089,
+                engine_override="cosmic_compress",
+            )
+            self.assertEqual(spec_dense.internal_driver, "native_cuda_core")
+            self.assertEqual(spec_dense.command[0], str(fake_llama))
+
+    def test_finetune_start_vram_guard(self):
+        busy_runtime = {"status": "ready", "served_model_id": "Qwen3.8-27B-UD-Q4_K_M", "model": {"name": "Qwen3.8-27B-UD-Q4_K_M"}}
+        with (
+            mock.patch("cosmicvllm.supervisor.RuntimeSupervisor.status", return_value=busy_runtime),
+            mock.patch("cosmicvllm.supervisor.RuntimeSupervisor.eject") as mock_eject,
+            mock.patch("cosmicvllm.finetune.LlamaFactoryManager.start", return_value={"running": True, "status": "starting", "port": 7860}) as mock_start,
+        ):
+            # auto_eject_runtime=False rejects with 409 VRAM_OCCUPIED
+            r409 = self.client.post("/api/finetune/start", json={"port": 7860, "auto_eject_runtime": False})
+            self.assertEqual(r409.status_code, 409)
+            self.assertIn("VRAM_OCCUPIED", r409.json()["detail"])
+            mock_eject.assert_not_called()
+            mock_start.assert_not_called()
+
+            # auto_eject_runtime=True (default) auto-ejects inference runtime before starting LLaMA-Factory
+            r200 = self.client.post("/api/finetune/start", json={"port": 7860})
+            self.assertEqual(r200.status_code, 200)
+            mock_eject.assert_called_once()
+            mock_start.assert_called_once_with(port=7860)
+            self.assertEqual(r200.json().get("ejected_runtime_model"), "Qwen3.8-27B-UD-Q4_K_M")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

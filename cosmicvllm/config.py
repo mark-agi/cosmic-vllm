@@ -229,7 +229,8 @@ class CosmicConfig:
             "/opt/cosmicvllm/runtime/turbo/bin/ft",
         ]
         st_candidates = [
-            str(managed_root / "compress" / ("strata.exe" if IS_WINDOWS else "strata")),
+            str(managed_root / "compress" / "control" / "strata.py"),
+            str(managed_root / "compress" / "bin" / ("strata.cmd" if IS_WINDOWS else "strata")),
             "/opt/cosmicvllm/runtime/compress/bin/strata",
         ]
         llama_candidates = [
@@ -242,7 +243,11 @@ class CosmicConfig:
         ]
         if IS_WINDOWS:
             ft_candidates.append(r"F:\ft-venv-cu130\Scripts\ft.exe")
-            st_candidates.append(r"F:\strata-engine\strata.exe")
+            local_app = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+            st_candidates.extend([
+                str(Path(local_app) / "Programs" / "Strata" / "control" / "strata.py"),
+                str(Path(local_app) / "Programs" / "Strata" / "control" / "bin" / "strata.cmd"),
+            ])
             llama_candidates.append(r"F:\llama-cuda\llama-server.exe")
             if _has_package_in_venv(r"F:\ft-venv-cu130\Scripts\python.exe", "vllm"):
                 vllm_candidates.append(r"F:\ft-venv-cu130\Scripts\python.exe")

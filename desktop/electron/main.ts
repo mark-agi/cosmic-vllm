@@ -1,6 +1,6 @@
 import { app, BrowserWindow, dialog, shell } from "electron";
 import { ChildProcess, spawn, spawnSync } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, unlinkSync } from "node:fs";
+import { closeSync, existsSync, lstatSync, mkdirSync, openSync, unlinkSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 
 const IS_DEV = !app.isPackaged;
@@ -199,6 +199,39 @@ async function isBackendAlive(port: number): Promise<boolean> {
   }
 }
 
+function spawnBackendProcess(
+  command: string,
+  args: string[],
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+): ChildProcess {
+  // NEVER use undrained stdio: "pipe" — Windows 4KB / Linux 64KB pipe buffers deadlock uvicorn!
+  let logFd: number | null = null;
+  try {
+    const dataDir = env.COSMICVLLM_DATA_DIR || join(app.getPath("home"), ".cosmicvllm");
+    mkdirSync(dataDir, { recursive: true });
+    logFd = openSync(join(dataDir, "backend.log"), "w");
+  } catch {
+    logFd = null;
+  }
+  try {
+    return spawn(command, args, {
+      cwd,
+      env,
+      windowsHide: true,
+      stdio: logFd !== null ? ["ignore", logFd, logFd] : "ignore",
+    });
+  } finally {
+    if (logFd !== null) {
+      try {
+        closeSync(logFd);
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
 async function ensureBackend(port: number): Promise<void> {
   if (await isBackendAlive(port)) return;
   const cwd = IS_DEV ? findProjectRoot() : join(process.resourcesPath, "backend");
@@ -211,15 +244,11 @@ async function ensureBackend(port: number): Promise<void> {
       continue;
     }
     let spawnErr: string | null = null;
-    const child = spawn(
+    const child = spawnBackendProcess(
       cand.command,
       [...cand.args, "-m", "cosmicvllm", "serve", "--host", "0.0.0.0", "--port", String(port)],
-      {
-        cwd,
-        env,
-        windowsHide: true,
-        stdio: ["ignore", "pipe", "pipe"],
-      },
+      cwd,
+      env,
     );
     child.on("error", (err) => {
       spawnErr = err.message;
@@ -239,15 +268,11 @@ async function ensureBackend(port: number): Promise<void> {
   const bootstrappedPy = bootstrapManagedVenv();
   if (bootstrappedPy) {
     let spawnErr: string | null = null;
-    const child = spawn(
+    const child = spawnBackendProcess(
       bootstrappedPy,
       ["-m", "cosmicvllm", "serve", "--host", "0.0.0.0", "--port", String(port)],
-      {
-        cwd,
-        env,
-        windowsHide: true,
-        stdio: ["ignore", "pipe", "pipe"],
-      },
+      cwd,
+      env,
     );
     child.on("error", (err) => {
       spawnErr = err.message;

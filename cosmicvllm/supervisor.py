@@ -149,6 +149,20 @@ class RuntimeSupervisor:
                         proc.kill()
                     except Exception:
                         pass
+            try:
+                proc.wait(timeout=5)
+            except Exception:
+                pass
+        if spec and spec.port:
+            # Wait briefly for backend socket & VRAM/RAM teardown so rapid model switches never collide
+            deadline = time.time() + 5.0
+            while time.time() < deadline:
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                    try:
+                        s.bind(("127.0.0.1", int(spec.port)))
+                        break
+                    except OSError:
+                        time.sleep(0.25)
         self._append_log("模型已卸载，GPU 显存已完全释放。")
         if self._on_state_change:
             threading.Thread(target=self._safe_notify, args=("idle",), daemon=True).start()
@@ -238,7 +252,7 @@ class RuntimeSupervisor:
             pass
 
     def _wait_ready(self, proc: subprocess.Popen, spec: EngineLaunchSpec, gen: int) -> None:
-        deadline = time.time() + 480
+        deadline = time.time() + (720 if spec.internal_driver == "compress_core" else 480)
         served_id: str | None = None
         while time.time() < deadline:
             with self._lock:

@@ -119,6 +119,7 @@ class EngineInstallRequest(BaseModel):
 
 class FinetuneStartRequest(BaseModel):
     port: int = 7860
+    auto_eject_runtime: bool = True
 
 
 class CosmicBotImportRequest(BaseModel):
@@ -192,6 +193,23 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
     tunnel = CosmicTunnelManager(lambda: store.config, store.update, on_registered=_auto_sync_cloud_channel)
     finetune = LlamaFactoryManager(store.data_dir)
     gateway_logs: collections.deque[dict[str, Any]] = collections.deque(maxlen=100)
+
+    # Pooled loopback httpx client (avoids per-request Windows SSL cert store allocation & C-heap RSS creep)
+    _loop_http: dict[int, httpx.AsyncClient] = {}
+
+    def _get_local_http() -> httpx.AsyncClient:
+        import asyncio
+        lid = id(asyncio.get_running_loop())
+        cli = _loop_http.get(lid)
+        if cli is None or cli.is_closed:
+            cli = httpx.AsyncClient(
+                timeout=300.0,
+                verify=False,
+                follow_redirects=False,
+                limits=httpx.Limits(max_connections=64, max_keepalive_connections=16),
+            )
+            _loop_http[lid] = cli
+        return cli
 
     if store.config.tunnel_enabled:
         try:
@@ -420,8 +438,22 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
 
     @app.post("/api/finetune/start")
     def api_finetune_start(req: FinetuneStartRequest):
+        ejected_model: str | None = None
+        rt_st = supervisor.status()
+        if rt_st.get("status") in ("loading", "ready"):
+            active_name = str(rt_st.get("served_model_id") or (rt_st.get("model") or {}).get("name") or "当前推理模型")
+            if not req.auto_eject_runtime:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"VRAM_OCCUPIED: 当前推理模型「{active_name}」正在占用显存，请先卸载模型或开启自动释放显存后再启动微调。",
+                )
+            supervisor.eject()
+            ejected_model = active_name
         try:
-            return finetune.start(port=req.port)
+            res = finetune.start(port=req.port)
+            if ejected_model:
+                res["ejected_runtime_model"] = ejected_model
+            return res
         except Exception as e:
             raise HTTPException(status_code=400, detail=str(e))
 
@@ -1064,8 +1096,8 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
 
         if not stream:
             try:
-                async with httpx.AsyncClient(timeout=300.0) as client:
-                    r = await client.post(url, json=body)
+                client = _get_local_http()
+                r = await client.post(url, json=body)
             except httpx.HTTPError as e:
                 dt_ms = round((time.perf_counter() - t0) * 1000, 1)
                 gateway_logs.appendleft({
@@ -1115,14 +1147,14 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             chunks_seen = 0
             first_t = None
             status_code = 200
-            async with httpx.AsyncClient(timeout=300.0) as client:
-                async with client.stream("POST", url, json=body) as r:
-                    status_code = r.status_code
-                    async for chunk in r.aiter_bytes():
-                        if first_t is None:
-                            first_t = time.perf_counter()
-                        chunks_seen += 1
-                        yield chunk
+            client = _get_local_http()
+            async with client.stream("POST", url, json=body) as r:
+                status_code = r.status_code
+                async for chunk in r.aiter_bytes():
+                    if first_t is None:
+                        first_t = time.perf_counter()
+                    chunks_seen += 1
+                    yield chunk
             dt_ms = round((time.perf_counter() - t0) * 1000, 1)
             ttft_ms = round((first_t - t0) * 1000, 1) if first_t else dt_ms
             gateway_logs.appendleft({
@@ -1156,13 +1188,13 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             url = f"{st['backend_url']}/v1/messages"
             if body.get("stream"):
                 async def passthrough():
-                    async with httpx.AsyncClient(timeout=300.0) as client:
-                        async with client.stream("POST", url, json=body) as r:
-                            async for chunk in r.aiter_bytes():
-                                yield chunk
+                    client = _get_local_http()
+                    async with client.stream("POST", url, json=body) as r:
+                        async for chunk in r.aiter_bytes():
+                            yield chunk
                 return StreamingResponse(passthrough(), media_type="text/event-stream")
-            async with httpx.AsyncClient(timeout=300.0) as client:
-                r = await client.post(url, json=body)
+            client = _get_local_http()
+            r = await client.post(url, json=body)
             dt_ms = round((time.perf_counter() - t0) * 1000, 1)
             try:
                 resp_json = r.json()
@@ -1199,8 +1231,8 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             "temperature": float(body.get("temperature", 0.7)),
             "stream": False,
         }
-        async with httpx.AsyncClient(timeout=300.0) as client:
-            r = await client.post(f"{st['backend_url']}/v1/chat/completions", json=oai_payload)
+        client = _get_local_http()
+        r = await client.post(f"{st['backend_url']}/v1/chat/completions", json=oai_payload)
         try:
             oai = r.json()
         except Exception:
@@ -1350,12 +1382,11 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             "x-frame-options",
             "content-security-policy",
         }
-        client = httpx.AsyncClient(timeout=300.0, follow_redirects=False)
+        client = _get_local_http()
         try:
             req_out = client.build_request(request.method, target_url, headers=fwd_headers, content=body)
             resp = await client.send(req_out, stream=True)
         except Exception as e:
-            await client.aclose()
             raise HTTPException(status_code=502, detail=f"LLaMA-Factory WebUI 代理连接失败: {e}")
 
         ct = (resp.headers.get("content-type") or "").lower()
@@ -1373,7 +1404,6 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
                         yield chunk
                 finally:
                     await resp.aclose()
-                    await client.aclose()
 
             return StreamingResponse(_stream_gen(), status_code=resp.status_code, headers=out_headers, media_type="text/event-stream")
 
@@ -1381,7 +1411,6 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             raw = await resp.aread()
         finally:
             await resp.aclose()
-            await client.aclose()
 
         if clean_sub == "manifest.json" and resp.status_code == 404:
             return JSONResponse(

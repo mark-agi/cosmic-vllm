@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import os
 import platform
+import sys
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from ..config import CosmicConfig, has_multi_turboquant
@@ -480,56 +482,86 @@ def resolve_launch_spec(
 
     if engine_id == "cosmic_compress" and bins["strata"]:
         st_bin = bins["strata"]
-        if "qwen3.6-35b" in low or "35b-a3b" in low:
-            family = "qwen36"
-            m_arg = "ud-q4_k_xl" if "q4_k_xl" in low else "ud-q6_k_xl"
-        elif "flash-next" in low:
-            family = "qwen"
-            if "iq3_s" in low:
-                m_arg = "iq3_s"
-            elif "iq2_xs" in low:
-                m_arg = "iq2_xs"
-            else:
+        is_q36 = "qwen3.6-35b" in low or "35b-a3b" in low
+        is_fn = "flash-next" in low
+        is_dsv41 = "deepseek-v4.1" in low or "deepseekv4.1" in low
+        if is_q36 or is_fn or is_dsv41:
+            if is_q36:
+                family = "qwen36"
+                m_arg = "ud-q4_k_xl" if "q4_k_xl" in low else "ud-q6_k_xl"
+            elif is_dsv41:
+                family = "dsv41"
                 m_arg = "q2_0"
-        else:
-            family = "qwen"
-            m_arg = "q2_0"
+            else:
+                family = "qwen"
+                if "iq3_s" in low:
+                    m_arg = "iq3_s"
+                elif "iq2_xs" in low:
+                    m_arg = "iq2_xs"
+                else:
+                    m_arg = "q2_0"
 
-        target_path = os.path.dirname(model_path) if int(model.get("shards") or 1) > 1 else model_path
-        ctx_k = f"{max(8, ctx // 1024)}k"
-        kv_arg = "q4_0" if kv in ("iso3", "q4_0", "turbo2", "turboquant_iso3") else ("int8" if kv in ("iso4", "q8_0", "int8", "turboquant_iso4") else "fp16")
-        cmd = [
-            st_bin, "launch", "--restart",
-            "--model", m_arg,
-            "--family", family,
-            "--model-path", target_path,
-            "--data-dir", cfg.strata_data_dir,
-            "--context", ctx_k,
-            "--kv", kv_arg,
-            "--parallel", "1",
-            "--vision", "off",
-            "--tune", "skip",
-            "--access", "local",
-            "--port", str(port),
-            "--no-api-key",
-            "--no-tui",
-            "--yes",
-        ]
-        if use_spec:
-            cmd += ["--drafting", "dflash2" if family == "qwen" else "mtp"]
-        else:
-            cmd += ["--drafting", "off"]
-        return EngineLaunchSpec(
-            engine_id="cosmic_compress",
-            internal_driver="compress_core",
-            command=cmd,
-            env=env,
-            port=port,
-            base_url=f"http://127.0.0.1:{port}",
-            stop_command=[st_bin, "launch", "--stop"],
-            supports_anthropic_native=True,
-            resolved_options={"mode": mode, "family": family, "model_arg": m_arg, "context": ctx_k, "kv": kv_arg},
-        )
+            # Resolve Strata control Python launcher directly when available (avoids cmd.exe shim quoting issues)
+            st_path = Path(st_bin)
+            st_prefix: list[str]
+            st_env = env.copy()
+            if st_path.name.lower() == "strata.py":
+                bundled_py = st_path.parent / "python" / ("python.exe" if os.name == "nt" else "python3")
+                if bundled_py.is_file():
+                    st_prefix = [str(bundled_py), str(st_path)]
+                    st_env["PYTHONNOUSERSITE"] = "1"
+                    st_env.pop("PYTHONHOME", None)
+                    st_env.pop("PYTHONPATH", None)
+                else:
+                    st_prefix = [sys.executable, str(st_path)]
+            elif st_path.name.lower() == "strata.cmd" and (st_path.parent.parent / "strata.py").is_file():
+                ctrl_dir = st_path.parent.parent
+                bundled_py = ctrl_dir / "python" / "python.exe"
+                if bundled_py.is_file():
+                    st_prefix = [str(bundled_py), str(ctrl_dir / "strata.py")]
+                    st_env["PYTHONNOUSERSITE"] = "1"
+                    st_env.pop("PYTHONHOME", None)
+                    st_env.pop("PYTHONPATH", None)
+                else:
+                    st_prefix = [st_bin]
+            else:
+                st_prefix = [st_bin]
+
+            target_path = os.path.dirname(model_path) if int(model.get("shards") or 1) > 1 else model_path
+            ctx_k = f"{max(8, ctx // 1024)}k"
+            kv_arg = "q4_0" if kv in ("iso3", "q4_0", "turbo2", "turboquant_iso3") else ("int8" if kv in ("iso4", "q8_0", "int8", "turboquant_iso4") else "fp16")
+            cmd = [
+                *st_prefix, "launch", "--restart",
+                "--model", m_arg,
+                "--family", family,
+                "--model-path", target_path,
+                "--data-dir", cfg.strata_data_dir,
+                "--context", ctx_k,
+                "--kv", kv_arg,
+                "--parallel", "1",
+                "--vision", "off",
+                "--tune", "skip",
+                "--access", "local",
+                "--port", str(port),
+                "--no-api-key",
+                "--no-tui",
+                "--yes",
+            ]
+            if use_spec:
+                cmd += ["--drafting", "dflash2" if family == "qwen" else "mtp"]
+            else:
+                cmd += ["--drafting", "off"]
+            return EngineLaunchSpec(
+                engine_id="cosmic_compress",
+                internal_driver="compress_core",
+                command=cmd,
+                env=st_env,
+                port=port,
+                base_url=f"http://127.0.0.1:{port}",
+                stop_command=[*st_prefix, "launch", "--stop"],
+                supports_anthropic_native=True,
+                resolved_options={"mode": mode, "family": family, "model_arg": m_arg, "context": ctx_k, "kv": kv_arg},
+            )
 
     if engine_id == "vllm":
         vl_py = bins["vllm_python"]

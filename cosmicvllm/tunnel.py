@@ -245,65 +245,73 @@ class CosmicTunnelManager:
         asyncio.run(self._async_worker())
 
     async def _async_worker(self) -> None:
-        while not self._stop_event.is_set():
-            cfg = self._get_config()
-            qs = urllib.parse.urlencode({
-                "id": cfg.tunnel_id,
-                "secret": cfg.tunnel_secret,
-                "name": platform.node() or "CosmicVLLM",
-            })
-            ws_url = f"{cfg.tunnel_relay_ws}?{qs}"
-            client = _MinimalWSSClient(ws_url)
-            ping_task: asyncio.Task | None = None
-            try:
-                await client.connect(timeout=15.0)
+        local_hc = httpx.AsyncClient(
+            timeout=170.0,
+            verify=False,
+            limits=httpx.Limits(max_connections=32, max_keepalive_connections=8),
+        )
+        try:
+            while not self._stop_event.is_set():
+                cfg = self._get_config()
+                qs = urllib.parse.urlencode({
+                    "id": cfg.tunnel_id,
+                    "secret": cfg.tunnel_secret,
+                    "name": platform.node() or "CosmicVLLM",
+                })
+                ws_url = f"{cfg.tunnel_relay_ws}?{qs}"
+                client = _MinimalWSSClient(ws_url)
+                ping_task: asyncio.Task | None = None
+                try:
+                    await client.connect(timeout=15.0)
 
-                async def _heartbeat():
+                    async def _heartbeat():
+                        while not self._stop_event.is_set():
+                            await asyncio.sleep(25)
+                            await client.send_json({"type": "ping", "ts": int(time.time() * 1000)})
+
+                    ping_task = asyncio.create_task(_heartbeat())
+
                     while not self._stop_event.is_set():
-                        await asyncio.sleep(25)
-                        await client.send_json({"type": "ping", "ts": int(time.time() * 1000)})
+                        try:
+                            raw = await asyncio.wait_for(client.recv_text(), timeout=2.0)
+                        except asyncio.TimeoutError:
+                            continue
+                        if raw is None:
+                            break
+                        msg = json.loads(raw)
+                        mtype = msg.get("type")
+                        if mtype == "registered":
+                            tid = str(msg.get("tunnel_id") or cfg.tunnel_id)
+                            if tid != cfg.tunnel_id:
+                                self._patch_config({"tunnel_id": tid})
+                            with self._lock:
+                                self._state["connected"] = True
+                                self._state["status"] = "online"
+                                self._state["tunnel_id"] = tid
+                                self._state["dashboard_url"] = str(msg.get("dashboard_url") or "")
+                                self._state["api_url"] = str(msg.get("api_url") or "")
+                                self._state["anthropic_url"] = str(msg.get("anthropic_url") or "")
+                                self._state["connected_at"] = time.time()
+                                self._state["error"] = ""
+                            if self._on_registered:
+                                snap = self.status()
+                                threading.Thread(target=self._safe_on_registered, args=(snap,), daemon=True).start()
+                        elif mtype == "http_request":
+                            asyncio.create_task(self._proxy_request(client, local_hc, msg))
+                except Exception as e:
+                    with self._lock:
+                        self._state["connected"] = False
+                        self._state["status"] = "reconnecting" if not self._stop_event.is_set() else "stopped"
+                        self._state["error"] = str(e)[:200]
+                finally:
+                    if ping_task:
+                        ping_task.cancel()
+                    await client.close()
 
-                ping_task = asyncio.create_task(_heartbeat())
-
-                while not self._stop_event.is_set():
-                    try:
-                        raw = await asyncio.wait_for(client.recv_text(), timeout=2.0)
-                    except asyncio.TimeoutError:
-                        continue
-                    if raw is None:
-                        break
-                    msg = json.loads(raw)
-                    mtype = msg.get("type")
-                    if mtype == "registered":
-                        tid = str(msg.get("tunnel_id") or cfg.tunnel_id)
-                        if tid != cfg.tunnel_id:
-                            self._patch_config({"tunnel_id": tid})
-                        with self._lock:
-                            self._state["connected"] = True
-                            self._state["status"] = "online"
-                            self._state["tunnel_id"] = tid
-                            self._state["dashboard_url"] = str(msg.get("dashboard_url") or "")
-                            self._state["api_url"] = str(msg.get("api_url") or "")
-                            self._state["anthropic_url"] = str(msg.get("anthropic_url") or "")
-                            self._state["connected_at"] = time.time()
-                            self._state["error"] = ""
-                        if self._on_registered:
-                            snap = self.status()
-                            threading.Thread(target=self._safe_on_registered, args=(snap,), daemon=True).start()
-                    elif mtype == "http_request":
-                        asyncio.create_task(self._proxy_request(client, msg))
-            except Exception as e:
-                with self._lock:
-                    self._state["connected"] = False
-                    self._state["status"] = "reconnecting" if not self._stop_event.is_set() else "stopped"
-                    self._state["error"] = str(e)[:200]
-            finally:
-                if ping_task:
-                    ping_task.cancel()
-                await client.close()
-
-            if not self._stop_event.is_set():
-                await asyncio.sleep(3.0)
+                if not self._stop_event.is_set():
+                    await asyncio.sleep(3.0)
+        finally:
+            await local_hc.aclose()
 
         with self._lock:
             self._state["connected"] = False
@@ -316,7 +324,7 @@ class CosmicTunnelManager:
         except Exception:
             pass
 
-    async def _proxy_request(self, client: _MinimalWSSClient, msg: dict[str, Any]) -> None:
+    async def _proxy_request(self, client: _MinimalWSSClient, hc: httpx.AsyncClient, msg: dict[str, Any]) -> None:
         req_id = str(msg.get("id") or "")
         method = str(msg.get("method") or "GET").upper()
         path = str(msg.get("path") or "/")
@@ -333,34 +341,33 @@ class CosmicTunnelManager:
             self._state["requests_proxied"] = int(self._state.get("requests_proxied") or 0) + 1
 
         try:
-            async with httpx.AsyncClient(timeout=170.0) as hc:
-                async with hc.stream(method, local_url, headers=headers, content=body_bytes) as resp:
-                    ct = (resp.headers.get("content-type") or "").lower()
-                    resp_headers = {k.lower(): v for k, v in resp.headers.items() if k.lower() not in ("transfer-encoding", "content-encoding", "connection")}
-                    if "text/event-stream" in ct:
-                        await client.send_json({
-                            "type": "http_stream_start",
-                            "id": req_id,
-                            "status": resp.status_code,
-                            "headers": resp_headers,
-                        })
-                        async for chunk in resp.aiter_bytes():
-                            if chunk:
-                                await client.send_json({
-                                    "type": "http_stream_chunk",
-                                    "id": req_id,
-                                    "chunk_b64": base64.b64encode(chunk).decode("ascii"),
-                                })
-                        await client.send_json({"type": "http_stream_end", "id": req_id})
-                    else:
-                        data = await resp.aread()
-                        await client.send_json({
-                            "type": "http_response",
-                            "id": req_id,
-                            "status": resp.status_code,
-                            "headers": resp_headers,
-                            "body_b64": base64.b64encode(data).decode("ascii"),
-                        })
+            async with hc.stream(method, local_url, headers=headers, content=body_bytes) as resp:
+                ct = (resp.headers.get("content-type") or "").lower()
+                resp_headers = {k.lower(): v for k, v in resp.headers.items() if k.lower() not in ("transfer-encoding", "content-encoding", "connection")}
+                if "text/event-stream" in ct:
+                    await client.send_json({
+                        "type": "http_stream_start",
+                        "id": req_id,
+                        "status": resp.status_code,
+                        "headers": resp_headers,
+                    })
+                    async for chunk in resp.aiter_bytes():
+                        if chunk:
+                            await client.send_json({
+                                "type": "http_stream_chunk",
+                                "id": req_id,
+                                "chunk_b64": base64.b64encode(chunk).decode("ascii"),
+                            })
+                    await client.send_json({"type": "http_stream_end", "id": req_id})
+                else:
+                    data = await resp.aread()
+                    await client.send_json({
+                        "type": "http_response",
+                        "id": req_id,
+                        "status": resp.status_code,
+                        "headers": resp_headers,
+                        "body_b64": base64.b64encode(data).decode("ascii"),
+                    })
         except Exception as e:
             err = json.dumps({"error": f"Local gateway proxy error: {e}"}).encode("utf-8")
             await client.send_json({

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import uvicorn
 
 from .api import create_app
@@ -17,7 +18,8 @@ def main() -> None:
     host = getattr(args, "host", "0.0.0.0")
     port = getattr(args, "port", 1234)
     app = create_app()
-    uvicorn.run(app, host=host, port=port, log_level="info")
+    access_log = os.environ.get("COSMICVLLM_ACCESS_LOG", "0").strip().lower() in ("1", "true", "yes")
+    uvicorn.run(app, host=host, port=port, log_level="info", access_log=access_log)
 
 
 if __name__ == "__main__":
