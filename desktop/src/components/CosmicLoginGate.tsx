@@ -252,7 +252,7 @@ export const CosmicLoginGate: React.FC<Props> = ({ edition, gateInfo, theme, onT
             <span className="brand-title" style={{ fontSize: "1.2rem" }}>
               <CosmicLogo size={22} />
               CosmicVLLM
-              <span className="brand-version">v2.1.1</span>
+              <span className="brand-version">v2.2.0</span>
             </span>
             <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
               <button
@@ -292,18 +292,20 @@ export const CosmicLoginGate: React.FC<Props> = ({ edition, gateInfo, theme, onT
               </svg>
               <div
                 style={{
-                  width: 62,
-                  height: 62,
-                  borderRadius: 19,
-                  background: "var(--surface-orb)",
-                  border: "1px solid var(--glass-border)",
-                  boxShadow: "0 12px 28px rgba(2, 132, 199, 0.2), 0 0 0 1px var(--glass-outline)",
+                  width: 66,
+                  height: 66,
+                  borderRadius: 18,
+                  overflow: "hidden",
+                  boxShadow: "0 14px 32px rgba(14, 165, 233, 0.28)",
                   display: "grid",
                   placeItems: "center",
-                  color: "var(--ink)",
                 }}
               >
-                <CosmicLogo size={26} />
+                <img
+                  src="./favicon.png"
+                  alt="CosmicVLLM"
+                  style={{ width: "100%", height: "100%", display: "block" }}
+                />
               </div>
             </div>
 

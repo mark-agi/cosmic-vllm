@@ -8,5 +8,6 @@ var/
 desktop/node_modules/
 desktop/dist/
 desktop/release/
+desktop/.py-runtime-cache/
 .DS_Store
 ._*

@@ -1,26 +1,39 @@
 import { app, BrowserWindow, dialog, shell } from "electron";
 import { ChildProcess, spawn, spawnSync } from "node:child_process";
-import { closeSync, existsSync, lstatSync, mkdirSync, openSync, unlinkSync } from "node:fs";
+import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, unlinkSync } from "node:fs";
+import { createServer } from "node:net";
 import { dirname, join, resolve } from "node:path";
 
 const IS_DEV = !app.isPackaged;
-const GATEWAY_PORT = Number(process.env.COSMICVLLM_PORT || "1234");
+const DEFAULT_GATEWAY_PORT = Number(process.env.COSMICVLLM_PORT || "1234");
 
 if (process.platform === "linux") {
   app.commandLine.appendSwitch("ozone-platform-hint", "auto");
   app.commandLine.appendSwitch("enable-font-antialiasing");
 }
 
+// Single-instance guard: double-clicking the desktop shortcut focuses the open window
+const gotSingleInstanceLock = app.requestSingleInstanceLock();
+if (!gotSingleInstanceLock) {
+  app.quit();
+}
+
 let mainWindow: BrowserWindow | null = null;
 let backend: ChildProcess | null = null;
+let activeGatewayPort = DEFAULT_GATEWAY_PORT;
 let lastBootstrapError = "";
 
-function buildBackendEnv(): NodeJS.ProcessEnv {
+function buildBackendEnv(isolatedBundled: boolean): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {
     ...process.env,
     PYTHONUNBUFFERED: "1",
     PYTHONUTF8: "1",
   };
+  if (isolatedBundled) {
+    env.PYTHONNOUSERSITE = "1";
+    delete env.PYTHONHOME;
+    delete env.PYTHONPATH;
+  }
   if (app.isPackaged) {
     if (!env.COSMICVLLM_DATA_DIR) {
       env.COSMICVLLM_DATA_DIR = join(app.getPath("home"), ".cosmicvllm");
@@ -45,10 +58,20 @@ function findProjectRoot(): string {
   return resolve(__dirname, "..", "..");
 }
 
+function findBundledPython(): string | null {
+  if (!app.isPackaged) return null;
+  const candidate =
+    process.platform === "win32"
+      ? join(process.resourcesPath, "py-runtime", "python.exe")
+      : join(process.resourcesPath, "py-runtime", "bin", "python3");
+  return existsSync(candidate) ? candidate : null;
+}
+
 function scanCommonWindowsPythons(): string[] {
   const found: string[] = [];
   const roots = [
     join(process.env.LOCALAPPDATA || "", "Programs", "Python"),
+    join(process.env.LOCALAPPDATA || "", "Python"),
     "C:\\Python313",
     "C:\\Python312",
     "C:\\Python311",
@@ -65,7 +88,7 @@ function scanCommonWindowsPythons(): string[] {
       found.push(direct);
       continue;
     }
-    for (const ver of ["Python313", "Python312", "Python311", "Python310"]) {
+    for (const ver of ["Python313", "Python312", "Python311", "Python310", "pythoncore-3.12-64", "pythoncore-3.13-64", "pythoncore-3.14-64"]) {
       const sub = join(dir, ver, "python.exe");
       if (existsSync(sub)) found.push(sub);
     }
@@ -73,32 +96,65 @@ function scanCommonWindowsPythons(): string[] {
   return found;
 }
 
-function commandExists(command: string, args: string[]): boolean {
+function isWindowsStoreStub(command: string): boolean {
+  if (process.platform !== "win32") return false;
+  if (command.toLowerCase().includes("windowsapps")) return true;
+  if (command.includes("\\") || command.includes("/")) return false;
   try {
-    const res = spawnSync(command, [...args, "--version"], {
-      windowsHide: true,
-      timeout: 5000,
-      encoding: "utf-8",
-    });
-    return !res.error && res.status === 0;
+    const w = spawnSync("where.exe", [command], { windowsHide: true, timeout: 4000, encoding: "utf-8" });
+    const lines = (w.stdout || "")
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    return lines.length > 0 && lines.every((p) => p.toLowerCase().includes("windowsapps"));
   } catch {
     return false;
   }
 }
 
-function pythonCandidates(): { command: string; args: string[] }[] {
+function commandExists(command: string, args: string[], isolatedBundled = false): boolean {
+  if (!isolatedBundled && isWindowsStoreStub(command)) return false;
+  try {
+    const res = spawnSync(command, [...args, "--version"], {
+      windowsHide: true,
+      timeout: 8000,
+      encoding: "utf-8",
+      env: isolatedBundled ? buildBackendEnv(true) : process.env,
+    });
+    if (res.error || res.status !== 0) return false;
+    const out = `${res.stdout || ""} ${res.stderr || ""}`;
+    return /Python\s+3\.(1[0-9]|[2-9]\d)/i.test(out);
+  } catch {
+    return false;
+  }
+}
+
+interface PythonCandidate {
+  command: string;
+  args: string[];
+  bundled?: boolean;
+}
+
+function pythonCandidates(): PythonCandidate[] {
   const override = process.env.COSMICVLLM_PYTHON || process.env.PYTHON;
   const isWin = process.platform === "win32";
-  const out: { command: string; args: string[] }[] = [];
+  const out: PythonCandidate[] = [];
   if (override) out.push({ command: override, args: [] });
+
+  // 1. Self-contained bundled Python 3.12 runtime (works on blank Windows/Linux with zero system Python!)
+  const bundled = findBundledPython();
+  if (bundled) out.push({ command: bundled, args: [], bundled: true });
+
   const root = findProjectRoot();
   const venv = isWin
     ? join(root, ".venv", "Scripts", "python.exe")
     : join(root, ".venv", "bin", "python");
   if (existsSync(venv)) out.push({ command: venv, args: [] });
+
   const userVenvDir = join(app.getPath("userData"), "py-venv");
   const userVenvPy = isWin ? join(userVenvDir, "Scripts", "python.exe") : join(userVenvDir, "bin", "python");
   if (existsSync(userVenvPy)) out.push({ command: userVenvPy, args: [] });
+
   if (isWin) {
     for (const p of scanCommonWindowsPythons()) {
       out.push({ command: p, args: [] });
@@ -134,8 +190,7 @@ function bootstrapManagedVenv(): string | null {
   const reasons: string[] = [];
 
   for (const b of bases) {
-    const check = spawnSync(b.cmd, [...b.args, "--version"], { windowsHide: true, timeout: 8000, encoding: "utf-8" });
-    if (check.status !== 0) continue;
+    if (!commandExists(b.cmd, b.args)) continue;
 
     if (!existsSync(venvPy)) {
       const mk = spawnSync(b.cmd, [...b.args, "-m", "venv", venvDir], { windowsHide: true, timeout: 60000, encoding: "utf-8" });
@@ -167,7 +222,6 @@ function bootstrapManagedVenv(): string | null {
       reasons.push(`pip-in-venv: ${(official.stderr || official.stdout || `exit=${official.status}`).trim().slice(0, 160)}`);
     }
 
-    // Last-resort user-site install on Linux when python3-venv is missing
     if (!isWin) {
       const userBreak = spawnSync(
         b.cmd,
@@ -193,9 +247,55 @@ async function isBackendAlive(port: number): Promise<boolean> {
     const t = setTimeout(() => controller.abort(), 1500);
     const res = await fetch(`http://127.0.0.1:${port}/api/health`, { signal: controller.signal });
     clearTimeout(t);
-    return res.ok;
+    if (!res.ok) return false;
+    const data = (await res.json().catch(() => null)) as { product?: string; ok?: boolean } | null;
+    return Boolean(data && data.ok && data.product === "CosmicVLLM");
   } catch {
     return false;
+  }
+}
+
+function isTcpPortFree(port: number): Promise<boolean> {
+  return new Promise((res) => {
+    const srv = createServer();
+    srv.unref();
+    srv.once("error", () => res(false));
+    srv.once("listening", () => {
+      srv.close(() => res(true));
+    });
+    srv.listen(port, "0.0.0.0");
+  });
+}
+
+async function resolveGatewayPort(preferred: number): Promise<{ port: number; alreadyRunning: boolean }> {
+  if (await isBackendAlive(preferred)) {
+    return { port: preferred, alreadyRunning: true };
+  }
+  for (let p = preferred; p < preferred + 20; p += 1) {
+    if (await isBackendAlive(p)) {
+      return { port: p, alreadyRunning: true };
+    }
+    if (await isTcpPortFree(p)) {
+      return { port: p, alreadyRunning: false };
+    }
+  }
+  return { port: preferred, alreadyRunning: false };
+}
+
+function getBackendLogPath(env: NodeJS.ProcessEnv): string {
+  const dataDir = env.COSMICVLLM_DATA_DIR || join(app.getPath("home"), ".cosmicvllm");
+  mkdirSync(dataDir, { recursive: true });
+  return join(dataDir, "backend.log");
+}
+
+function readBackendLogTail(env: NodeJS.ProcessEnv): string {
+  try {
+    const p = getBackendLogPath(env);
+    if (!existsSync(p)) return "";
+    const lines = readFileSync(p, "utf-8").trim().split(/\r?\n/);
+    return lines.slice(-12).join("\n");
+  } catch {
+    return "";
   }
 }
 
@@ -208,9 +308,7 @@ function spawnBackendProcess(
   // NEVER use undrained stdio: "pipe" — Windows 4KB / Linux 64KB pipe buffers deadlock uvicorn!
   let logFd: number | null = null;
   try {
-    const dataDir = env.COSMICVLLM_DATA_DIR || join(app.getPath("home"), ".cosmicvllm");
-    mkdirSync(dataDir, { recursive: true });
-    logFd = openSync(join(dataDir, "backend.log"), "w");
+    logFd = openSync(getBackendLogPath(env), "w");
   } catch {
     logFd = null;
   }
@@ -232,17 +330,23 @@ function spawnBackendProcess(
   }
 }
 
-async function ensureBackend(port: number): Promise<void> {
-  if (await isBackendAlive(port)) return;
+async function ensureBackend(preferredPort: number): Promise<number> {
+  const resolved = await resolveGatewayPort(preferredPort);
+  const port = resolved.port;
+  if (resolved.alreadyRunning) return port;
+
   const cwd = IS_DEV ? findProjectRoot() : join(process.resourcesPath, "backend");
-  const env = buildBackendEnv();
   const errors: string[] = [];
+  let lastEnv = buildBackendEnv(false);
 
   for (const cand of pythonCandidates()) {
-    if (!commandExists(cand.command, cand.args)) {
-      errors.push(`${cand.command}: not found`);
+    const isolated = Boolean(cand.bundled);
+    if (!commandExists(cand.command, cand.args, isolated)) {
+      errors.push(`${cand.bundled ? "bundled-python" : cand.command}: unavailable`);
       continue;
     }
+    const env = buildBackendEnv(isolated);
+    lastEnv = env;
     let spawnErr: string | null = null;
     const child = spawnBackendProcess(
       cand.command,
@@ -254,19 +358,21 @@ async function ensureBackend(port: number): Promise<void> {
       spawnErr = err.message;
     });
     backend = child;
-    const deadline = Date.now() + 25_000;
+    const deadline = Date.now() + 45_000;
     while (Date.now() < deadline) {
       if (spawnErr || child.exitCode !== null) break;
-      if (await isBackendAlive(port)) return;
+      if (await isBackendAlive(port)) return port;
       await new Promise((r) => setTimeout(r, 300));
     }
-    errors.push(`${cand.command}: ${spawnErr ? `error=${spawnErr}` : `exit=${child.exitCode}`}`);
+    errors.push(`${cand.bundled ? "bundled-python" : cand.command}: ${spawnErr ? `error=${spawnErr}` : `exit=${child.exitCode}`}`);
     stopBackend();
   }
 
-  // Fresh blank machine auto-bootstrap: install minimal Python gateway deps in userData/py-venv
+  // Fallback for dev/unpackaged builds where bundled runtime isn't present
   const bootstrappedPy = bootstrapManagedVenv();
   if (bootstrappedPy) {
+    const env = buildBackendEnv(false);
+    lastEnv = env;
     let spawnErr: string | null = null;
     const child = spawnBackendProcess(
       bootstrappedPy,
@@ -278,26 +384,22 @@ async function ensureBackend(port: number): Promise<void> {
       spawnErr = err.message;
     });
     backend = child;
-    const deadline = Date.now() + 25_000;
+    const deadline = Date.now() + 45_000;
     while (Date.now() < deadline) {
       if (spawnErr || child.exitCode !== null) break;
-      if (await isBackendAlive(port)) return;
+      if (await isBackendAlive(port)) return port;
       await new Promise((r) => setTimeout(r, 300));
     }
     errors.push(`bootstrapped(${bootstrappedPy}): ${spawnErr ? `error=${spawnErr}` : `exit=${child.exitCode}`}`);
     stopBackend();
   }
-  const hint =
-    process.platform === "linux"
-      ? "\n\nUbuntu/Debian 空白系统请先安装: sudo apt install -y python3-venv python3-pip"
-      : process.platform === "win32"
-        ? "\n\nWindows 空白系统请先安装 Python 3.10+ (https://www.python.org/downloads/windows/ 或运行 winget install Python.Python.3.12)，安装时勾选 Add python.exe to PATH。"
-        : "";
+
+  const logTail = readBackendLogTail(lastEnv);
   throw new Error(
-    "未能启动 CosmicVLLM 后端服务（需要 Python 3.10+ 运行环境）：\n" +
+    "未能启动 CosmicVLLM 后端服务：\n" +
       errors.join("\n") +
       (lastBootstrapError ? `\n[${lastBootstrapError}]` : "") +
-      hint,
+      (logTail ? `\n\n后端日志：\n${logTail}` : ""),
   );
 }
 
@@ -317,8 +419,12 @@ function stopBackend(): void {
   }
 }
 
-function createWindow(): void {
-  const iconPath = join(__dirname, "..", "..", "build", "icon.png");
+function createWindow(port: number): void {
+  const iconFile = process.platform === "win32" ? "icon.ico" : "icon.png";
+  const iconPath = join(__dirname, "..", "..", "build", iconFile);
+  const fallbackIconPath = join(__dirname, "..", "..", "build", "icon.png");
+  const resolvedIcon = existsSync(iconPath) ? iconPath : existsSync(fallbackIconPath) ? fallbackIconPath : undefined;
+
   mainWindow = new BrowserWindow({
     width: 1460,
     height: 920,
@@ -327,14 +433,14 @@ function createWindow(): void {
     show: false,
     backgroundColor: "#F2F7FC",
     title: "CosmicVLLM v2.2.0",
-    icon: existsSync(iconPath) ? iconPath : undefined,
+    icon: resolvedIcon,
     autoHideMenuBar: true,
     webPreferences: {
       preload: join(__dirname, "preload.js"),
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: false,
-      additionalArguments: [`--cosmic-api=http://127.0.0.1:${GATEWAY_PORT}`],
+      additionalArguments: [`--cosmic-api=http://127.0.0.1:${port}`],
     },
   });
 
@@ -369,19 +475,28 @@ function createWindow(): void {
   });
 }
 
-app.whenReady().then(async () => {
-  try {
-    await ensureBackend(GATEWAY_PORT);
-  } catch (err) {
-    dialog.showErrorBox("CosmicVLLM 启动失败", String(err));
-    app.quit();
-    return;
-  }
-  createWindow();
-});
+if (gotSingleInstanceLock) {
+  app.on("second-instance", () => {
+    if (mainWindow) {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.focus();
+    }
+  });
 
-app.on("window-all-closed", () => {
-  if (process.platform !== "darwin") app.quit();
-});
-app.on("before-quit", stopBackend);
-app.on("will-quit", stopBackend);
+  app.whenReady().then(async () => {
+    try {
+      activeGatewayPort = await ensureBackend(DEFAULT_GATEWAY_PORT);
+    } catch (err) {
+      dialog.showErrorBox("CosmicVLLM 启动失败", String(err));
+      app.quit();
+      return;
+    }
+    createWindow(activeGatewayPort);
+  });
+
+  app.on("window-all-closed", () => {
+    if (process.platform !== "darwin") app.quit();
+  });
+  app.on("before-quit", stopBackend);
+  app.on("will-quit", stopBackend);
+}

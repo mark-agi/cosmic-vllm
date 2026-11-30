@@ -303,9 +303,14 @@ export const App: React.FC = () => {
           type="button"
           className="rail-logo"
           onClick={() => setTab("chat")}
-          title={`CosmicVLLM v2.1.1 · ${edition === "linux" ? "Linux 独立版" : "Windows 独立版"}`}
+          title={`CosmicVLLM v2.2.0 · ${edition === "linux" ? "Linux 独立版" : "Windows 独立版"}`}
+          style={{ padding: 0, overflow: "hidden", background: "transparent", border: "none", boxShadow: "none" }}
         >
-          <CosmicLogo size={22} />
+          <img
+            src="./favicon.png"
+            alt="CosmicVLLM"
+            style={{ width: 38, height: 38, display: "block", borderRadius: 10 }}
+          />
         </button>
 
         {navItems.map((item) => {
@@ -362,7 +367,7 @@ export const App: React.FC = () => {
               <CosmicLogo size={17} />
               CosmicVLLM
             </span>
-            <span className="brand-version">v2.1.1</span>
+            <span className="brand-version">v2.2.0</span>
             <span className="tag" style={{ height: 24, fontSize: 11 }}>
               {edition === "linux" ? "Linux 节点" : "Windows 节点"}
             </span>
