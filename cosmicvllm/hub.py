@@ -8,7 +8,7 @@ from typing import Any
 
 from .hardware import evaluate_model_fit
 
-USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) CosmicVLLM/2.2.0"
+USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) CosmicVLLM/2.3.0"
 QUANT_RE = re.compile(
     r"(UD-?(?:IQ|Q)[0-9]_[A-Z0-9_]+|IQ[0-9]_[A-Z0-9_]+|Q[0-9]_[A-Z0-9_]+|MXFP4(?:_MOE)?|NVFP4|FP8|BF16|FP16|F16)",
     re.IGNORECASE,

@@ -12,7 +12,7 @@ from dataclasses import dataclass, asdict
 from pathlib import Path
 from typing import Any
 
-USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) CosmicVLLM/2.2.0"
+USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) CosmicVLLM/2.3.0"
 CHUNK_SIZE = 16 * 1024 * 1024  # 16 MiB
 WORKERS = 6
 

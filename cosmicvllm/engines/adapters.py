@@ -340,7 +340,12 @@ def _build_native_llama_cmd(
     env = os.environ.copy()
     env["PYTHONUTF8"] = "1"
     env["PYTHONUNBUFFERED"] = "1"
-    if os.name != "nt":
+    if os.name == "nt":
+        lc_dir = os.path.dirname(os.path.abspath(lc_bin))
+        cur_path = env.get("PATH", "")
+        if lc_dir and lc_dir.lower() not in cur_path.lower():
+            env["PATH"] = f"{lc_dir};{cur_path}" if cur_path else lc_dir
+    else:
         lc_dir = os.path.dirname(lc_bin)
         cur_ld = env.get("LD_LIBRARY_PATH", "")
         if lc_dir and lc_dir not in cur_ld.split(":"):

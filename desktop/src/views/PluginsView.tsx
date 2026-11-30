@@ -245,11 +245,17 @@ export const PluginsView: React.FC<Props> = ({ hardware, engines, plugins, editi
         </div>
 
         <div className="glass-card hud-card hw-card-anim" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
             <span style={{ fontSize: 12, fontWeight: 700, color: "var(--ink-muted)" }}>⚡ 驱动与 CUDA</span>
-            <span className={`tag ${plugins?.doctor?.overall === "ok" ? "ok" : "warn"}`}>
-              {plugins?.doctor?.overall === "ok" ? "状态健康" : "需安装/检查"}
-            </span>
+            {(() => {
+              const drvCheck = plugins?.doctor?.checks?.find((c) => c.id === "driver");
+              const drvOk = drvCheck ? drvCheck.status === "ok" : Boolean(hardware?.driver_version);
+              return (
+                <span className={`tag ${drvOk ? "ok" : "warn"}`}>
+                  {drvOk ? "驱动就绪" : "需安装/检查"}
+                </span>
+              );
+            })()}
           </div>
           <div style={{ fontFamily: "var(--font-mono)", fontWeight: 800, fontSize: 18 }}>
             Driver {hardware?.driver_version || "未安装"}
@@ -379,8 +385,8 @@ export const PluginsView: React.FC<Props> = ({ hardware, engines, plugins, editi
             const isInstalling = inst?.status === "installing" || installingEngineId === eng.id;
             return (
               <div key={eng.id} className="glass-card hw-card-anim" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
-                  <div style={{ fontWeight: 800, fontSize: 14 }}>{eng.name}</div>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
+                  <div style={{ fontWeight: 800, fontSize: 14, whiteSpace: "nowrap" }}>{eng.name}</div>
                   <span className={`tag ${eng.available ? "ok" : isInstalling ? "cyan" : "warn"}`}>
                     {isInstalling ? `部署中 ${inst?.progress || 0}%` : eng.status_label || (eng.available ? "已就绪" : "待安装")}
                   </span>

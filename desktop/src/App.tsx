@@ -60,13 +60,13 @@ export const App: React.FC = () => {
     if (typeof window !== "undefined") {
       try {
         const saved = localStorage.getItem("cosmicvllm_theme");
-        if (saved === "dark" || saved === "light") return saved;
-        if (document.documentElement.dataset.theme === "dark") return "dark";
+        if (saved === "light" || saved === "dark") return saved;
+        if (document.documentElement.dataset.theme === "light") return "light";
       } catch {
         /* noop */
       }
     }
-    return "light";
+    return "dark";
   });
   const [tab, setTab] = useState<NavTab>("chat");
   const [hardware, setHardware] = useState<HardwareSnapshot | null>(null);
@@ -303,13 +303,22 @@ export const App: React.FC = () => {
           type="button"
           className="rail-logo"
           onClick={() => setTab("chat")}
-          title={`CosmicVLLM v2.2.0 · ${edition === "linux" ? "Linux 独立版" : "Windows 独立版"}`}
-          style={{ padding: 0, overflow: "hidden", background: "transparent", border: "none", boxShadow: "none" }}
+          title={`CosmicVLLM v2.3.0 · ${edition === "linux" ? "Linux 独立版" : "Windows 独立版"}`}
+          style={{
+            padding: 0,
+            width: 44,
+            height: 44,
+            borderRadius: 13,
+            overflow: "hidden",
+            background: "transparent",
+            border: "none",
+            boxShadow: "0 8px 22px rgba(56, 189, 248, 0.24)",
+          }}
         >
           <img
             src="./favicon.png"
             alt="CosmicVLLM"
-            style={{ width: 38, height: 38, display: "block", borderRadius: 10 }}
+            style={{ width: 44, height: 44, display: "block", borderRadius: 13 }}
           />
         </button>
 
@@ -367,9 +376,9 @@ export const App: React.FC = () => {
               <CosmicLogo size={17} />
               CosmicVLLM
             </span>
-            <span className="brand-version">v2.2.0</span>
+            <span className="brand-version">v2.3.0</span>
             <span className="tag" style={{ height: 24, fontSize: 11 }}>
-              {edition === "linux" ? "Linux 节点" : "Windows 节点"}
+              {edition === "linux" ? "Linux" : "Windows"}
             </span>
           </div>
 
@@ -540,11 +549,13 @@ export const App: React.FC = () => {
             )}
           </div>
 
-          <div className="status-group">
-            {hardware?.driver_version && <span>Driver {hardware.driver_version} · CUDA {hardware.cuda_version}</span>}
-            {tunnel?.connected && <span style={{ color: "var(--ok)", fontWeight: 700 }}>🌐 穿透已打通</span>}
-            <span style={{ color: "var(--cyan-600)", fontWeight: 700 }}>
-              {edition === "linux" ? "Linux 独立版 · 5 内核 + GPU Unlock" : "Windows 独立版 · 4 内核"}
+          <div className="status-group status-group-right">
+            {hardware?.driver_version && (
+              <span className="status-chip">DRV {hardware.driver_version} · CUDA {hardware.cuda_version || "12"}</span>
+            )}
+            {tunnel?.connected && <span className="status-chip ok">● 穿透在线</span>}
+            <span className="status-chip brand">
+              {edition === "linux" ? "Linux 5核 · GPU Unlock" : "Windows 独立版"}
             </span>
           </div>
         </footer>

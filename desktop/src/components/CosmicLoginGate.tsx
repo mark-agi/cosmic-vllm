@@ -252,7 +252,7 @@ export const CosmicLoginGate: React.FC<Props> = ({ edition, gateInfo, theme, onT
             <span className="brand-title" style={{ fontSize: "1.2rem" }}>
               <CosmicLogo size={22} />
               CosmicVLLM
-              <span className="brand-version">v2.2.0</span>
+              <span className="brand-version">v2.3.0</span>
             </span>
             <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
               <button
@@ -380,7 +380,7 @@ export const CosmicLoginGate: React.FC<Props> = ({ edition, gateInfo, theme, onT
               edition === "linux" ? "⚡ 5 大内核 + GPU Unlock" : "⚡ 4 大开箱推理内核",
               "🔒 账号与通道强绑定",
               "🤖 自动互联 Cosmic Bot",
-              "🧮 44 卡 0.5B–3000B 算力测算",
+              "🧮 44 卡 0.5B–3000B 测算",
             ].map((item) => (
               <div
                 key={item}

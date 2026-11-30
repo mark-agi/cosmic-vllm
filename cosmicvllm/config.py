@@ -54,6 +54,44 @@ def _lmstudio_model_roots() -> list[str]:
     return out
 
 
+def _best_windows_data_drive(min_free_gb: float = 20.0) -> Path | None:
+    if not IS_WINDOWS:
+        return None
+    best: tuple[float, Path] | None = None
+    for letter in "DEFGHIJK":
+        root = Path(f"{letter}:\\")
+        if root.exists():
+            try:
+                fg = shutil.disk_usage(str(root)).free / (1024 ** 3)
+                if fg >= min_free_gb and (best is None or fg > best[0]):
+                    best = (fg, root)
+            except OSError:
+                continue
+    return best[1] if best is not None else None
+
+
+def default_runtimes_dir() -> Path:
+    default_dir = default_data_dir() / "runtimes"
+    if IS_WINDOWS:
+        # Reuse existing runtime root on another drive if already created
+        for letter in "DEFGHIJK":
+            alt = Path(f"{letter}:\\cosmicvllm-runtimes")
+            if alt.is_dir():
+                return alt
+        try:
+            free_gb = shutil.disk_usage(str(default_data_dir())).free / (1024 ** 3)
+            if free_gb < 15.0:
+                drv = _best_windows_data_drive(15.0)
+                if drv is not None:
+                    p = drv / "cosmicvllm-runtimes"
+                    p.mkdir(parents=True, exist_ok=True)
+                    return p
+        except OSError:
+            pass
+    default_dir.mkdir(parents=True, exist_ok=True)
+    return default_dir
+
+
 def default_model_dirs() -> list[str]:
     candidates: list[str] = []
     if IS_WINDOWS:
@@ -61,6 +99,10 @@ def default_model_dirs() -> list[str]:
             r"F:\models",
             r"F:\vllm\models",
         ])
+        for letter in "DEFGHIJK":
+            p = f"{letter}:\\CosmicVLLM\\models"
+            if os.path.isdir(p):
+                candidates.append(p)
     candidates.extend([
         str(Path.home() / ".cosmicvllm" / "models"),
         *_lmstudio_model_roots(),
@@ -69,14 +111,17 @@ def default_model_dirs() -> list[str]:
     if IS_LINUX:
         candidates.extend(["/data/models", "/mnt/models"])
 
+    dl_dir = _default_download_dir()
+    if dl_dir not in candidates:
+        candidates.insert(0, dl_dir)
+
     found: list[str] = []
     for c in candidates:
         if os.path.isdir(c) and c not in found:
             found.append(c)
     if not found:
-        fallback = str(default_data_dir() / "models")
-        os.makedirs(fallback, exist_ok=True)
-        found.append(fallback)
+        os.makedirs(dl_dir, exist_ok=True)
+        found.append(dl_dir)
     return found
 
 
@@ -163,14 +208,40 @@ def detect_binary(env_key: str, explicit_paths: list[str], cmd_names: list[str])
 
 
 def _default_download_dir() -> str:
-    if IS_WINDOWS and os.path.isdir(r"F:\models"):
-        return r"F:\models"
-    return str(default_data_dir() / "models")
+    if IS_WINDOWS:
+        if os.path.isdir(r"F:\models"):
+            return r"F:\models"
+        for letter in "DEFGHIJK":
+            existing = Path(f"{letter}:\\CosmicVLLM\\models")
+            if existing.is_dir():
+                return str(existing)
+        try:
+            free_gb = shutil.disk_usage(str(default_data_dir())).free / (1024 ** 3)
+            if free_gb < 20.0:
+                drv = _best_windows_data_drive(25.0)
+                if drv is not None:
+                    target = drv / "CosmicVLLM" / "models"
+                    target.mkdir(parents=True, exist_ok=True)
+                    return str(target)
+        except OSError:
+            pass
+    target = default_data_dir() / "models"
+    target.mkdir(parents=True, exist_ok=True)
+    return str(target)
 
 
 def _default_strata_data_dir() -> str:
     if IS_WINDOWS and os.path.isdir(r"F:\strata-data"):
         return r"F:\strata-data"
+    if IS_WINDOWS:
+        try:
+            free_gb = shutil.disk_usage(str(default_data_dir())).free / (1024 ** 3)
+            if free_gb < 15.0:
+                drv = _best_windows_data_drive(15.0)
+                if drv is not None:
+                    return str(drv / "CosmicVLLM" / "engine-data")
+        except OSError:
+            pass
     return str(default_data_dir() / "engine-data")
 
 
@@ -212,12 +283,16 @@ class CosmicConfig:
     cosmic_account: dict[str, Any] = field(default_factory=dict)
 
     def resolved_binaries(self) -> dict[str, str | None]:
-        managed_root = default_data_dir() / "runtimes"
+        managed_roots: list[Path] = [default_runtimes_dir(), default_data_dir() / "runtimes"]
+        if IS_WINDOWS:
+            for letter in "DEFGHIJK":
+                alt = Path(f"{letter}:\\cosmicvllm-runtimes")
+                if alt.is_dir() and alt not in managed_roots:
+                    managed_roots.append(alt)
         managed_vllm_py = str(Path.home() / ".config" / "CosmicVLLM" / "py-venv" / "bin" / "python3")
-        runtime_vllm_py = str(managed_root / "vllm" / ("Scripts" if IS_WINDOWS else "bin") / ("python.exe" if IS_WINDOWS else "python3"))
         vllm_candidates = [
             "/opt/cosmicvllm/runtime/vllm/bin/python3",
-            runtime_vllm_py,
+            *[str(r / "vllm" / ("Scripts" if IS_WINDOWS else "bin") / ("python.exe" if IS_WINDOWS else "python3")) for r in managed_roots],
         ]
         if _has_package_in_venv(managed_vllm_py, "vllm"):
             vllm_candidates.append(managed_vllm_py)
@@ -225,21 +300,26 @@ class CosmicConfig:
         project_root = Path(__file__).resolve().parent.parent
 
         ft_candidates = [
-            str(managed_root / "turbo" / ("Scripts" if IS_WINDOWS else "bin") / ("ft.exe" if IS_WINDOWS else "ft")),
+            *[str(r / "turbo" / ("Scripts" if IS_WINDOWS else "bin") / ("ft.exe" if IS_WINDOWS else "ft")) for r in managed_roots],
             "/opt/cosmicvllm/runtime/turbo/bin/ft",
         ]
         st_candidates = [
-            str(managed_root / "compress" / "control" / "strata.py"),
-            str(managed_root / "compress" / "bin" / ("strata.cmd" if IS_WINDOWS else "strata")),
+            *[str(r / "compress" / "control" / "strata.py") for r in managed_roots],
+            *[str(r / "compress" / "bin" / ("strata.cmd" if IS_WINDOWS else "strata")) for r in managed_roots],
             "/opt/cosmicvllm/runtime/compress/bin/strata",
         ]
         llama_candidates = [
             str(project_root / "runtime" / "standard" / std_exe),
             str(project_root.parent / "runtime" / "standard" / std_exe),
-            str(managed_root / "standard" / std_exe),
+            *[str(r / "standard" / std_exe) for r in managed_roots],
             "/usr/local/bin/llama-server",
             "/opt/cosmicvllm/runtime/standard/llama-server",
             *discover_lmstudio_llama_server(),
+        ]
+        kt_candidates = [
+            *[str(r / "universe" / "bin" / "ktransformers") for r in managed_roots],
+            "/opt/cosmicvllm/runtime/universe/bin/ktransformers",
+            "/usr/local/bin/ktransformers",
         ]
         if IS_WINDOWS:
             ft_candidates.append(r"F:\ft-venv-cu130\Scripts\ft.exe")
@@ -275,11 +355,7 @@ class CosmicConfig:
             ),
             "kt": self.kt_bin or detect_binary(
                 "COSMIC_UNIVERSE_BIN",
-                [
-                    str(managed_root / "universe" / "bin" / "ktransformers"),
-                    "/opt/cosmicvllm/runtime/universe/bin/ktransformers",
-                    "/usr/local/bin/ktransformers",
-                ],
+                kt_candidates,
                 ["ktransformers"],
             ),
             "tailscale": detect_binary(
@@ -300,7 +376,7 @@ class ConfigStore:
     def _load(self) -> CosmicConfig:
         if self.path.is_file():
             try:
-                raw = json.loads(self.path.read_text(encoding="utf-8"))
+                raw = json.loads(self.path.read_text(encoding="utf-8-sig"))
                 valid = {k: v for k, v in raw.items() if k in CosmicConfig.__dataclass_fields__}
                 cfg = CosmicConfig(**valid)
                 dirty = False

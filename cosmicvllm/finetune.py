@@ -49,16 +49,20 @@ def _pick_venv_dir(base_dir: Path) -> Path:
     return default_dir
 
 
+def _is_transient_appimage_python(path_str: str) -> bool:
+    low = (path_str or "").replace("\\", "/").lower()
+    return "/.mount_" in low or "/tmp/.mount" in low
+
+
 def _find_compatible_python() -> list[str] | None:
-    """Return a Python 3.10-3.12 command list suitable for PyTorch CUDA wheels & LLaMA-Factory."""
-    if (3, 10) <= sys.version_info[:2] <= (3, 12):
+    """Return a persistent Python 3.10-3.12 command list suitable for PyTorch CUDA wheels & LLaMA-Factory."""
+    if (3, 10) <= sys.version_info[:2] <= (3, 12) and not _is_transient_appimage_python(sys.executable):
         return [sys.executable]
     candidates: list[list[str]] = []
     if IS_WINDOWS:
         for ver in ("-3.12", "-3.11", "-3.10"):
             if shutil.which("py"):
                 candidates.append(["py", ver])
-        # Check pyvenv.cfg of common local venvs (e.g. F:\ft-venv-cu130) for base 3.10-3.12 interpreter
         for cfg_p in (Path(r"F:\ft-venv-cu130\pyvenv.cfg"),):
             if cfg_p.is_file():
                 try:
@@ -82,9 +86,9 @@ def _find_compatible_python() -> list[str] | None:
                     if exe.is_file():
                         candidates.append([str(exe)])
     else:
-        for name in ("python3.12", "python3.11", "python3.10"):
-            p = shutil.which(name)
-            if p:
+        for name in ("python3.12", "python3.11", "python3.10", "/usr/bin/python3"):
+            p = name if os.path.isfile(name) else shutil.which(name)
+            if p and not _is_transient_appimage_python(p):
                 candidates.append([p])
 
     for cmd in candidates:
@@ -201,8 +205,21 @@ class LlamaFactoryManager:
 
     def _run_step(self, cmd: list[str], label: str) -> None:
         self._append_install_log(f"执行: {label}")
+        tmp_dir = self.venv_dir.parent / ".tmp"
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        env = os.environ.copy()
+        env["PYTHONUTF8"] = "1"
+        env["PYTHONUNBUFFERED"] = "1"
+        env["PIP_DEFAULT_TIMEOUT"] = "120"
+        env["PIP_NO_CACHE_DIR"] = "1"
+        # Redirect pip download/extract temp away from C: on tight-system-drive PCs
+        env["TMP"] = str(tmp_dir)
+        env["TEMP"] = str(tmp_dir)
+        env["TMPDIR"] = str(tmp_dir)
+        env["PIP_CACHE_DIR"] = str(tmp_dir / "pip-cache")
         proc = subprocess.Popen(
             cmd,
+            env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -225,17 +242,23 @@ class LlamaFactoryManager:
                 self._append_install_log(f"创建独立 Python 微调环境: {self.venv_dir}")
                 compat_py = _find_compatible_python()
                 if compat_py and compat_py == [sys.executable]:
-                    venv.create(str(self.venv_dir), with_pip=True)
+                    try:
+                        venv.create(str(self.venv_dir), with_pip=True)
+                    except Exception:
+                        venv.create(str(self.venv_dir), with_pip=False, symlinks=False)
                 elif compat_py:
                     self._run_step([*compat_py, "-m", "venv", str(self.venv_dir)], f"使用 {' '.join(compat_py)} 创建虚拟环境")
                 elif shutil.which("uv"):
                     self._run_step(["uv", "venv", "--python", "3.12", "--seed", str(self.venv_dir)], "使用 uv 创建 Python 3.12 微调环境")
                 else:
-                    venv.create(str(self.venv_dir), with_pip=True)
+                    venv.create(str(self.venv_dir), with_pip=True, symlinks=False)
             py = str(self._py_bin())
             self._install_progress = 18
 
-            self._run_step([py, "-m", "pip", "install", "--upgrade", "pip", "-i", TSINGHUA_PYPI], "升级 pip")
+            self._run_step(
+                [py, "-m", "pip", "install", "--no-cache-dir", "--upgrade", "pip", "-i", TSINGHUA_PYPI],
+                "升级 pip",
+            )
             self._install_progress = 32
 
             hw = get_hardware_snapshot()
@@ -253,22 +276,24 @@ class LlamaFactoryManager:
 
             self._append_install_log(f"安装 PyTorch ({cuda_note}) ...")
             self._run_step(
-                [py, "-m", "pip", "install", "torch", "torchvision", "torchaudio", "--index-url", torch_idx],
+                [py, "-m", "pip", "install", "--no-cache-dir", "torch", "torchvision", "torchaudio", "--index-url", torch_idx],
                 f"安装 PyTorch {cuda_note}",
             )
             self._install_progress = 68
 
             self._append_install_log("正在从清华镜像源安装 LLaMA-Factory WebUI 组件...")
             self._run_step(
-                [py, "-m", "pip", "install", "llamafactory>=0.9.2", "-i", TSINGHUA_PYPI],
+                [py, "-m", "pip", "install", "--no-cache-dir", "llamafactory>=0.9.2", "-i", TSINGHUA_PYPI],
                 "安装微调训练引擎",
             )
+            shutil.rmtree(self.venv_dir.parent / ".tmp", ignore_errors=True)
             with self._lock:
                 self._install_progress = 100
                 self._installing = False
                 self._status = "idle"
                 self._append_install_log("LLaMA-Factory 安装完成，可以点击「启动微调 WebUI」立即开始微调！")
         except Exception as e:
+            shutil.rmtree(self.venv_dir.parent / ".tmp", ignore_errors=True)
             with self._lock:
                 self._installing = False
                 self._install_progress = 0

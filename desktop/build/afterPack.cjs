@@ -4,8 +4,9 @@ const fs = require("node:fs");
 const path = require("node:path");
 
 /**
- * Pure-JS PE icon & VersionInfo injector for macOS -> Windows cross-builds.
- * Runs automatically via electron-builder afterPack hook with zero Wine dependency.
+ * Pure-JS PE icon & VersionInfo injector for macOS/Linux -> Windows cross-builds.
+ * When building natively on Windows with signAndEditExecutable enabled, electron-builder's
+ * native rcedit handles PE resources; we still verify/normalize VersionInfo safely.
  */
 module.exports = async function afterPack(context) {
   if (context.electronPlatformName !== "win32") return;
@@ -19,6 +20,12 @@ module.exports = async function afterPack(context) {
   }
   if (!fs.existsSync(icoPath)) {
     throw new Error(`[afterPack] Missing Windows icon file: ${icoPath}`);
+  }
+
+  // On native Windows builds where signAndEditExecutable is true, skip resedit so we never strip signtool signatures
+  if (process.platform === "win32" && context.packager.config?.win?.signAndEditExecutable !== false) {
+    console.log(`  • [afterPack] Native Windows build detected; PE icon & VersionInfo handled by rcedit for ${exeName}`);
+    return;
   }
 
   const ResEdit = await import("resedit");
@@ -39,26 +46,28 @@ module.exports = async function afterPack(context) {
     iconFile.icons.map((item) => item.data),
   );
 
-  // Also refresh PE VersionInfo metadata so Task Manager & Properties show CosmicVLLM
+  // Refresh ALL PE VersionInfo string tables so Windows Firewall, Task Manager & Properties show CosmicVLLM (never "Electron")
   const viList = ResEdit.Resource.VersionInfo.fromEntries(res.entries);
   if (viList.length > 0) {
     const vi = viList[0];
-    const verStr = String(context.packager.appInfo.version || "2.2.0");
+    const verStr = String(context.packager.appInfo.version || "2.3.0");
     const parts = verStr.split(".").map((n) => parseInt(n, 10) || 0);
-    vi.setFileVersion(parts[0] || 2, parts[1] || 2, parts[2] || 0, 0, targetLang);
-    vi.setProductVersion(parts[0] || 2, parts[1] || 2, parts[2] || 0, 0, targetLang);
+    vi.setFileVersion(parts[0] || 2, parts[1] || 3, parts[2] || 0, 0, targetLang);
+    vi.setProductVersion(parts[0] || 2, parts[1] || 3, parts[2] || 0, 0, targetLang);
     const langs = vi.getAllLanguagesForStringValues();
-    const langObj = langs.length > 0 ? langs[0] : { lang: 1033, codepage: 1200 };
-    vi.setStringValues(langObj, {
-      CompanyName: "CosmicAGI",
-      FileDescription: "CosmicVLLM Local Multi-Engine AI Workstation",
-      InternalName: "CosmicVLLM",
-      LegalCopyright: "Copyright (C) CosmicAGI",
-      OriginalFilename: exeName,
-      ProductName: "CosmicVLLM",
-      FileVersion: verStr,
-      ProductVersion: verStr,
-    });
+    const langTargets = langs.length > 0 ? langs : [{ lang: 1033, codepage: 1200 }];
+    for (const langObj of langTargets) {
+      vi.setStringValues(langObj, {
+        CompanyName: "CosmicAGI",
+        FileDescription: "CosmicVLLM",
+        InternalName: "CosmicVLLM",
+        LegalCopyright: "Copyright (C) CosmicAGI",
+        OriginalFilename: exeName,
+        ProductName: "CosmicVLLM",
+        FileVersion: verStr,
+        ProductVersion: verStr,
+      });
+    }
     vi.outputToResourceEntries(res.entries);
   }
 
@@ -66,6 +75,6 @@ module.exports = async function afterPack(context) {
   const outBuf = Buffer.from(exe.generate());
   fs.writeFileSync(exePath, outBuf);
   console.log(
-    `  • [afterPack] Injected ${iconFile.icons.length}-layer Cosmic+vLLM icon.ico & VersionInfo into ${exeName}`,
+    `  • [afterPack] Injected ${iconFile.icons.length}-layer 3-bar CosmicVLLM icon.ico & VersionInfo into ${exeName}`,
   );
 };

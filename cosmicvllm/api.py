@@ -1288,6 +1288,13 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
                 return FileResponse(str(fav), media_type="image/svg+xml")
             raise HTTPException(status_code=404)
 
+        @app.api_route("/favicon.png", methods=["GET", "HEAD"])
+        def serve_favicon_png():
+            fav = ui_dir / "favicon.png"
+            if fav.is_file():
+                return FileResponse(str(fav), media_type="image/png")
+            raise HTTPException(status_code=404)
+
         @app.api_route("/cosmic-mark.svg", methods=["GET", "HEAD"])
         def serve_mark():
             mk = ui_dir / "cosmic-mark.svg"
@@ -1306,7 +1313,12 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             html = idx.read_text(encoding="utf-8")
             inject = f'<base href="{prefix}/" /><script>window.__COSMIC_BASE_PATH__={prefix!r};</script>'
             html = html.replace("<head>", f"<head>\n    {inject}", 1)
-            html = html.replace('src="/assets/', 'src="assets/').replace('href="/assets/', 'href="assets/').replace('href="/favicon.svg', 'href="favicon.svg')
+            html = (
+                html.replace('src="/assets/', 'src="assets/')
+                .replace('href="/assets/', 'href="assets/')
+                .replace('href="/favicon.svg', 'href="favicon.svg')
+                .replace('href="/favicon.png', 'href="favicon.png')
+            )
             return HTMLResponse(html, headers={"Cache-Control": "no-store"})
 
     # ---------------- Reverse Proxy for Embedded LLaMA-Factory WebUI ----------------

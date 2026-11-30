@@ -215,10 +215,13 @@ class RuntimeSupervisor:
         self._append_log(f"正在以 [{engine_display_name(spec.engine_id)}] 启动模型 -> {model['name']}")
         self._append_log(f"运行参数: {spec.resolved_options}")
 
+        child_env = dict(spec.env)
+        child_env.setdefault("PYTHONUNBUFFERED", "1")
+        child_env.setdefault("PYTHONUTF8", "1")
         popen_kwargs: dict[str, Any] = {
             "stdout": subprocess.PIPE,
             "stderr": subprocess.STDOUT,
-            "env": spec.env,
+            "env": child_env,
             "encoding": "utf-8",
             "errors": "replace",
         }

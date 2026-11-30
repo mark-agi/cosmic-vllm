@@ -74,7 +74,7 @@ class _MinimalWSSClient:
             f"Connection: Upgrade\r\n"
             f"Sec-WebSocket-Key: {key}\r\n"
             f"Sec-WebSocket-Version: 13\r\n"
-            f"User-Agent: CosmicVLLM/2.2.0\r\n"
+            f"User-Agent: CosmicVLLM/2.3.0\r\n"
             f"\r\n"
         )
         self.writer.write(handshake.encode("ascii"))
@@ -429,7 +429,7 @@ def import_to_local_cosmic_bot(
         "siteOrigin": site_origin,
         "accountId": str(acc.get("account_id") or ""),
         "username": str(acc.get("username") or ""),
-        "importedBy": "CosmicVLLM/2.2.0",
+        "importedBy": "CosmicVLLM/2.3.0",
         "updatedAt": int(time.time() * 1000),
     }
     provider_file.write_text(json.dumps(provider_payload, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -833,7 +833,7 @@ def bind_cloud_compute_channel(
         "os_info": os_info,
         "vram_gb": round(float(vram_gb or 0.0), 1),
     }).encode("utf-8")
-    headers = {"Content-Type": "application/json", "User-Agent": "CosmicVLLM/2.2.0"}
+    headers = {"Content-Type": "application/json", "User-Agent": "CosmicVLLM/2.3.0"}
     if tunnel_secret:
         headers["X-Cosmic-Tunnel-Secret"] = tunnel_secret
     req = urllib.request.Request(
@@ -857,7 +857,7 @@ def unbind_cloud_compute_channel(
         "device_id": device_id,
         "tunnel_secret": tunnel_secret,
     }).encode("utf-8")
-    headers = {"Content-Type": "application/json", "User-Agent": "CosmicVLLM/2.2.0"}
+    headers = {"Content-Type": "application/json", "User-Agent": "CosmicVLLM/2.3.0"}
     if tunnel_secret:
         headers["X-Cosmic-Tunnel-Secret"] = tunnel_secret
     req = urllib.request.Request(
