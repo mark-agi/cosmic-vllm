@@ -3,7 +3,7 @@ import gsap from "gsap";
 import { useGSAP } from "@gsap/react";
 import { api } from "../lib/api";
 import type { GateInfo } from "../types";
-import { CosmicLogo, IconCheck, IconCloud, IconGlobe, IconLock, IconShield } from "./Icons";
+import { CosmicLogo, IconCheck, IconCloud, IconLock, IconMoon, IconShield, IconSun } from "./Icons";
 
 gsap.registerPlugin(useGSAP);
 
@@ -27,9 +27,8 @@ export const CosmicLoginGate: React.FC<Props> = ({ edition, gateInfo, theme, onT
   const boundAccount = gateInfo?.bound_account || null;
   const isRemoteLockedMode = Boolean(isRemote && gateInfo?.logged_in && !gateInfo?.remote_unlocked && boundAccount);
 
-  // Silently auto-detected site (no bulky CN/Global selector box on screen!)
+  // Silently auto-detected site (zero manual switcher clutter)
   const [site, setSite] = useState<"global" | "cn">(gateInfo?.default_site || "cn");
-  const [siteTouched, setSiteTouched] = useState(false);
   const [showFallbackLogin, setShowFallbackLogin] = useState(false);
   const [hostTab, setHostTab] = useState<HostAuthTab>("password");
   const [identifier, setIdentifier] = useState("");
@@ -53,10 +52,10 @@ export const CosmicLoginGate: React.FC<Props> = ({ edition, gateInfo, theme, onT
   const [notice, setNotice] = useState("");
 
   useEffect(() => {
-    if (!siteTouched && gateInfo?.default_site) {
+    if (gateInfo?.default_site) {
       setSite(gateInfo.default_site);
     }
-  }, [gateInfo?.default_site, siteTouched]);
+  }, [gateInfo?.default_site]);
 
   const siteOrigin = site === "cn" ? "https://xn--api-o99fw79b.com" : "https://cosmicapi.cn";
 
@@ -214,12 +213,6 @@ export const CosmicLoginGate: React.FC<Props> = ({ edition, gateInfo, theme, onT
     }
   };
 
-  const hwSummary = gateInfo?.gpu_name
-    ? `${gateInfo.gpu_count}× ${gateInfo.gpu_name} · ${Math.round(gateInfo.total_vram_gib)}G VRAM · ${gateInfo.ram_total_gib}G RAM`
-    : gateInfo?.ram_total_gib
-      ? `${gateInfo.ram_total_gib}G RAM`
-      : "正在识别本机硬件";
-
   return (
     <div
       ref={rootRef}
@@ -237,7 +230,7 @@ export const CosmicLoginGate: React.FC<Props> = ({ edition, gateInfo, theme, onT
     >
       <div className="gate-drag-strip" aria-hidden="true" />
 
-      {/* Top-right subtle theme toggle (matches macOS native minimalism) */}
+      {/* Top-left subtle theme toggle */}
       <div
         style={{
           position: "fixed",
@@ -254,47 +247,37 @@ export const CosmicLoginGate: React.FC<Props> = ({ edition, gateInfo, theme, onT
           type="button"
           className="btn btn-sm"
           onClick={onToggleTheme}
-          style={{ height: 28, fontSize: 12, padding: "0 10px" }}
+          style={{ height: 30, fontSize: 12, padding: "0 11px", color: "var(--ink-secondary)" }}
         >
-          {theme === "dark" ? "浅色外观" : "深色外观"}
+          {theme === "dark" ? <IconSun size={14} /> : <IconMoon size={14} />}
+          {theme === "dark" ? "暖白浅色" : "暖炭深色"}
         </button>
       </div>
 
-      {/* Single Apple Pro Studio Centered Card — ZERO clipping on Windows 125–200% DPI */}
+      {/* Ultra-Clean Minimalist Centered Card */}
       <div
         className="glass-card gate-anim gate-card scroll-area"
         style={{
+          maxWidth: 420,
           background: "var(--surface-panel)",
-          border: "1px solid var(--glass-border)",
-          boxShadow: "var(--shadow-modal)",
+          border: "1px solid var(--line-strong)",
+          boxShadow: "0 18px 54px rgba(25, 24, 21, 0.08)",
         }}
       >
-        <div className="gate-pane" style={{ display: "flex", flexDirection: "column", gap: 18 }}>
-          {/* Brand Header */}
-          <div style={{ display: "flex", flexDirection: "column", alignItems: "center", textAlign: "center", gap: 12 }}>
-            <div
-              style={{
-                width: 56,
-                height: 56,
-                borderRadius: 16,
-                background: theme === "dark" ? "#191c25" : "#0d1117",
-                color: "#ffffff",
-                border: "1px solid var(--line-strong)",
-                boxShadow: "0 10px 28px rgba(0, 0, 0, 0.22)",
-                display: "grid",
-                placeItems: "center",
-              }}
-            >
-              <CosmicLogo size={24} />
+        <div className="gate-pane" style={{ display: "flex", flexDirection: "column", gap: 20 }}>
+          {/* Authentic Square-Rounded Cosmic Logo + Clean Title */}
+          <div style={{ display: "flex", flexDirection: "column", alignItems: "center", textAlign: "center", gap: 14 }}>
+            <div style={{ boxShadow: "0 8px 24px rgba(25, 24, 21, 0.14)", borderRadius: 16 }}>
+              <CosmicLogo size={66} />
             </div>
 
             <div>
               <div style={{ display: "inline-flex", alignItems: "center", gap: 7, marginBottom: 6 }}>
-                <span style={{ fontSize: 12, fontWeight: 700, letterSpacing: "0.08em", color: "var(--ink-muted)" }}>
-                  COSMIC VLLM
+                <span style={{ fontSize: 12, fontWeight: 600, letterSpacing: "0.02em", color: "var(--ink-muted)" }}>
+                  Cosmic vLLM
                 </span>
                 <span className="tag" style={{ height: 20, fontSize: 11, fontFamily: "var(--font-mono)" }}>
-                  v2.6.0
+                  v2.7
                 </span>
                 <span className="tag" style={{ height: 20, fontSize: 11 }}>
                   {edition === "linux" ? "Linux" : "Windows"}
@@ -303,71 +286,23 @@ export const CosmicLoginGate: React.FC<Props> = ({ edition, gateInfo, theme, onT
               <h1
                 style={{
                   margin: 0,
-                  fontSize: "1.45rem",
-                  fontWeight: 750,
-                  letterSpacing: "-0.025em",
+                  fontFamily: "var(--font-serif)",
+                  fontSize: "1.65rem",
+                  fontWeight: 500,
+                  letterSpacing: "-0.02em",
                   color: "var(--ink)",
                   lineHeight: 1.25,
                 }}
               >
                 {isRemoteLockedMode
                   ? "解锁远程控制台"
-                  : isRemote
-                    ? "绑定主机 Cosmic 账号"
-                    : "欢迎使用 CosmicVLLM"}
+                  : "欢迎使用 Cosmic vLLM"}
               </h1>
-              <p style={{ margin: "6px 0 0", fontSize: 13, color: "var(--ink-muted)", lineHeight: 1.55 }}>
+              <p style={{ margin: "6px 0 0", fontSize: 13, color: "var(--ink-muted)", lineHeight: 1.5 }}>
                 {isRemoteLockedMode
-                  ? "输入主机数字 PIN 码或绑定账号密码即可接管算力控制"
-                  : "已自动识别本机网络与显卡环境，一键登录即可同步算力与穿透通道"}
+                  ? "输入数字 PIN 码或绑定账号密码即可进入"
+                  : "一键登录，自动跳转完成授权"}
               </p>
-            </div>
-          </div>
-
-          {/* Compact Hardware Telemetry Pill */}
-          <div
-            style={{
-              padding: "10px 13px",
-              borderRadius: 11,
-              background: "var(--surface-subtle)",
-              border: "1px solid var(--line)",
-              display: "flex",
-              flexDirection: "column",
-              gap: 4,
-            }}
-          >
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-              <span style={{ fontSize: 11.5, fontWeight: 600, color: "var(--ink-muted)" }}>
-                本机算力节点 · {gateInfo?.hostname || "Workstation"}
-              </span>
-              <span
-                style={{
-                  display: "inline-flex",
-                  alignItems: "center",
-                  gap: 4,
-                  fontSize: 11,
-                  fontWeight: 600,
-                  color: gateInfo?.tunnel_connected ? "var(--ok)" : "var(--cyan-600)",
-                }}
-              >
-                <IconGlobe size={11} />
-                {gateInfo?.tunnel_connected ? "穿透在线" : "就绪"}
-              </span>
-            </div>
-            <div
-              style={{
-                fontFamily: "var(--font-mono)",
-                fontSize: 11.5,
-                fontWeight: 600,
-                color: "var(--ink)",
-                fontVariantNumeric: "tabular-nums",
-                whiteSpace: "nowrap",
-                overflow: "hidden",
-                textOverflow: "ellipsis",
-              }}
-              title={hwSummary}
-            >
-              {hwSummary}
             </div>
           </div>
 
@@ -394,11 +329,11 @@ export const CosmicLoginGate: React.FC<Props> = ({ edition, gateInfo, theme, onT
               style={{
                 padding: "9px 12px",
                 borderRadius: 10,
-                background: "var(--cyan-soft)",
-                border: "1px solid rgba(14,165,233,0.26)",
-                color: "var(--cyan-600)",
+                background: "var(--accent-soft)",
+                border: "1px solid var(--accent-border)",
+                color: "var(--accent)",
                 fontSize: 12.5,
-                fontWeight: 600,
+                fontWeight: 500,
                 lineHeight: 1.45,
               }}
             >
@@ -566,16 +501,12 @@ export const CosmicLoginGate: React.FC<Props> = ({ edition, gateInfo, theme, onT
                     </button>
                   )}
 
-                  {/* Whisper-quiet footer links (Zero visual clutter!) */}
+                  {/* Single quiet fallback toggle — zero region/register clutter */}
                   <div
                     style={{
                       display: "flex",
-                      justifyContent: "space-between",
+                      justifyContent: "center",
                       alignItems: "center",
-                      flexWrap: "wrap",
-                      gap: 8,
-                      fontSize: 12,
-                      color: "var(--ink-muted)",
                       paddingTop: 2,
                     }}
                   >
@@ -595,40 +526,8 @@ export const CosmicLoginGate: React.FC<Props> = ({ edition, gateInfo, theme, onT
                         cursor: "pointer",
                       }}
                     >
-                      {showFallbackLogin ? "收起其他方式 ▴" : "密码 / API Key 登录"}
+                      {showFallbackLogin ? "收起其他登录方式" : "使用密码或 API Key 登录"}
                     </button>
-
-                    <div style={{ display: "inline-flex", alignItems: "center", gap: 10 }}>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setSiteTouched(true);
-                          setSite((prev) => (prev === "cn" ? "global" : "cn"));
-                          setError("");
-                          setNotice("");
-                          setFlowToken("");
-                        }}
-                        style={{
-                          background: "none",
-                          border: "none",
-                          padding: 0,
-                          color: "var(--ink-muted)",
-                          fontSize: 12,
-                          cursor: "pointer",
-                        }}
-                        title="默认已按当前网络环境自动路由，仅在跨区账号时需要手动切换"
-                      >
-                        {site === "cn" ? "自动路由：国内" : "自动路由：国际"} · 切换
-                      </button>
-                      <a
-                        href={`${siteOrigin}/sign-in?mode=register`}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        style={{ color: "var(--cyan-600)", fontWeight: 600, textDecoration: "none" }}
-                      >
-                        注册账号
-                      </a>
-                    </div>
                   </div>
                 </div>
               )}

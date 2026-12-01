@@ -30,7 +30,7 @@ _SHARED_CORE_ENGINES = ("standard", "cosmic_turbo", "cosmic_compress")
 _SHARED_CORE_LOCK = threading.Lock()
 _SHARED_CORE_INFLIGHT = False
 
-USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) CosmicVLLM/2.6.0"
+USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) CosmicVLLM/2.7.0"
 TSINGHUA_PYPI = "https://pypi.tuna.tsinghua.edu.cn/simple"
 
 # Primary white-label CosmicAGI / 牛来API runtime CDN mirrors (zero external upstream exposure!)

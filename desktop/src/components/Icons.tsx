@@ -1,5 +1,15 @@
 import React, { useState } from "react";
 import { hubAvatarProxyUrl } from "../lib/api";
+import cosmicLogoImg from "../assets/cosmic-logo.png";
+import modelscopeIcon from "../assets/vendor-icons/modelscope.svg";
+import huggingfaceIcon from "../assets/vendor-icons/huggingface.svg";
+import qwenIcon from "../assets/vendor-icons/qwen.svg";
+import deepseekIcon from "../assets/vendor-icons/deepseek.svg";
+import gemmaIcon from "../assets/vendor-icons/gemma.svg";
+import metaIcon from "../assets/vendor-icons/meta.svg";
+import zhipuIcon from "../assets/vendor-icons/zhipu.svg";
+import mistralIcon from "../assets/vendor-icons/mistral.svg";
+import minimaxIcon from "../assets/vendor-icons/minimax.svg";
 
 interface IconProps {
   size?: number;
@@ -7,24 +17,25 @@ interface IconProps {
 }
 
 /**
- * Official Cosmic Three-Bar Trademark SVG (exact brand path from CosmicAGI / CosmicAPI).
- * Never replaced with generated icons.
+ * Official Cosmic Rounded-Square Brand Mark (authentic asset — 1:1 square, never stretched).
  */
-export const CosmicLogo: React.FC<{ size?: number; className?: string }> = ({ size = 28, className }) => (
-  <svg
-    width={Math.round(size * 1.45)}
+export const CosmicLogo: React.FC<{ size?: number; className?: string }> = ({ size = 34, className }) => (
+  <img
+    src={cosmicLogoImg}
+    alt="Cosmic vLLM"
+    width={size}
     height={size}
-    viewBox="80 170 352 186"
-    fill="none"
     className={className}
-    aria-label="Cosmic Official Trademark"
-  >
-    <path
-      fill="currentColor"
-      fillRule="evenodd"
-      d="M104 195H408V230H104Z M317 207H385V220H317Z M104 246H408V281H104Z M317 258H385V271H317Z M104 297H408V332H104Z M317 309H385V322H317Z"
-    />
-  </svg>
+    draggable={false}
+    style={{
+      width: size,
+      height: size,
+      borderRadius: Math.round(size * 0.22),
+      display: "block",
+      objectFit: "cover",
+      flexShrink: 0,
+    }}
+  />
 );
 
 const Base: React.FC<IconProps & { children: React.ReactNode }> = ({ size = 18, className, children }) => (
@@ -34,7 +45,7 @@ const Base: React.FC<IconProps & { children: React.ReactNode }> = ({ size = 18, 
     viewBox="0 0 24 24"
     fill="none"
     stroke="currentColor"
-    strokeWidth="1.8"
+    strokeWidth="1.65"
     strokeLinecap="round"
     strokeLinejoin="round"
     className={className}
@@ -261,13 +272,121 @@ export const IconSliders: React.FC<IconProps> = (p) => (
   </Base>
 );
 
-/** Official ModelScope geometric crystal brand icon */
-export const IconModelScope: React.FC<IconProps> = ({ size = 16, className }) => (
-  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" className={className} aria-hidden="true">
-    <path d="M12 2.2 20.5 7v10L12 21.8 3.5 17V7L12 2.2Z" stroke="#624AFF" strokeWidth="1.7" fill="rgba(98,74,255,0.14)" />
-    <path d="M7.5 15V9.2L12 12.6l4.5-3.4V15" stroke="#624AFF" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round" />
-    <circle cx="12" cy="15.8" r="1.35" fill="#38BDF8" />
-  </svg>
+export const IconSun: React.FC<IconProps> = (p) => (
+  <Base {...p}>
+    <circle cx="12" cy="12" r="4" />
+    <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
+  </Base>
+);
+
+export const IconMoon: React.FC<IconProps> = (p) => (
+  <Base {...p}>
+    <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79Z" />
+  </Base>
+);
+
+export const IconLogOut: React.FC<IconProps> = (p) => (
+  <Base {...p}>
+    <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" />
+    <polyline points="16 17 21 12 16 7" />
+    <line x1="21" y1="12" x2="9" y2="12" />
+  </Base>
+);
+
+export const IconAlertTriangle: React.FC<IconProps> = (p) => (
+  <Base {...p}>
+    <path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0Z" />
+    <line x1="12" y1="9" x2="12" y2="13" />
+    <line x1="12" y1="17" x2="12.01" y2="17" />
+  </Base>
+);
+
+export const IconSparkle: React.FC<IconProps> = (p) => (
+  <Base {...p}>
+    <path d="m12 3 1.9 5.6L19.5 10.5l-5.6 1.9L12 18l-1.9-5.6-5.6-1.9 5.6-1.9L12 3Z" />
+  </Base>
+);
+
+export const IconCpu: React.FC<IconProps> = (p) => (
+  <Base {...p}>
+    <rect x="5" y="5" width="14" height="14" rx="2" />
+    <rect x="9" y="9" width="6" height="6" />
+    <path d="M9 1v4M15 1v4M9 19v4M15 19v4M19 9h4M19 15h4M1 9h4M1 15h4" />
+  </Base>
+);
+
+export const IconArrowUpRight: React.FC<IconProps> = (p) => (
+  <Base {...p}>
+    <line x1="7" y1="17" x2="17" y2="7" />
+    <polyline points="7 7 17 7 17 17" />
+  </Base>
+);
+
+export const IconCamera: React.FC<IconProps> = (p) => (
+  <Base {...p}>
+    <path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2Z" />
+    <circle cx="12" cy="13" r="4" />
+  </Base>
+);
+
+export const IconWallet: React.FC<IconProps> = (p) => (
+  <Base {...p}>
+    <rect x="2" y="5" width="20" height="14" rx="2" />
+    <path d="M16 12h.01" />
+    <path d="M2 9h20" />
+  </Base>
+);
+
+export const IconBarChart: React.FC<IconProps> = (p) => (
+  <Base {...p}>
+    <line x1="18" y1="20" x2="18" y2="10" />
+    <line x1="12" y1="20" x2="12" y2="4" />
+    <line x1="6" y1="20" x2="6" y2="14" />
+  </Base>
+);
+
+export const IconFileText: React.FC<IconProps> = (p) => (
+  <Base {...p}>
+    <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z" />
+    <polyline points="14 2 14 8 20 8" />
+    <line x1="16" y1="13" x2="8" y2="13" />
+    <line x1="16" y1="17" x2="8" y2="17" />
+  </Base>
+);
+
+export const IconSettings: React.FC<IconProps> = (p) => (
+  <Base {...p}>
+    <circle cx="12" cy="12" r="3" />
+    <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z" />
+  </Base>
+);
+
+export const IconClock: React.FC<IconProps> = (p) => (
+  <Base {...p}>
+    <circle cx="12" cy="12" r="9" />
+    <polyline points="12 7 12 12 15 14" />
+  </Base>
+);
+
+export const IconDatabase: React.FC<IconProps> = (p) => (
+  <Base {...p}>
+    <ellipse cx="12" cy="5" rx="8" ry="3" />
+    <path d="M4 5v14c0 1.66 3.58 3 8 3s8-1.34 8-3V5" />
+    <path d="M4 12c0 1.66 3.58 3 8 3s8-1.34 8-3" />
+  </Base>
+);
+
+/** Official ModelScope (魔搭社区) SVG brand icon */
+export const IconModelScope: React.FC<IconProps> = ({ size = 18, className }) => (
+  <img
+    src={modelscopeIcon}
+    alt="ModelScope"
+    width={size}
+    height={size}
+    className={className}
+    draggable={false}
+    style={{ width: size, height: size, display: "block", flexShrink: 0 }}
+  />
 );
 
 /** Official GitHub Octocat brand icon */
@@ -281,112 +400,97 @@ export const IconGitHub: React.FC<IconProps> = ({ size = 16, className }) => (
   </svg>
 );
 
-/** Official HuggingFace geometric brand icon */
-export const IconHuggingFace: React.FC<IconProps> = ({ size = 16, className }) => (
-  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" className={className} aria-hidden="true">
-    <circle cx="12" cy="12" r="9.2" fill="#FFD21E" stroke="#E5A900" strokeWidth="1.2" />
-    <circle cx="9.2" cy="10.2" r="1.25" fill="#1F2937" />
-    <circle cx="14.8" cy="10.2" r="1.25" fill="#1F2937" />
-    <path d="M8.6 13.7c.9 1.6 2.1 2.3 3.4 2.3s2.5-.7 3.4-2.3" stroke="#1F2937" strokeWidth="1.65" strokeLinecap="round" />
-    <path d="M5.4 15.2c.6-.7 1.7-.7 2.2.1M18.6 15.2c-.6-.7-1.7-.7-2.2.1" stroke="#B45309" strokeWidth="1.4" strokeLinecap="round" />
-  </svg>
+/** Official HuggingFace SVG brand icon */
+export const IconHuggingFace: React.FC<IconProps> = ({ size = 18, className }) => (
+  <img
+    src={huggingfaceIcon}
+    alt="HuggingFace"
+    width={size}
+    height={size}
+    className={className}
+    draggable={false}
+    style={{ width: size, height: size, display: "block", flexShrink: 0 }}
+  />
 );
 
 function detectVendor(vendor?: string, name = ""): string {
-  if (vendor && vendor !== "generic") return vendor.toLowerCase();
-  const low = name.toLowerCase();
-  if (low.includes("qwen") || low.includes("qwq") || low.includes("qvq")) return "qwen";
-  if (low.includes("deepseek")) return "deepseek";
-  if (low.includes("llama")) return "llama";
-  if (low.includes("gemma")) return "gemma";
-  if (low.includes("mistral") || low.includes("mixtral")) return "mistral";
-  if (low.includes("glm") || low.includes("chatglm")) return "glm";
-  if (low.includes("minimax")) return "minimax";
+  const v = (vendor || "").toLowerCase();
+  const n = (name || "").toLowerCase();
+  const combined = `${v} ${n}`;
+
+  // 1. Check authoritative repo owner / model prefix first (prevents e.g. DeepSeek-R1-Distill-Qwen matching Qwen)
+  if (v.includes("deepseek") || n.startsWith("deepseek")) return "deepseek";
+  if (v.includes("qwen") || n.startsWith("qwen") || n.startsWith("qwq") || n.startsWith("qvq")) return "qwen";
+  if (v.includes("zhipu") || v.includes("thudm") || n.startsWith("glm") || n.startsWith("chatglm")) return "glm";
+  if (v.includes("google") || n.startsWith("gemma") || n.startsWith("gemini")) return "gemma";
+  if (v.includes("meta") || n.startsWith("llama")) return "llama";
+  if (v.includes("mistral") || n.startsWith("mistral") || n.startsWith("mixtral") || n.startsWith("codestral")) return "mistral";
+  if (v.includes("minimax") || n.startsWith("minimax")) return "minimax";
+
+  // 2. Fallback substring match (deepseek before qwen/llama for distilled variants)
+  if (combined.includes("deepseek")) return "deepseek";
+  if (combined.includes("qwen") || combined.includes("qwq") || combined.includes("qvq") || combined.includes("千问")) return "qwen";
+  if (combined.includes("glm") || combined.includes("chatglm") || combined.includes("zhipu") || combined.includes("智谱")) return "glm";
+  if (combined.includes("gemma") || combined.includes("google") || combined.includes("gemini")) return "gemma";
+  if (combined.includes("llama") || combined.includes("meta")) return "llama";
+  if (combined.includes("mistral") || combined.includes("mixtral") || combined.includes("codestral")) return "mistral";
+  if (combined.includes("minimax")) return "minimax";
   return "generic";
 }
 
+const VENDOR_ICON_MAP: Record<string, string> = {
+  qwen: qwenIcon,
+  deepseek: deepseekIcon,
+  llama: metaIcon,
+  gemma: gemmaIcon,
+  mistral: mistralIcon,
+  glm: zhipuIcon,
+  minimax: minimaxIcon,
+};
+
+/**
+ * Official Model Vendor Logo Tile (generous sizing, authentic brand SVGs from LobeHub Icons).
+ */
 export const ModelBrandIcon: React.FC<{ vendor?: string; name?: string; size?: number }> = ({
   vendor,
   name = "",
-  size = 34,
+  size = 52,
 }) => {
   const v = detectVendor(vendor, name);
-  const palettes: Record<string, { bg: string; fg: string; ring: string; glow: string }> = {
-    qwen: { bg: "linear-gradient(135deg, #5b4bff 0%, #0ea5e9 100%)", fg: "#ffffff", ring: "rgba(99,102,241,0.52)", glow: "0 6px 18px rgba(79,70,229,0.28)" },
-    deepseek: { bg: "linear-gradient(135deg, #0284c7 0%, #38bdf8 100%)", fg: "#ffffff", ring: "rgba(56,189,248,0.52)", glow: "0 6px 18px rgba(2,132,199,0.28)" },
-    llama: { bg: "linear-gradient(135deg, #2563eb 0%, #60a5fa 100%)", fg: "#ffffff", ring: "rgba(59,130,246,0.52)", glow: "0 6px 18px rgba(37,99,235,0.28)" },
-    gemma: { bg: "linear-gradient(135deg, #059669 0%, #38bdf8 100%)", fg: "#ffffff", ring: "rgba(16,185,129,0.48)", glow: "0 6px 18px rgba(5,150,105,0.26)" },
-    mistral: { bg: "linear-gradient(135deg, #f59e0b 0%, #ef4444 100%)", fg: "#ffffff", ring: "rgba(245,158,11,0.5)", glow: "0 6px 18px rgba(245,158,11,0.28)" },
-    glm: { bg: "linear-gradient(135deg, #047857 0%, #06b6d4 100%)", fg: "#ffffff", ring: "rgba(6,182,212,0.48)", glow: "0 6px 18px rgba(4,120,87,0.26)" },
-    minimax: { bg: "linear-gradient(135deg, #db2777 0%, #6366f1 100%)", fg: "#ffffff", ring: "rgba(236,72,153,0.48)", glow: "0 6px 18px rgba(219,39,119,0.28)" },
-    generic: { bg: "linear-gradient(135deg, #0284c7 0%, #6366f1 100%)", fg: "#ffffff", ring: "rgba(56,189,248,0.46)", glow: "0 6px 18px rgba(2,132,199,0.24)" },
-  };
-  const pal = palettes[v] || palettes.generic;
+  const iconSrc = VENDOR_ICON_MAP[v];
+
+  if (!iconSrc) {
+    return <CosmicLogo size={size} />;
+  }
 
   return (
     <div
+      className="model-brand-tile"
       style={{
         width: size,
         height: size,
-        borderRadius: Math.round(size * 0.28),
-        background: pal.bg,
-        border: `1px solid ${pal.ring}`,
-        boxShadow: `${pal.glow}, inset 0 1px 0 rgba(255,255,255,0.34)`,
-        color: pal.fg,
+        borderRadius: Math.round(size * 0.24),
+        background: "var(--surface-panel)",
+        border: "1px solid var(--line-strong)",
+        boxShadow: "0 1px 3px rgba(25, 24, 21, 0.06)",
         display: "grid",
         placeItems: "center",
         flexShrink: 0,
+        overflow: "hidden",
       }}
       aria-hidden="true"
     >
-      <svg width={Math.round(size * 0.58)} height={Math.round(size * 0.58)} viewBox="0 0 24 24" fill="none">
-        {v === "qwen" && (
-          <>
-            <path d="M12 2.5 14.6 8.4 20.5 11 14.6 13.6 12 19.5 9.4 13.6 3.5 11 9.4 8.4 12 2.5Z" stroke="currentColor" strokeWidth="1.9" fill="currentColor" fillOpacity="0.16" />
-            <circle cx="18.5" cy="5.5" r="1.4" fill="currentColor" />
-          </>
-        )}
-        {v === "deepseek" && (
-          <>
-            <path d="M3.5 14.5c2.2-5 6.3-7.5 11.4-7 2.8.3 4.8 1.8 5.6 4.2-1.8 3.6-5.2 5.8-9.8 5.8-3 0-5.4-1.1-7.2-3Z" stroke="currentColor" strokeWidth="1.9" fill="currentColor" fillOpacity="0.15" />
-            <circle cx="15" cy="11.5" r="1.3" fill="currentColor" />
-          </>
-        )}
-        {v === "llama" && (
-          <path d="M7 16c-2.5 0-4-1.7-4-4s1.6-4 4-4c2.4 0 4 2.5 5 4 1 1.5 2.6 4 5 4 2.5 0 4-1.7 4-4s-1.6-4-4-4c-2.2 0-3.7 1.8-4.5 3.1" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
-        )}
-        {v === "gemma" && (
-          <polygon points="12 2 20 8.5 12 22 4 8.5 12 2" stroke="currentColor" strokeWidth="1.9" fill="currentColor" fillOpacity="0.15" />
-        )}
-        {v === "mistral" && (
-          <>
-            <rect x="4" y="5" width="4" height="4" fill="currentColor" rx="0.8" />
-            <rect x="16" y="5" width="4" height="4" fill="currentColor" rx="0.8" />
-            <rect x="4" y="10" width="16" height="4" fill="currentColor" fillOpacity="0.8" rx="0.8" />
-            <rect x="4" y="15" width="6" height="4" fill="currentColor" rx="0.8" />
-            <rect x="14" y="15" width="6" height="4" fill="currentColor" rx="0.8" />
-          </>
-        )}
-        {v === "glm" && (
-          <>
-            <polygon points="12 3 20 7.5 20 16.5 12 21 4 16.5 4 7.5" stroke="currentColor" strokeWidth="1.9" fill="currentColor" fillOpacity="0.14" />
-            <circle cx="12" cy="12" r="2.6" fill="currentColor" />
-          </>
-        )}
-        {v === "minimax" && (
-          <>
-            <rect x="4" y="9" width="3" height="9" rx="1.5" fill="currentColor" />
-            <rect x="10.5" y="5" width="3" height="14" rx="1.5" fill="currentColor" />
-            <rect x="17" y="8" width="3" height="10" rx="1.5" fill="currentColor" />
-          </>
-        )}
-        {v === "generic" && (
-          <>
-            <rect x="4.5" y="4.5" width="15" height="15" rx="4" stroke="currentColor" strokeWidth="1.9" fill="currentColor" fillOpacity="0.12" />
-            <circle cx="12" cy="12" r="2.8" fill="currentColor" />
-          </>
-        )}
-      </svg>
+      <img
+        src={iconSrc}
+        alt={name || v}
+        draggable={false}
+        style={{
+          width: Math.round(size * 0.68),
+          height: Math.round(size * 0.68),
+          objectFit: "contain",
+          display: "block",
+        }}
+      />
     </div>
   );
 };
@@ -395,7 +499,7 @@ export const ModelAvatar: React.FC<{ avatarUrl?: string; vendor?: string; name?:
   avatarUrl,
   vendor,
   name = "",
-  size = 46,
+  size = 52,
 }) => {
   const [failed, setFailed] = useState(false);
   const proxied = hubAvatarProxyUrl(avatarUrl);
@@ -403,7 +507,7 @@ export const ModelAvatar: React.FC<{ avatarUrl?: string; vendor?: string; name?:
     return (
       <div
         className="model-avatar-lg"
-        style={{ width: size, height: size, borderRadius: Math.round(size * 0.28) }}
+        style={{ width: size, height: size, borderRadius: Math.round(size * 0.24) }}
       >
         <img
           src={proxied}

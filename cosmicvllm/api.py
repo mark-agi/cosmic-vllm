@@ -1422,7 +1422,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
                 req = urllib.request.Request(
                     cand,
                     headers={
-                        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) CosmicVLLM/2.6.0",
+                        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) CosmicVLLM/2.7.0",
                         "Accept": "image/avif,image/webp,image/png,image/jpeg,image/svg+xml,*/*",
                         "Referer": "https://modelscope.cn/",
                     },

@@ -3,7 +3,7 @@ import gsap from "gsap";
 import { useGSAP } from "@gsap/react";
 import { api, formatEngineLabel } from "../lib/api";
 import type { HardwareSnapshot, LocalModel, RuntimeStatus } from "../types";
-import { IconFolder, IconLock, IconPlay, IconRefresh, IconSearch, IconStop, IconTrash, ModelAvatar } from "../components/Icons";
+import { IconFolder, IconLock, IconModels, IconPlay, IconRefresh, IconSearch, IconStop, IconTrash, ModelAvatar } from "../components/Icons";
 
 interface Props {
   models: LocalModel[];
@@ -83,7 +83,7 @@ export const ModelsView: React.FC<Props> = ({
           <p className="page-eyebrow">LOCAL MODEL VAULT</p>
           <h1 className="page-title">本地模型库</h1>
           <p className="page-sub">
-            共发现 {models.length} 个本地模型 · 总计 {totalSizeGib.toFixed(1)} GiB · 支持 GGUF 与 SafeTensors 自动扫描
+            共 {models.length} 个本地模型 · 总计 {totalSizeGib.toFixed(1)} GiB
           </p>
         </div>
 
@@ -160,8 +160,21 @@ export const ModelsView: React.FC<Props> = ({
             gap: 10,
           }}
         >
-          <div style={{ fontSize: 36 }}>📦</div>
-          <div style={{ fontSize: 16, fontWeight: 700, color: "var(--ink)" }}>
+          <div
+            style={{
+              width: 48,
+              height: 48,
+              borderRadius: 12,
+              background: "var(--surface-subtle)",
+              border: "1px solid var(--line)",
+              color: "var(--ink-muted)",
+              display: "grid",
+              placeItems: "center",
+            }}
+          >
+            <IconModels size={22} />
+          </div>
+          <div style={{ fontSize: 16, fontWeight: 600, color: "var(--ink)" }}>
             {models.length === 0 ? "本地暂未检测到模型文件" : "没有匹配当前关键词的模型"}
           </div>
           <p style={{ margin: 0, fontSize: 13, color: "var(--ink-muted)", maxWidth: 460 }}>
@@ -192,12 +205,12 @@ export const ModelsView: React.FC<Props> = ({
                   display: "flex",
                   flexDirection: "column",
                   gap: 12,
-                  borderColor: isLoaded ? "rgba(14,165,233,0.48)" : undefined,
+                  borderColor: isLoaded ? "var(--accent)" : undefined,
                 }}
               >
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 10 }}>
                   <div style={{ display: "flex", alignItems: "flex-start", gap: 12, minWidth: 0, flex: 1 }}>
-                    <ModelAvatar avatarUrl={m.avatar_url} vendor={m.vendor} name={m.name} size={46} />
+                    <ModelAvatar avatarUrl={m.avatar_url} vendor={m.vendor} name={m.name} size={54} />
                     <div style={{ minWidth: 0 }}>
                       <div
                         style={{
@@ -295,13 +308,11 @@ export const ModelsView: React.FC<Props> = ({
                       <span>{runtime?.load_stage || "正在写入显存与内存…"}</span>
                       <span style={{ fontFamily: "var(--font-mono)" }}>{runtime?.load_progress_pct ?? 10}%</span>
                     </div>
-                    <div className="progress-track" style={{ height: 6 }}>
+                    <div className="progress-track">
                       <div
                         className="progress-fill"
                         style={{
                           width: `${Math.max(8, Math.min(100, runtime?.load_progress_pct ?? 10))}%`,
-                          background: "linear-gradient(90deg, #0ea5e9, #6366f1)",
-                          transition: "width 0.35s ease",
                         }}
                       />
                     </div>

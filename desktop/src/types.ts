@@ -508,6 +508,8 @@ export interface CosmicAccountStatus {
     account_id?: string;
     username?: string;
     display_name?: string;
+    avatar_url?: string;
+    local_avatar_url?: string;
     email?: string;
     token_verified?: boolean;
     channel_bound?: boolean;

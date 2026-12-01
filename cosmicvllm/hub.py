@@ -9,7 +9,7 @@ from typing import Any
 from .downloads import open_url_resilient
 from .hardware import evaluate_model_fit
 
-USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) CosmicVLLM/2.6.0"
+USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) CosmicVLLM/2.7.0"
 
 # Official verified organization/model avatars hosted on ModelScope's fast global/China CDN
 OFFICIAL_ORG_AVATARS: dict[str, str] = {

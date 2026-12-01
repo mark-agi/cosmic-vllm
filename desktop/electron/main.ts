@@ -4,11 +4,11 @@ import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, un
 import { createServer } from "node:net";
 import { delimiter, dirname, join, resolve } from "node:path";
 
-const APP_VERSION = "2.6.0";
+const APP_VERSION = "2.7.0";
 const IS_DEV = !app.isPackaged;
 const DEFAULT_GATEWAY_PORT = Number(process.env.COSMICVLLM_PORT || "1234");
 
-app.setName("CosmicVLLM");
+app.setName("Cosmic vLLM");
 if (process.platform === "win32") {
   app.setAppUserModelId("ai.cosmic.vllm");
 }
@@ -37,8 +37,27 @@ function resolveAppIcon(): string | undefined {
   return existsSync(iconPath) ? iconPath : existsSync(fallbackIconPath) ? fallbackIconPath : undefined;
 }
 
+function loadSplashLogoDataUri(): string {
+  const candidates = [
+    join(__dirname, "..", "renderer", "cosmic-logo.png"),
+    join(__dirname, "..", "..", "public", "cosmic-logo.png"),
+    join(__dirname, "..", "..", "build", "icon.png"),
+  ];
+  for (const p of candidates) {
+    try {
+      if (existsSync(p)) {
+        return `data:image/png;base64,${readFileSync(p).toString("base64")}`;
+      }
+    } catch {
+      /* noop */
+    }
+  }
+  return "";
+}
+
 function createSplashWindow(): void {
   if (splashWindow && !splashWindow.isDestroyed()) return;
+  const logoSrc = loadSplashLogoDataUri();
   const html = `<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -48,66 +67,55 @@ function createSplashWindow(): void {
   html, body {
     width: 100%; height: 100%; overflow: hidden;
     background: transparent;
-    font-family: "Inter", "Segoe UI", "Microsoft YaHei UI", "PingFang SC", system-ui, sans-serif;
+    font-family: "Inter", -apple-system, "PingFang SC", "Microsoft YaHei UI", system-ui, sans-serif;
     user-select: none; -webkit-app-region: drag;
   }
   .card {
     width: 100%; height: 100%;
-    border-radius: 22px;
-    background: radial-gradient(ellipse 80% 70% at 25% 15%, rgba(56,189,248,0.22), transparent 65%),
-                radial-gradient(ellipse 70% 60% at 85% 90%, rgba(99,102,241,0.18), transparent 65%),
-                linear-gradient(155deg, #101930 0%, #090e1d 60%, #050812 100%);
-    border: 1px solid rgba(125,211,252,0.28);
-    box-shadow: inset 0 1px 0 rgba(255,255,255,0.12);
-    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 18px;
-    padding: 28px 34px; color: #f1f5f9;
+    border-radius: 20px;
+    background: #FAF9F5;
+    border: 1px solid #E5E1D8;
+    box-shadow: 0 18px 50px rgba(25, 24, 21, 0.11), inset 0 1px 0 rgba(255, 255, 255, 0.85);
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 15px;
+    padding: 32px 38px; color: #191815;
   }
-  .emblem {
-    width: 68px; height: 68px; border-radius: 18px;
-    background: linear-gradient(145deg, #1c284d 0%, #0c1327 100%);
-    border: 1px solid rgba(96,165,250,0.42);
-    box-shadow: 0 12px 32px rgba(14,165,233,0.28), inset 0 1px 0 rgba(255,255,255,0.18);
-    display: grid; place-items: center;
+  .logo {
+    width: 68px; height: 68px; border-radius: 16px;
+    display: block; object-fit: cover;
+    box-shadow: 0 8px 22px rgba(25, 24, 21, 0.16);
   }
-  .title-row { display: flex; align-items: center; gap: 8px; }
-  .title { font-size: 20px; font-weight: 800; letter-spacing: -0.02em; }
+  .title-row { display: flex; align-items: baseline; gap: 8px; }
+  .title {
+    font-family: "Newsreader", "Iowan Old Style", "Songti SC", Georgia, serif;
+    font-size: 24px; font-weight: 500; letter-spacing: -0.02em; color: #191815;
+  }
   .ver {
-    font-size: 11px; font-weight: 700; color: #38bdf8;
-    background: rgba(56,189,248,0.14); border: 1px solid rgba(56,189,248,0.32);
+    font-family: "JetBrains Mono", "SF Mono", ui-monospace, monospace;
+    font-size: 11px; font-weight: 500; color: #7C776C;
+    background: #F1EEE6; border: 1px solid #E3DFD5;
     border-radius: 999px; padding: 2px 8px;
   }
-  .status { font-size: 12.5px; color: #94a3b8; text-align: center; min-height: 18px; }
-  .bar { width: 100%; height: 4px; border-radius: 999px; background: rgba(148,163,184,0.16); overflow: hidden; }
+  .status { font-size: 12.5px; color: #6B665C; text-align: center; min-height: 18px; }
+  .bar { width: 100%; height: 3px; border-radius: 999px; background: #E7E3DA; overflow: hidden; margin-top: 4px; }
   .bar > div {
-    width: 42%; height: 100%; border-radius: 999px;
-    background: linear-gradient(90deg, #38bdf8, #818cf8, #38bdf8);
-    animation: slide 1.35s ease-in-out infinite;
+    width: 36%; height: 100%; border-radius: 999px;
+    background: #C96442;
+    animation: slide 1.5s cubic-bezier(0.4, 0, 0.2, 1) infinite;
   }
   @keyframes slide {
-    0% { transform: translateX(-110%); }
-    100% { transform: translateX(260%); }
+    0% { transform: translateX(-115%); }
+    100% { transform: translateX(300%); }
   }
 </style>
 </head>
 <body>
   <div class="card">
-    <div class="emblem">
-      <svg width="44" height="30" viewBox="80 170 352 186" fill="none">
-        <defs>
-          <linearGradient id="b" x1="0" y1="0" x2="1" y2="0">
-            <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.1"/>
-            <stop offset="38%" stop-color="#60a5fa" stop-opacity="0.82"/>
-            <stop offset="100%" stop-color="#ffffff" stop-opacity="1"/>
-          </linearGradient>
-        </defs>
-        <path fill="url(#b)" fill-rule="evenodd" d="M104 195H408V230H104Z M317 207H385V220H317Z M104 246H408V281H104Z M317 258H385V271H317Z M104 297H408V332H104Z M317 309H385V322H317Z"/>
-      </svg>
-    </div>
+    ${logoSrc ? `<img class="logo" src="${logoSrc}" alt="Cosmic vLLM" />` : ""}
     <div class="title-row">
-      <span class="title">CosmicVLLM</span>
+      <span class="title">Cosmic vLLM</span>
       <span class="ver">v${APP_VERSION}</span>
     </div>
-    <div id="st" class="status">正在初始化本地大模型超算工作台...</div>
+    <div id="st" class="status">正在启动本地推理服务…</div>
     <div class="bar"><div></div></div>
   </div>
 </body>
@@ -122,7 +130,7 @@ function createSplashWindow(): void {
     movable: true,
     center: true,
     show: false,
-    backgroundColor: process.platform === "linux" ? "#090e1d" : "#00000000",
+    backgroundColor: process.platform === "linux" ? "#FAF9F5" : "#00000000",
     icon: resolveAppIcon(),
     skipTaskbar: false,
     webPreferences: {
@@ -518,7 +526,7 @@ async function ensureBackend(preferredPort: number): Promise<number> {
     }
     const env = buildBackendEnv(isolated, cand.command);
     lastEnv = env;
-    updateSplashStatus(`正在启动 CosmicVLLM 网关 (端口 ${port})...`);
+    updateSplashStatus(`正在启动 Cosmic vLLM 网关 (端口 ${port})...`);
     let spawnErr: string | null = null;
     const child = spawnBackendProcess(
       cand.command,
@@ -607,8 +615,8 @@ function createWindow(port: number): void {
     minWidth: 960,
     minHeight: 640,
     show: false,
-    backgroundColor: "#060B16",
-    title: `CosmicVLLM v${APP_VERSION}`,
+    backgroundColor: "#FAF9F5",
+    title: `Cosmic vLLM v${APP_VERSION}`,
     icon: resolveAppIcon(),
     autoHideMenuBar: true,
     ...(isWin
@@ -616,8 +624,8 @@ function createWindow(port: number): void {
           titleBarStyle: "hidden" as const,
           titleBarOverlay: {
             color: "#00000000",
-            symbolColor: "#CBD5E1",
-            height: 44,
+            symbolColor: "#191815",
+            height: 48,
           },
         }
       : isMac
@@ -635,14 +643,14 @@ function createWindow(port: number): void {
   ipcMain.removeAllListeners("cosmic:set-theme");
   ipcMain.on("cosmic:set-theme", (_event, nextTheme: string) => {
     if (!mainWindow || mainWindow.isDestroyed()) return;
-    const isLight = nextTheme === "light";
-    mainWindow.setBackgroundColor(isLight ? "#F2F7FC" : "#060B16");
+    const isLight = nextTheme !== "dark";
+    mainWindow.setBackgroundColor(isLight ? "#FAF9F5" : "#1F1E1B");
     if (process.platform === "win32" && typeof mainWindow.setTitleBarOverlay === "function") {
       try {
         mainWindow.setTitleBarOverlay({
           color: "#00000000",
-          symbolColor: isLight ? "#0F172A" : "#CBD5E1",
-          height: 44,
+          symbolColor: isLight ? "#191815" : "#E5E1D8",
+          height: 48,
         });
       } catch {
         // ignore if unsupported

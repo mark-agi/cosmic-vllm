@@ -1,7 +1,7 @@
 {
   "name": "cosmicvllm-desktop",
-  "version": "2.6.0",
-  "description": "CosmicVLLM - Liquid Glass Multi-Engine Local LLM Workstation",
+  "version": "2.7.0",
+  "description": "Cosmic vLLM - Minimalist Local LLM Inference Workstation",
   "main": "dist/electron/main.js",
   "scripts": {
     "dev:renderer": "vite",
@@ -10,12 +10,12 @@
     "build": "npm run typecheck && npm run build:renderer && npm run build:main",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "start": "electron .",
-    "package:win": "npm run build && electron-builder --win nsis --x64",
+    "package:win": "node build/installer/build-win-installer.mjs",
     "package:linux": "npm run build && electron-builder --linux AppImage deb --x64"
   },
   "build": {
     "appId": "ai.cosmic.vllm",
-    "productName": "CosmicVLLM",
+    "productName": "Cosmic vLLM",
     "directories": {
       "output": "release"
     },
@@ -82,17 +82,21 @@
       ]
     },
     "nsis": {
-      "oneClick": true,
+      "oneClick": false,
       "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true,
       "runAfterFinish": true,
-      "shortcutName": "CosmicVLLM",
+      "shortcutName": "Cosmic vLLM",
       "installerIcon": "build/icon.ico",
-      "uninstallerIcon": "build/icon.ico"
+      "uninstallerIcon": "build/icon.ico",
+      "installerHeader": "build/installerHeader.bmp",
+      "installerSidebar": "build/installerSidebar.bmp",
+      "uninstallerSidebar": "build/installerSidebar.bmp"
     },
     "linux": {
-      "synopsis": "CosmicVLLM Multi-Engine Local LLM Inference Suite (Linux Edition)",
+      "synopsis": "Cosmic vLLM Multi-Engine Local LLM Inference Workstation (Linux Edition)",
       "artifactName": "CosmicVLLM-Linux-${version}-${arch}.${ext}",
       "icon": "build/icons",
       "maintainer": "CosmicAGI <support@cosmicagi.cn>",

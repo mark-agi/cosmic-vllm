@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import gsap from "gsap";
 import { useGSAP } from "@gsap/react";
-import { api, fmtBytes, fmtCount, hubAvatarProxyUrl } from "../lib/api";
+import { api, fmtBytes, fmtCount } from "../lib/api";
 import type { DownloadTask, FeaturedModel, HubFileItem, HubModelItem } from "../types";
 import {
   IconBolt,
@@ -14,6 +14,7 @@ import {
   IconSearch,
   IconTrash,
   IconX,
+  ModelAvatar,
   ModelBrandIcon,
 } from "../components/Icons";
 
@@ -26,28 +27,9 @@ type HubSource = "modelscope" | "github" | "huggingface";
 
 const QUICK_QUERIES = ["Qwen3", "DeepSeek", "Llama", "GGUF", "MoE", "Gemma"];
 
-const HubAvatar: React.FC<{ avatarUrl?: string; vendor?: string; name: string }> = ({ avatarUrl, vendor, name }) => {
-  const [failed, setFailed] = useState(false);
-  const proxied = hubAvatarProxyUrl(avatarUrl);
-  if (proxied && !failed) {
-    return (
-      <div className="model-avatar-lg">
-        <img
-          src={proxied}
-          alt={name}
-          loading="lazy"
-          referrerPolicy="no-referrer"
-          onError={() => setFailed(true)}
-        />
-      </div>
-    );
-  }
-  return (
-    <div className="model-avatar-lg">
-      <ModelBrandIcon vendor={vendor} name={name} size={46} />
-    </div>
-  );
-};
+const HubAvatar: React.FC<{ avatarUrl?: string; vendor?: string; name: string }> = ({ avatarUrl, vendor, name }) => (
+  <ModelAvatar avatarUrl={avatarUrl} vendor={vendor} name={name} size={54} />
+);
 
 export const DiscoverView: React.FC<Props> = ({ downloads, onRefreshDownloads }) => {
   const rootRef = useRef<HTMLDivElement | null>(null);
@@ -215,11 +197,11 @@ export const DiscoverView: React.FC<Props> = ({ downloads, onRefreshDownloads })
           <p className="page-eyebrow">TRIPLE SOURCE MODEL HUB</p>
           <h1 className="page-title">模型广场</h1>
           <p className="page-sub">
-            一站式检索并直连下载 ModelScope 魔搭、GitHub 与 HuggingFace 模型：按显存智能匹配最优量化，点击即可一键下载并自动入库
+            直连 ModelScope 魔搭、GitHub 与 HuggingFace，一键下载并自动入库
           </p>
         </div>
 
-        {/* Source Switcher with crisp official SVG brand icons */}
+        {/* Source Switcher with authentic official SVG brand icons */}
         <div className="seg-pills" role="tablist" aria-label="模型下载源切换">
           {(["modelscope", "github", "huggingface"] as HubSource[]).map((src) => (
             <button
@@ -228,7 +210,7 @@ export const DiscoverView: React.FC<Props> = ({ downloads, onRefreshDownloads })
               role="tab"
               aria-selected={source === src}
               className={`seg-btn ${source === src ? "active" : ""}`}
-              style={{ display: "inline-flex", alignItems: "center", gap: 6 }}
+              style={{ display: "inline-flex", alignItems: "center", gap: 7 }}
               onClick={() => {
                 setSource(src);
                 if (query.trim()) doSearch(query, src);
@@ -236,17 +218,17 @@ export const DiscoverView: React.FC<Props> = ({ downloads, onRefreshDownloads })
             >
               {src === "modelscope" ? (
                 <>
-                  <IconModelScope size={15} />
+                  <IconModelScope size={18} />
                   <span>ModelScope 魔搭</span>
                 </>
               ) : src === "github" ? (
                 <>
-                  <IconGitHub size={15} />
+                  <IconGitHub size={17} />
                   <span>GitHub</span>
                 </>
               ) : (
                 <>
-                  <IconHuggingFace size={15} />
+                  <IconHuggingFace size={18} />
                   <span>HuggingFace</span>
                 </>
               )}
@@ -347,8 +329,9 @@ export const DiscoverView: React.FC<Props> = ({ downloads, onRefreshDownloads })
       {downloads.length > 0 && (
         <section className="glass-card hud-card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-            <div style={{ fontWeight: 800, fontSize: 14.5 }}>
-              ⬇️ 下载与自动入库队列 ({downloads.length})
+            <div style={{ fontWeight: 600, fontSize: 14.5, display: "inline-flex", alignItems: "center", gap: 8 }}>
+              <IconDownload size={15} />
+              下载与自动入库队列 ({downloads.length})
             </div>
             <button type="button" className="btn btn-sm" onClick={onRefreshDownloads}>
               <IconRefresh size={13} />
@@ -514,8 +497,8 @@ export const DiscoverView: React.FC<Props> = ({ downloads, onRefreshDownloads })
                   <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                     {item.is_gguf && <span className="tag ok">GGUF</span>}
                     {item.is_moe && <span className="tag indigo">MoE</span>}
-                    {item.downloads > 0 && <span className="tag">⬇ {fmtCount(item.downloads)}</span>}
-                    {item.stars > 0 && <span className="tag">★ {fmtCount(item.stars)}</span>}
+                    {item.downloads > 0 && <span className="tag">下载 {fmtCount(item.downloads)}</span>}
+                    {item.stars > 0 && <span className="tag">星标 {fmtCount(item.stars)}</span>}
                   </div>
 
                   <div style={{ marginTop: "auto", display: "flex", gap: 8, paddingTop: 4 }}>
@@ -638,10 +621,13 @@ export const DiscoverView: React.FC<Props> = ({ downloads, onRefreshDownloads })
             gap: 12,
           }}
         >
-          <div style={{ minWidth: 0 }}>
-            <div style={{ fontWeight: 800, fontSize: 16 }}>{selectedRepo?.title}</div>
-            <div style={{ fontSize: 12, fontFamily: "var(--font-mono)", color: "var(--ink-muted)" }}>
-              {selectedRepo?.source.toUpperCase()} · {selectedRepo?.repoId}
+          <div style={{ display: "flex", alignItems: "center", gap: 12, minWidth: 0 }}>
+            <ModelBrandIcon vendor={selectedRepo?.repoId} name={selectedRepo?.title || ""} size={42} />
+            <div style={{ minWidth: 0 }}>
+              <div style={{ fontWeight: 700, fontSize: 16 }}>{selectedRepo?.title}</div>
+              <div style={{ fontSize: 12, fontFamily: "var(--font-mono)", color: "var(--ink-muted)" }}>
+                {selectedRepo?.source.toUpperCase()} · {selectedRepo?.repoId}
+              </div>
             </div>
           </div>
           <button type="button" className="btn btn-sm" onClick={closeFilesDialog} aria-label="关闭弹窗">

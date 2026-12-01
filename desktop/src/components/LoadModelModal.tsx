@@ -2,7 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import gsap from "gsap";
 import { api, formatEngineLabel } from "../lib/api";
 import type { EngineCustomConfig, EngineInfo, LoadPlanPreview, LocalModel, PerformanceModeId, RuntimeStatus } from "../types";
-import { IconBolt, IconLock, IconSliders, IconStop, IconX, ModelAvatar } from "./Icons";
+import { IconAlertTriangle, IconBolt, IconLock, IconSliders, IconSparkle, IconStop, IconX, ModelAvatar } from "./Icons";
 
 interface Props {
   open: boolean;
@@ -331,11 +331,11 @@ export const LoadModelModal: React.FC<Props> = ({
           {isLoading ? (
             <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
               <div
-                className="glass-card-subtle"
+                className="glass-card"
                 style={{
                   padding: "16px 18px",
-                  border: "1px solid rgba(56,189,248,0.32)",
-                  background: "linear-gradient(135deg, rgba(14,165,233,0.10), rgba(99,102,241,0.08))",
+                  borderColor: "var(--accent-border)",
+                  background: "var(--surface-panel)",
                   display: "flex",
                   flexDirection: "column",
                   gap: 12,
@@ -346,10 +346,10 @@ export const LoadModelModal: React.FC<Props> = ({
                     avatarUrl={runtime?.model?.avatar_url}
                     vendor={runtime?.model?.vendor}
                     name={runtime?.model?.name || "Model"}
-                    size={50}
+                    size={48}
                   />
                   <div style={{ flex: 1, minWidth: 0 }}>
-                    <div style={{ fontWeight: 800, fontSize: 15.5, color: "var(--ink)", wordBreak: "break-word" }}>
+                    <div style={{ fontWeight: 600, fontSize: 15, color: "var(--ink)", wordBreak: "break-word" }}>
                       {runtime?.model?.name || "正在加载模型"}
                     </div>
                     <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 5 }}>
@@ -364,49 +364,53 @@ export const LoadModelModal: React.FC<Props> = ({
                   </div>
                   <div
                     style={{
-                      fontSize: 26,
-                      fontWeight: 900,
+                      fontSize: 24,
+                      fontWeight: 600,
                       fontFamily: "var(--font-mono)",
-                      color: "var(--cyan-500)",
+                      color: "var(--accent)",
                     }}
                   >
                     {loadPct}%
                   </div>
                 </div>
 
-                <div className="progress-track" style={{ height: 10, borderRadius: 99 }}>
+                <div className="progress-track" style={{ height: 6 }}>
                   <div
                     className="progress-fill"
                     style={{
                       width: `${loadPct}%`,
-                      background: "linear-gradient(90deg, #0ea5e9, #6366f1)",
+                      background: "var(--accent)",
                       transition: "width 0.35s ease",
                     }}
                   />
                 </div>
 
-                <div style={{ fontSize: 13, fontWeight: 600, color: "var(--ink)" }}>
+                <div style={{ fontSize: 13, fontWeight: 500, color: "var(--ink)" }}>
                   {runtime?.load_stage || "正在将权重写入 GPU 显存与系统内存…"}
                 </div>
 
                 {runtime?.plan_summary && (
                   <div style={{ fontSize: 12, color: "var(--ink-secondary)", lineHeight: 1.55 }}>
-                    <strong>智能分层策略：</strong>
+                    <strong style={{ color: "var(--ink)" }}>智能分层策略：</strong>
                     {runtime.plan_summary}
                   </div>
                 )}
                 {runtime?.plan_warning && (
                   <div
                     style={{
-                      padding: "8px 10px",
-                      borderRadius: 10,
-                      background: "rgba(245,158,11,0.12)",
-                      border: "1px solid rgba(245,158,11,0.3)",
+                      padding: "8px 11px",
+                      borderRadius: 9,
+                      background: "var(--warn-soft)",
+                      border: "1px solid rgba(168, 100, 29, 0.25)",
                       color: "var(--warn)",
                       fontSize: 12,
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 7,
                     }}
                   >
-                    ⚠ {runtime.plan_warning}
+                    <IconAlertTriangle size={14} />
+                    <span>{runtime.plan_warning}</span>
                   </div>
                 )}
               </div>
@@ -434,11 +438,11 @@ export const LoadModelModal: React.FC<Props> = ({
             /* MODEL READY & LOCKED STATE */
             <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
               <div
-                className="glass-card-subtle"
+                className="glass-card"
                 style={{
                   padding: "16px 18px",
-                  border: "1px solid rgba(14,165,233,0.32)",
-                  background: "rgba(14,165,233,0.06)",
+                  borderColor: "var(--accent-border)",
+                  background: "var(--surface-panel)",
                   display: "flex",
                   flexDirection: "column",
                   gap: 10,
@@ -449,14 +453,14 @@ export const LoadModelModal: React.FC<Props> = ({
                     avatarUrl={runtime.model.avatar_url}
                     vendor={runtime.model.vendor}
                     name={runtime.model.name}
-                    size={50}
+                    size={48}
                   />
                   <div style={{ flex: 1, minWidth: 0 }}>
-                    <div style={{ fontWeight: 800, fontSize: 15.5, color: "var(--ink)", wordBreak: "break-word" }}>
+                    <div style={{ fontWeight: 600, fontSize: 15, color: "var(--ink)", wordBreak: "break-word" }}>
                       {runtime.model.name}
                     </div>
                     <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 6 }}>
-                      <span className="tag ok">● 已就绪</span>
+                      <span className="tag ok">已就绪</span>
                       <span className="tag cyan">
                         <IconLock size={11} />
                         {runtime.engine_label || formatEngineLabel(runtime.engine_id)}
@@ -469,7 +473,7 @@ export const LoadModelModal: React.FC<Props> = ({
                 </div>
                 {runtime.plan_summary && (
                   <div style={{ fontSize: 12.5, color: "var(--ink-secondary)", lineHeight: 1.55 }}>
-                    <strong>当前显存/内存分层：</strong>
+                    <strong style={{ color: "var(--ink)" }}>当前显存/内存分层：</strong>
                     {runtime.plan_summary}
                   </div>
                 )}
@@ -527,7 +531,7 @@ export const LoadModelModal: React.FC<Props> = ({
                       avatarUrl={selectedModel.avatar_url}
                       vendor={selectedModel.vendor}
                       name={selectedModel.name}
-                      size={44}
+                      size={50}
                     />
                     <div style={{ flex: 1, minWidth: 0 }}>
                       <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
@@ -577,10 +581,10 @@ export const LoadModelModal: React.FC<Props> = ({
                           textAlign: "left",
                           cursor: disabled ? "not-allowed" : "pointer",
                           opacity: disabled ? 0.5 : 1,
-                          borderColor: active ? "var(--cyan-500)" : undefined,
-                          background: active ? "rgba(14,165,233,0.10)" : undefined,
-                          boxShadow: active ? "0 0 0 1px rgba(14,165,233,0.35)" : undefined,
-                          transition: "all 0.16s ease",
+                          background: active ? "var(--surface-panel)" : "var(--surface-subtle)",
+                          borderColor: active ? "var(--accent)" : "var(--line)",
+                          boxShadow: active ? "0 0 0 1px var(--accent)" : undefined,
+                          transition: "border-color 0.14s ease, background 0.14s ease",
                         }}
                       >
                         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
@@ -651,11 +655,12 @@ export const LoadModelModal: React.FC<Props> = ({
                           padding: "8px 10px",
                           cursor: "pointer",
                           textAlign: "center",
-                          borderColor: active ? "var(--cyan-500)" : undefined,
-                          background: active ? "rgba(14,165,233,0.12)" : undefined,
+                          borderColor: active ? "var(--accent)" : "var(--line)",
+                          background: active ? "var(--surface-panel)" : "var(--surface-subtle)",
+                          boxShadow: active ? "0 0 0 1px var(--accent)" : undefined,
                         }}
                       >
-                        <div style={{ fontWeight: 800, fontSize: 13.5, fontFamily: "var(--font-mono)", color: active ? "var(--cyan-500)" : "var(--ink)" }}>
+                        <div style={{ fontWeight: 600, fontSize: 13.5, fontFamily: "var(--font-mono)", color: active ? "var(--accent)" : "var(--ink)" }}>
                           {p.label}
                         </div>
                         <div style={{ fontSize: 10.5, color: "var(--ink-muted)", marginTop: 2 }}>{p.note}</div>
@@ -665,22 +670,23 @@ export const LoadModelModal: React.FC<Props> = ({
                 </div>
               </div>
 
-              {/* Step 4A: Cosmic Auto-Plan Live Preview (NO confusing Q4/Q8 selector!) */}
+              {/* Step 4A: Cosmic Auto-Plan Live Preview */}
               {isCosmicAuto && (
                 <div
-                  className="glass-card-subtle"
+                  className="glass-card"
                   style={{
-                    padding: "12px 14px",
-                    border: "1px solid rgba(16,185,129,0.28)",
-                    background: "rgba(16,185,129,0.06)",
+                    padding: "13px 15px",
+                    borderColor: "rgba(63, 115, 84, 0.28)",
+                    background: "var(--surface-panel)",
                     display: "flex",
                     flexDirection: "column",
                     gap: 8,
                   }}
                 >
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-                    <span style={{ fontSize: 12.5, fontWeight: 800, color: "var(--ok)" }}>
-                      ✨ Cosmic 全自动显存/内存规划（免手动调参）
+                    <span style={{ fontSize: 12.5, fontWeight: 600, color: "var(--ok)", display: "inline-flex", alignItems: "center", gap: 6 }}>
+                      <IconSparkle size={14} />
+                      Cosmic 全自动显存 / 内存规划（免手动调参）
                     </span>
                     {planLoading && <span style={{ fontSize: 11, color: "var(--ink-muted)" }}>计算最优方案中…</span>}
                   </div>
@@ -690,7 +696,7 @@ export const LoadModelModal: React.FC<Props> = ({
                   {plan && (
                     <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                       {plan.estimated_tps_range && (
-                        <span className="tag ok" style={{ fontFamily: "var(--font-mono)", fontWeight: 700 }}>
+                        <span className="tag ok" style={{ fontFamily: "var(--font-mono)", fontWeight: 600 }}>
                           本机预估 {plan.estimated_tps_range}
                         </span>
                       )}
@@ -708,21 +714,25 @@ export const LoadModelModal: React.FC<Props> = ({
                   {plan?.warning && (
                     <div
                       style={{
-                        padding: "8px 10px",
+                        padding: "8px 11px",
                         borderRadius: 9,
-                        background: "rgba(245,158,11,0.12)",
-                        border: "1px solid rgba(245,158,11,0.3)",
+                        background: "var(--warn-soft)",
+                        border: "1px solid rgba(168, 100, 29, 0.26)",
                         color: "var(--warn)",
                         fontSize: 12,
                         lineHeight: 1.5,
+                        display: "flex",
+                        alignItems: "center",
+                        gap: 7,
                       }}
                     >
-                      ⚠ {plan.warning}
+                      <IconAlertTriangle size={14} />
+                      <span>{plan.warning}</span>
                     </div>
                   )}
                   {selectedModel?.has_mtp && (
                     <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12, color: "var(--ink-secondary)", cursor: "pointer", marginTop: 2 }}>
-                      <input type="checkbox" checked={speculative} onChange={(e) => setSpeculative(e.target.checked)} />
+                      <input type="checkbox" checked={speculative} onChange={(e) => setSpeculative(e.target.checked)} style={{ accentColor: "var(--accent)" }} />
                       <span>启用 MTP 投机解码加速（该模型自带 MTP 预测头）</span>
                     </label>
                   )}
@@ -732,17 +742,17 @@ export const LoadModelModal: React.FC<Props> = ({
               {/* Step 4B: Power-User Engine Config (Standard llama.cpp or Official vLLM ONLY) */}
               {!isCosmicAuto && (
                 <div
-                  className="glass-card-subtle"
+                  className="glass-card"
                   style={{
-                    padding: "13px 15px",
-                    border: "1px solid rgba(99,102,241,0.28)",
-                    background: "rgba(99,102,241,0.05)",
+                    padding: "14px 16px",
+                    borderColor: "var(--line-strong)",
+                    background: "var(--surface-panel)",
                     display: "flex",
                     flexDirection: "column",
                     gap: 10,
                   }}
                 >
-                  <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12.5, fontWeight: 800, color: "var(--ink)" }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12.5, fontWeight: 600, color: "var(--ink)" }}>
                     <IconSliders size={14} />
                     <span>
                       {selectedEngine === "vllm" ? "vLLM 官方引擎高级 Config 配置" : "llama.cpp (普通模式) 高级 Config 配置"}

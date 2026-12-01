@@ -223,7 +223,7 @@ export const CalculatorView: React.FC<Props> = ({ hardware, edition, onRefreshDo
           <p className="page-eyebrow">TOKENS & CONCURRENCY ENGINE</p>
           <h1 className="page-title">Tokens 算力与并发计算器</h1>
           <p className="page-sub">
-            内置 44 款主流消费级/魔改大显存/企业级显卡 · 覆盖 0.5B 至 3000B 全参数量 · 真实扣除 KV Cache 与内存通道带宽瓶颈
+            内置 44 款主流显卡 · 覆盖 0.5B 至 3000B 速度与并发测算
           </p>
         </div>
 
@@ -392,9 +392,9 @@ export const CalculatorView: React.FC<Props> = ({ hardware, edition, onRefreshDo
             <div className="seg-pills" style={{ width: "100%" }}>
               {(
                 [
-                  { id: "min", label: "⚡ 最小可用 (4K–8K)" },
-                  { id: "mid", label: "⚖️ 中等均衡 (32K–64K)" },
-                  { id: "max", label: "🚀 拉满原生 (各模型满血)" },
+                  { id: "min", label: "最小可用 (4K–8K)" },
+                  { id: "mid", label: "中等均衡 (32K–64K)" },
+                  { id: "max", label: "拉满原生 (各模型满血)" },
                 ] as const
               ).map((tier) => (
                 <button
@@ -435,9 +435,9 @@ export const CalculatorView: React.FC<Props> = ({ hardware, edition, onRefreshDo
         </div>
 
         {(data?.inputs?.gpu_note || data?.summary?.unlock_effect_note) && (
-          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", paddingTop: 4, borderTop: "1px solid var(--line)" }}>
-            {data?.inputs?.gpu_note && <span className="tag cyan">💡 {data.inputs.gpu_note}</span>}
-            {data?.summary?.unlock_effect_note && <span className="tag">⚡ {data.summary.unlock_effect_note}</span>}
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", paddingTop: 8, borderTop: "1px solid var(--line)" }}>
+            {data?.inputs?.gpu_note && <span className="tag cyan">{data.inputs.gpu_note}</span>}
+            {data?.summary?.unlock_effect_note && <span className="tag">{data.summary.unlock_effect_note}</span>}
           </div>
         )}
       </section>
@@ -612,7 +612,7 @@ export const CalculatorView: React.FC<Props> = ({ hardware, edition, onRefreshDo
                         <div>
                           <span>首字 {r.prefill_tps} t/s</span>
                           <div style={{ fontSize: 10.5, color: r.unlock_applied ? "var(--ok)" : "var(--ink-muted)", fontWeight: 600 }}>
-                            上限 {r.max_concurrency} 路{r.unlock_applied ? " · ⚡+38%" : ""}
+                            上限 {r.max_concurrency} 路{r.unlock_applied ? " · Unlock +38%" : ""}
                           </div>
                         </div>
                       ) : (

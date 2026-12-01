@@ -352,11 +352,11 @@ def get_gpu_unlock_status(hw: dict[str, Any], edition: str | None = None) -> dic
             "llm_decode": "显存带宽主导（无变化）",
         },
         "linux_install_commands": [
-            "sudo bash /opt/CosmicVLLM/resources/scripts/cosmicvllm-linux-gpu-unlock.sh install",
+            'sudo bash "/opt/Cosmic vLLM/resources/scripts/cosmicvllm-linux-gpu-unlock.sh" install',
             "sudo reboot",
         ],
         "linux_rollback_commands": [
-            "sudo bash /opt/CosmicVLLM/resources/scripts/cosmicvllm-linux-gpu-unlock.sh rollback",
+            'sudo bash "/opt/Cosmic vLLM/resources/scripts/cosmicvllm-linux-gpu-unlock.sh" rollback',
         ],
         "note": (
             "GPU Unlock 内核模块已编译安装完成，重启 Ubuntu 后立即生效！"
@@ -613,8 +613,10 @@ def get_addons(cfg: CosmicConfig, hw: dict[str, Any], edition: str | None = None
 
 def _locate_gpu_unlock_script() -> Path | None:
     candidates = [
+        Path("/opt/Cosmic vLLM/resources/scripts/cosmicvllm-linux-gpu-unlock.sh"),
         Path("/opt/CosmicVLLM/resources/scripts/cosmicvllm-linux-gpu-unlock.sh"),
         Path("/opt/cosmicvllm/scripts/cosmicvllm-linux-gpu-unlock.sh"),
+        Path(__file__).resolve().parent.parent.parent / "scripts" / "cosmicvllm-linux-gpu-unlock.sh",
         Path(__file__).resolve().parent.parent / "scripts" / "cosmicvllm-linux-gpu-unlock.sh",
     ]
     return next((p for p in candidates if p.is_file()), None)
@@ -731,7 +733,7 @@ def install_addon(
                     tmp_dir.mkdir(parents=True, exist_ok=True)
                     deb_path = tmp_dir / "todesk-amd64.deb"
                     ADDON_TASKS.update(task["id"], progress=25, message="正在下载 ToDesk 官方 Linux 安装包...", append_log=f"下载 {TODESK_LINUX_DEB_URL}")
-                    req = urllib.request.Request(TODESK_LINUX_DEB_URL, headers={"User-Agent": "CosmicVLLM/2.3.0"})
+                    req = urllib.request.Request(TODESK_LINUX_DEB_URL, headers={"User-Agent": "CosmicVLLM/2.7.0"})
                     with urllib.request.urlopen(req, timeout=180) as r, open(deb_path, "wb") as f:
                         shutil.copyfileobj(r, f)
                     ADDON_TASKS.update(task["id"], progress=65, message="正在自动安装 ToDesk .deb 与后台服务...", append_log="apt-get install -y todesk-amd64.deb")
@@ -759,7 +761,7 @@ def install_addon(
                     tmp_dir.mkdir(parents=True, exist_ok=True)
                     exe_path = tmp_dir / "ToDesk_Setup.exe"
                     ADDON_TASKS.update(task["id"], progress=30, message="正在下载官方 ToDesk 安装包...", append_log=f"下载 {TODESK_WINDOWS_URL}")
-                    req = urllib.request.Request(TODESK_WINDOWS_URL, headers={"User-Agent": "CosmicVLLM/2.3.0"})
+                    req = urllib.request.Request(TODESK_WINDOWS_URL, headers={"User-Agent": "CosmicVLLM/2.7.0"})
                     with urllib.request.urlopen(req, timeout=180) as r, open(exe_path, "wb") as f:
                         shutil.copyfileobj(r, f)
                     ADDON_TASKS.update(task["id"], progress=75, message="正在启动官方 ToDesk 安装器...", append_log="启动静默安装 /S")
