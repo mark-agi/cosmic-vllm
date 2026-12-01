@@ -6,16 +6,20 @@ import type {
   CosmicProfilePayload,
   DownloadTask,
   DriverCheckResult,
+  EngineCustomConfig,
   EngineInfo,
   EngineInstallState,
   FeaturedModel,
   FinetuneStatus,
   GateInfo,
+  GatewayApiKeyItem,
+  GatewayLivePayload,
   GatewayLogEntry,
   HardwareCalcPayload,
   HardwareSnapshot,
   HubFileItem,
   HubModelItem,
+  LoadPlanPreview,
   LocalModel,
   PerformanceMode,
   PerformanceModeId,
@@ -107,6 +111,14 @@ export const api = {
   deleteModel: (id: string) => req<{ deleted: boolean }>(`/api/library/${encodeURIComponent(id)}`, { method: "DELETE" }),
   runtimeStatus: () => req<RuntimeStatus>("/api/runtime/status"),
   runtimeLogs: (tail = 120) => req<{ lines: string[] }>(`/api/runtime/logs?tail=${tail}`),
+  runtimePlan: (payload: {
+    model_id: string;
+    mode: PerformanceModeId;
+    engine?: string;
+    context_length?: number;
+    kv_cache?: string;
+    engine_config?: EngineCustomConfig;
+  }) => req<LoadPlanPreview>("/api/runtime/plan", { method: "POST", body: JSON.stringify(payload) }),
   loadModel: (payload: {
     model_id: string;
     mode: PerformanceModeId;
@@ -114,6 +126,7 @@ export const api = {
     context_length?: number;
     kv_cache?: string;
     speculative?: boolean;
+    engine_config?: EngineCustomConfig;
   }) => req<RuntimeStatus>("/api/runtime/load", { method: "POST", body: JSON.stringify(payload) }),
   ejectModel: () => req<RuntimeStatus>("/api/runtime/eject", { method: "POST" }),
   config: () => req<Record<string, unknown>>("/api/config"),
@@ -259,10 +272,10 @@ export const api = {
     req<{ source: string; query: string; total: number; items: HubModelItem[] }>(
       `/api/hub/search?source=${source}&q=${encodeURIComponent(q)}&page=${page}&page_size=18`,
     ),
-  hubQuickDownload: (source: "modelscope" | "github" | "huggingface", repo_id: string, preferred_file = "") =>
+  hubQuickDownload: (source: "modelscope" | "github" | "huggingface", repo_id: string, preferred_file = "", avatar_url = "") =>
     req<{ ok: boolean; source: string; repo_id: string; selected_files: HubFileItem[]; tasks: DownloadTask[] }>(
       "/api/hub/quick-download",
-      { method: "POST", body: JSON.stringify({ source, repo_id, preferred_file }) },
+      { method: "POST", body: JSON.stringify({ source, repo_id, preferred_file, avatar_url }) },
     ),
   hubFiles: (source: "modelscope" | "github" | "huggingface", repoId: string) =>
     req<{ source: string; repo_id: string; files: HubFileItem[]; total_files: number }>(
@@ -276,11 +289,21 @@ export const api = {
     url: string;
     total_bytes: number;
     expected_sha256?: string;
+    avatar_url?: string;
   }) => req<DownloadTask>("/api/downloads", { method: "POST", body: JSON.stringify(payload) }),
   cancelDownload: (id: string) => req<DownloadTask>(`/api/downloads/${id}/cancel`, { method: "POST" }),
   retryDownload: (id: string) => req<DownloadTask>(`/api/downloads/${id}/retry`, { method: "POST" }),
   deleteDownload: (id: string) => req<{ deleted: boolean }>(`/api/downloads/${id}`, { method: "DELETE" }),
   gatewayLogs: () => req<{ entries: GatewayLogEntry[] }>("/api/gateway/logs"),
+  gatewayLive: () => req<GatewayLivePayload>("/api/gateway/live"),
+  gatewayKeys: () => req<{ primary_key: string; keys: GatewayApiKeyItem[] }>("/api/gateway/keys"),
+  createGatewayKey: (name: string) =>
+    req<{ ok: boolean; key: GatewayApiKeyItem; keys: GatewayApiKeyItem[] }>("/api/gateway/keys", {
+      method: "POST",
+      body: JSON.stringify({ name }),
+    }),
+  deleteGatewayKey: (id: string) =>
+    req<{ ok: boolean; keys: GatewayApiKeyItem[] }>(`/api/gateway/keys/${encodeURIComponent(id)}`, { method: "DELETE" }),
   finetuneStatus: () => req<FinetuneStatus>("/api/finetune/status"),
   finetuneInstall: () => req<{ ok: boolean; already_running?: boolean; status: FinetuneStatus }>("/api/finetune/install", { method: "POST" }),
   finetuneStart: (port = 7860) => req<FinetuneStatus>("/api/finetune/start", { method: "POST", body: JSON.stringify({ port }) }),

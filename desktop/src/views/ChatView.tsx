@@ -173,7 +173,10 @@ export const ChatView: React.FC<Props> = ({ runtime, edition, apiKey, onOpenLoad
     let tokenCount = 0;
 
     try {
-      const headers: Record<string, string> = { "Content-Type": "application/json" };
+      const headers: Record<string, string> = {
+        "Content-Type": "application/json",
+        "x-cosmic-client": "workbench",
+      };
       if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
       const res = await fetch(`${getApiBase()}/v1/chat/completions`, {
         method: "POST",
@@ -381,7 +384,37 @@ export const ChatView: React.FC<Props> = ({ runtime, edition, apiKey, onOpenLoad
                 </p>
               </div>
 
-              {runtime?.status !== "ready" && (
+              {runtime?.status === "loading" ? (
+                <div
+                  className="glass-card chat-hero-anim"
+                  style={{ width: "100%", maxWidth: 560, padding: "16px 20px", display: "flex", flexDirection: "column", gap: 10 }}
+                >
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10 }}>
+                    <span style={{ fontWeight: 800, fontSize: 14, color: "var(--ink)" }}>
+                      正在加载 {runtime.model?.name || "模型"}…
+                    </span>
+                    <span style={{ fontFamily: "var(--font-mono)", fontWeight: 800, color: "var(--cyan-500)" }}>
+                      {runtime.load_progress_pct ?? 10}%
+                    </span>
+                  </div>
+                  <div className="progress-track" style={{ height: 8 }}>
+                    <div
+                      className="progress-fill"
+                      style={{
+                        width: `${Math.max(8, Math.min(100, runtime.load_progress_pct ?? 10))}%`,
+                        background: "linear-gradient(90deg, #0ea5e9, #6366f1)",
+                        transition: "width 0.35s ease",
+                      }}
+                    />
+                  </div>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 12, color: "var(--ink-secondary)" }}>
+                    <span>{runtime.load_stage || "正在分配显存与内存分层…"}</span>
+                    <button type="button" className="btn btn-sm" onClick={onOpenLoadModal}>
+                      查看详情
+                    </button>
+                  </div>
+                </div>
+              ) : runtime?.status !== "ready" && (
                 <div className="chat-hero-anim">
                   <button type="button" className="btn btn-primary btn-lg" onClick={onOpenLoadModal}>
                     🚀 选择要加载的模型
@@ -406,47 +439,76 @@ export const ChatView: React.FC<Props> = ({ runtime, edition, apiKey, onOpenLoad
               </div>
             </div>
           ) : (
-            activeSession.messages.map((m) => (
-              <div key={m.id} className={`chat-bubble ${m.role}`}>
-                {m.reasoning && (
-                  <details
-                    style={{
-                      marginBottom: 10,
-                      padding: "8px 12px",
-                      borderRadius: 12,
-                      background: "rgba(14,165,233,0.06)",
-                      border: "1px solid rgba(14,165,233,0.16)",
-                      fontSize: 12.5,
-                      color: "var(--ink-secondary)",
-                    }}
-                  >
-                    <summary style={{ cursor: "pointer", fontWeight: 700, color: "var(--cyan-600)" }}>💭 思考过程</summary>
-                    <div style={{ marginTop: 6, whiteSpace: "pre-wrap" }}>{m.reasoning}</div>
-                  </details>
-                )}
-                <div>{m.content || (streaming && m.role === "assistant" ? "▍" : "")}</div>
-                {m.role === "assistant" && (m.tps || m.ttftMs) && (
-                  <div
-                    style={{
-                      marginTop: 10,
-                      paddingTop: 8,
-                      borderTop: "1px solid var(--line)",
-                      display: "flex",
-                      flexWrap: "wrap",
-                      gap: 10,
-                      fontSize: 11,
-                      fontFamily: "var(--font-mono)",
-                      color: "var(--ink-muted)",
-                    }}
-                  >
-                    {m.engine && <span className="tag cyan" style={{ height: 20, fontSize: 10.5 }}>{m.engine}</span>}
-                    {m.tps && <span>⚡ {m.tps} tok/s</span>}
-                    {m.ttftMs && <span>⏱ 首字 {m.ttftMs} ms</span>}
-                    {m.tokens && <span>📦 {m.tokens} tokens</span>}
+            activeSession.messages.map((m, idx) => {
+              const isActiveStream = streaming && m.role === "assistant" && idx === activeSession.messages.length - 1;
+              return (
+                <div key={m.id} className={`chat-bubble ${m.role}`}>
+                  {m.reasoning && (
+                    <details
+                      open={isActiveStream && !m.content}
+                      style={{
+                        marginBottom: 10,
+                        padding: "9px 13px",
+                        borderRadius: 12,
+                        background: "rgba(14,165,233,0.07)",
+                        border: "1px solid rgba(14,165,233,0.2)",
+                        fontSize: 12.5,
+                        color: "var(--ink-secondary)",
+                      }}
+                    >
+                      <summary style={{ cursor: "pointer", fontWeight: 700, color: "var(--cyan-500)", display: "flex", alignItems: "center", gap: 8 }}>
+                        <span>{isActiveStream && !m.content ? "💭 正在深度思考中…" : "💭 思考过程"}</span>
+                        {isActiveStream && !m.content && m.tps && (
+                          <span style={{ fontFamily: "var(--font-mono)", fontSize: 11, color: "var(--ink-muted)" }}>
+                            ⚡ {m.tps} tok/s · {m.tokens || 0} tokens
+                          </span>
+                        )}
+                      </summary>
+                      <div style={{ marginTop: 6, whiteSpace: "pre-wrap", lineHeight: 1.55 }}>{m.reasoning}</div>
+                    </details>
+                  )}
+                  <div style={{ whiteSpace: "pre-wrap", lineHeight: 1.65 }}>
+                    {m.content ||
+                      (isActiveStream
+                        ? m.reasoning
+                          ? "（思考完成即将输出正文，可随时点击下方红色「停止生成」中断）"
+                          : "⏳ 正在首字预填充（Prefill）… ▍"
+                        : "")}
                   </div>
-                )}
-              </div>
-            ))
+                  {m.role === "assistant" && (m.tps || m.ttftMs || isActiveStream) && (
+                    <div
+                      style={{
+                        marginTop: 10,
+                        paddingTop: 8,
+                        borderTop: "1px solid var(--line)",
+                        display: "flex",
+                        flexWrap: "wrap",
+                        alignItems: "center",
+                        gap: 10,
+                        fontSize: 11,
+                        fontFamily: "var(--font-mono)",
+                        color: "var(--ink-muted)",
+                      }}
+                    >
+                      {m.engine && <span className="tag cyan" style={{ height: 20, fontSize: 10.5 }}>{m.engine}</span>}
+                      {m.tps ? <span>⚡ {m.tps} tok/s</span> : isActiveStream ? <span>⏳ 等待首字…</span> : null}
+                      {m.ttftMs && <span>⏱ 首字 {m.ttftMs} ms</span>}
+                      {m.tokens && <span>📦 {m.tokens} tokens</span>}
+                      {isActiveStream && (
+                        <button
+                          type="button"
+                          className="btn btn-danger btn-sm"
+                          style={{ marginLeft: "auto", height: 24, padding: "0 10px", fontSize: 11 }}
+                          onClick={() => abortRef.current?.abort()}
+                        >
+                          <IconStop size={10} /> 立即停止
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })
           )}
           <div ref={listEndRef} />
         </div>
@@ -510,11 +572,46 @@ export const ChatView: React.FC<Props> = ({ runtime, edition, apiKey, onOpenLoad
                   <IconLock size={11} />
                   {runtime.engine_label || formatEngineLabel(runtime.engine_id)}
                 </span>
+                {runtime.context_length && (
+                  <span className="tag">{Math.round(runtime.context_length / 1024)}K 上下文</span>
+                )}
               </div>
+              {runtime.plan_summary && (
+                <div style={{ fontSize: 11, color: "var(--ink-muted)", marginTop: 8, lineHeight: 1.45 }}>
+                  {runtime.plan_summary}
+                </div>
+              )}
               <button type="button" className="btn btn-danger btn-sm" style={{ width: "100%", marginTop: 10 }} onClick={onEject}>
                 <IconStop size={12} /> 卸载模型解锁模式
               </button>
             </>
+          ) : runtime?.status === "loading" ? (
+            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+              <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12.5, fontWeight: 700 }}>
+                <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                  {runtime.model?.name || "正在加载…"}
+                </span>
+                <span style={{ fontFamily: "var(--font-mono)", color: "var(--cyan-500)" }}>
+                  {runtime.load_progress_pct ?? 10}%
+                </span>
+              </div>
+              <div className="progress-track" style={{ height: 6 }}>
+                <div
+                  className="progress-fill"
+                  style={{
+                    width: `${Math.max(8, Math.min(100, runtime.load_progress_pct ?? 10))}%`,
+                    background: "linear-gradient(90deg, #0ea5e9, #6366f1)",
+                    transition: "width 0.35s ease",
+                  }}
+                />
+              </div>
+              <div style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
+                {runtime.load_stage || "正在加载模型权重…"}
+              </div>
+              <button type="button" className="btn btn-sm" style={{ width: "100%" }} onClick={onOpenLoadModal}>
+                查看加载进度与日志
+              </button>
+            </div>
           ) : (
             <>
               <div style={{ fontSize: 13, fontWeight: 600, color: "var(--ink-secondary)" }}>尚未加载模型</div>

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import base64
 import collections
 import hashlib
@@ -29,7 +30,7 @@ from . import __version__
 from .calculator import estimate_hardware_performance
 from .config import ConfigStore
 from .downloads import DownloadManager, open_url_resilient
-from .engines.adapters import detect_all_engines, engine_display_name, get_performance_modes, resolve_edition
+from .engines.adapters import detect_all_engines, engine_display_name, get_performance_modes, preview_load_plan, resolve_edition
 from .finetune import LlamaFactoryManager
 from .hardware import get_hardware_snapshot
 from .hub import (
@@ -71,6 +72,20 @@ class LoadRequest(BaseModel):
     context_length: int | None = None
     kv_cache: str | None = None
     speculative: bool | None = None
+    engine_config: dict[str, Any] | None = None
+
+
+class PlanPreviewRequest(BaseModel):
+    model_id: str
+    mode: str = "balanced"
+    engine: str | None = "auto"
+    context_length: int | None = None
+    kv_cache: str | None = None
+    engine_config: dict[str, Any] | None = None
+
+
+class ApiKeyCreateRequest(BaseModel):
+    name: str = ""
 
 
 class DownloadStartRequest(BaseModel):
@@ -81,6 +96,7 @@ class DownloadStartRequest(BaseModel):
     total_bytes: int = 0
     expected_sha256: str = ""
     dest_dir: str | None = None
+    avatar_url: str = ""
 
 
 class TurboQuantCalcRequest(BaseModel):
@@ -131,6 +147,7 @@ class QuickDownloadRequest(BaseModel):
     source: str = "modelscope"
     repo_id: str
     preferred_file: str = ""
+    avatar_url: str = ""
 
 
 class EngineInstallRequest(BaseModel):
@@ -212,24 +229,98 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
     downloads = DownloadManager(store.data_dir)
     tunnel = CosmicTunnelManager(lambda: store.config, store.update, on_registered=_auto_sync_cloud_channel)
     finetune = LlamaFactoryManager(store.data_dir)
-    gateway_logs: collections.deque[dict[str, Any]] = collections.deque(maxlen=100)
+    gateway_logs: collections.deque[dict[str, Any]] = collections.deque(maxlen=120)
+    _tasks_lock = threading.Lock()
+    active_tasks: dict[str, dict[str, Any]] = {}
 
     # Pooled loopback httpx client (avoids per-request Windows SSL cert store allocation & C-heap RSS creep)
     _loop_http: dict[int, httpx.AsyncClient] = {}
 
     def _get_local_http() -> httpx.AsyncClient:
-        import asyncio
         lid = id(asyncio.get_running_loop())
         cli = _loop_http.get(lid)
         if cli is None or cli.is_closed:
             cli = httpx.AsyncClient(
-                timeout=300.0,
+                timeout=httpx.Timeout(connect=15.0, read=600.0, write=60.0, pool=30.0),
                 verify=False,
                 follow_redirects=False,
                 limits=httpx.Limits(max_connections=64, max_keepalive_connections=16),
             )
             _loop_http[lid] = cli
         return cli
+
+    def _detect_call_source(request: Request) -> str:
+        if request.headers.get("x-cosmic-client") == "workbench":
+            return "本地对话"
+        if request.headers.get("x-cosmic-request-source") == "tunnel" or request.headers.get("x-cosmic-tunnel-prefix"):
+            ua = (request.headers.get("user-agent") or "").lower()
+            if "node" in ua or "undici" in ua or "cosmic" in ua or "openai" in ua:
+                return "公网穿透 · Cosmic Bot"
+            return "公网穿透 API"
+        host = request.client.host if request.client else ""
+        if host in ("127.0.0.1", "::1"):
+            return "本机 API"
+        return f"局域网 ({host})" if host else "外部 API"
+
+    def _task_start(task_id: str, source: str, path: str, model_id: str, engine_label: str, stream: bool, msg_count: int) -> None:
+        now = time.time()
+        with _tasks_lock:
+            active_tasks[task_id] = {
+                "id": task_id,
+                "source": source,
+                "path": path,
+                "model": model_id,
+                "engine": engine_label,
+                "stream": stream,
+                "messages": msg_count,
+                "status": "prefill",
+                "started_at": now,
+                "first_token_at": None,
+                "ttft_ms": None,
+                "tokens": 0,
+                "tps": 0.0,
+                "error": "",
+            }
+
+    def _task_tick(task_id: str, tokens_delta: int = 0, first_token: bool = False) -> None:
+        now = time.time()
+        with _tasks_lock:
+            t = active_tasks.get(task_id)
+            if not t:
+                return
+            if first_token and t["first_token_at"] is None:
+                t["first_token_at"] = now
+                t["ttft_ms"] = round((now - t["started_at"]) * 1000.0, 1)
+                t["status"] = "generating"
+            if tokens_delta > 0:
+                t["tokens"] = int(t["tokens"]) + tokens_delta
+                gen_s = max(0.05, now - (t["first_token_at"] or t["started_at"]))
+                t["tps"] = round(t["tokens"] / gen_s, 1)
+
+    def _task_finish(task_id: str, status_code: int, latency_ms: float, ttft_ms: float | None = None, tokens: int = 0, tps: float = 0.0, error: str = "") -> None:
+        with _tasks_lock:
+            t = active_tasks.pop(task_id, None)
+        if t:
+            final_tokens = tokens or int(t.get("tokens") or 0)
+            final_ttft = ttft_ms if ttft_ms is not None else t.get("ttft_ms")
+            if not tps and final_tokens > 0 and latency_ms > 50:
+                gen_ms = max(50.0, latency_ms - float(final_ttft or 0.0))
+                tps = round(final_tokens / (gen_ms / 1000.0), 1)
+            gateway_logs.appendleft({
+                "id": task_id,
+                "ts": time.time(),
+                "source": t.get("source") or "API",
+                "path": t.get("path") or "/v1/chat/completions",
+                "engine": t.get("engine") or "",
+                "model": t.get("model") or "",
+                "status": status_code,
+                "latency_ms": round(latency_ms, 1),
+                "ttft_ms": round(float(final_ttft), 1) if final_ttft is not None else None,
+                "completion_tokens": final_tokens,
+                "tps": round(float(tps), 1) if tps else 0.0,
+                "stream": bool(t.get("stream")),
+                "error": (error or "")[:240],
+            })
 
     if store.config.tunnel_enabled:
         try:
@@ -313,7 +404,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             return await call_next(request)
         path = request.url.path or "/"
         is_api = path.startswith("/api/")
-        is_v1 = path.startswith("/v1/")
+        is_v1 = path.startswith("/v1/") or path == "/props"
         is_ft_ui = path == "/finetune-ui" or path.startswith("/finetune-ui/")
         if is_api or is_v1 or is_ft_ui:
             is_auth_exempt = (
@@ -343,9 +434,21 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
     def _hw(force: bool = False) -> dict[str, Any]:
         return get_hardware_snapshot(extra_paths=store.config.model_dirs + [store.config.download_dir], force=force)
 
+    def _all_valid_api_keys() -> set[str]:
+        keys: set[str] = set()
+        primary = (store.config.api_key or "").strip()
+        if primary:
+            keys.add(primary)
+        for item in (store.config.api_keys or []):
+            if isinstance(item, dict):
+                k = str(item.get("key") or "").strip()
+                if k:
+                    keys.add(k)
+        return keys
+
     def _require_api_key(request: Request) -> None:
-        key = (store.config.api_key or "").strip()
-        if not key:
+        valid_keys = _all_valid_api_keys()
+        if not valid_keys:
             return
         # Allow local loopback without key if not proxied through remote tunnel
         is_tunneled = bool(request.headers.get("x-cosmic-tunnel-prefix"))
@@ -355,8 +458,9 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
         if is_tunneled and _is_remote_unlocked(request):
             return
         auth = request.headers.get("authorization") or ""
-        xkey = request.headers.get("x-api-key") or ""
-        if auth == f"Bearer {key}" or xkey == key:
+        bearer = auth[7:].strip() if auth.startswith("Bearer ") else ""
+        xkey = (request.headers.get("x-api-key") or "").strip()
+        if (bearer and bearer in valid_keys) or (xkey and xkey in valid_keys):
             return
         raise HTTPException(status_code=401, detail="Invalid or missing CosmicVLLM API key")
 
@@ -1024,14 +1128,14 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
     @app.get("/api/library")
     def api_library():
         hw = _hw()
-        items = scan_library(store.config.model_dirs, hw)
+        items = scan_library(store.config.model_dirs, hw, downloads.list_tasks())
         clean_dirs = [d for d in store.config.model_dirs if "freetoken" not in d.lower() and "strata" not in d.lower()]
         return {"models": items, "model_dirs": clean_dirs or [store.config.download_dir], "count": len(items)}
 
     @app.delete("/api/library/{model_id}")
     def api_delete_model(model_id: str):
         hw = _hw()
-        items = scan_library(store.config.model_dirs, hw)
+        items = scan_library(store.config.model_dirs, hw, downloads.list_tasks())
         target = next((m for m in items if m["id"] == model_id), None)
         if not target:
             raise HTTPException(status_code=404, detail="Model not found")
@@ -1059,7 +1163,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             os.remove(p)
         return {"deleted": True, "id": model_id}
 
-    # ---------------- Runtime Load / Eject / Logs ----------------
+    # ---------------- Runtime Load / Plan / Eject / Logs ----------------
 
     @app.get("/api/runtime/status")
     def api_runtime_status():
@@ -1069,15 +1173,39 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
     def api_runtime_logs(tail: int = 120):
         return {"lines": supervisor.logs(tail=tail)}
 
+    @app.post("/api/runtime/plan")
+    def api_runtime_plan(req: PlanPreviewRequest):
+        hw = _hw()
+        items = scan_library(store.config.model_dirs, hw, downloads.list_tasks())
+        target = next((m for m in items if m["id"] == req.model_id), None)
+        if not target:
+            raise HTTPException(status_code=404, detail=f"Model {req.model_id} not found in library")
+        return preview_load_plan(
+            model=target,
+            cfg=store.config,
+            hw=hw,
+            mode=req.mode,
+            engine_override=req.engine,
+            context_length=req.context_length,
+            kv_cache=req.kv_cache,
+            engine_config=req.engine_config,
+        )
+
     @app.post("/api/runtime/load")
     def api_runtime_load(req: LoadRequest):
-        hw = _hw()
-        items = scan_library(store.config.model_dirs, hw)
+        hw = _hw(force=True)
+        items = scan_library(store.config.model_dirs, hw, downloads.list_tasks())
         target = next((m for m in items if m["id"] == req.model_id), None)
         if not target:
             raise HTTPException(status_code=404, detail=f"Model {req.model_id} not found in library")
         target = dict(target)
+        gpus = hw.get("gpus") or []
+        ram = hw.get("ram") or {}
         target["host_vram_gib"] = hw.get("total_vram_gib") or 0.0
+        target["host_free_vram_gib"] = round(sum(float(g.get("vram_free_mib") or 0.0) for g in gpus) / 1024.0, 2)
+        target["host_free_ram_gib"] = float(ram.get("available_gib") or 0.0)
+        target["host_total_ram_gib"] = float(ram.get("total_gib") or 0.0)
+        target["host_cpu_threads"] = int(hw.get("cpu_threads") or os.cpu_count() or 8)
         try:
             res = supervisor.load(
                 model=target,
@@ -1086,6 +1214,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
                 context_length=req.context_length,
                 kv_cache=req.kv_cache,
                 speculative=req.speculative,
+                engine_config=req.engine_config,
             )
             acc = store.config.cosmic_account or {}
             if acc.get("logged_in") and acc.get("channel_bound"):
@@ -1161,7 +1290,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
                 req = urllib.request.Request(
                     cand,
                     headers={
-                        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) CosmicVLLM/2.4.0",
+                        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) CosmicVLLM/2.5.0",
                         "Accept": "image/avif,image/webp,image/png,image/jpeg,image/svg+xml,*/*",
                     },
                 )
@@ -1225,6 +1354,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
                         dest_dir=store.config.download_dir,
                         total_bytes=int(f.get("size_bytes") or 0),
                         expected_sha256=str(f.get("sha256") or ""),
+                        avatar_url=str(req.avatar_url or listed.get("avatar_url") or ""),
                     )
                 )
             return {
@@ -1270,6 +1400,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             dest_dir=dest,
             total_bytes=req.total_bytes,
             expected_sha256=req.expected_sha256,
+            avatar_url=req.avatar_url,
         )
 
     @app.post("/api/downloads/{task_id}/cancel")
@@ -1294,7 +1425,78 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
     def api_gateway_logs():
         return {"entries": list(gateway_logs)}
 
+    @app.get("/api/gateway/live")
+    def api_gateway_live():
+        now = time.time()
+        with _tasks_lock:
+            inflight = []
+            for t in active_tasks.values():
+                item = dict(t)
+                item["elapsed_ms"] = round((now - float(t["started_at"])) * 1000.0, 1)
+                inflight.append(item)
+        inflight.sort(key=lambda x: x["started_at"], reverse=True)
+        recent = list(gateway_logs)[:40]
+        tps_vals = [float(x.get("tps") or 0.0) for x in recent if float(x.get("tps") or 0.0) > 0]
+        err_count = sum(1 for x in recent if int(x.get("status") or 200) >= 400)
+        hw = _hw()
+        return {
+            "active_tasks": inflight,
+            "recent_logs": recent,
+            "stats": {
+                "active_count": len(inflight),
+                "total_requests": len(gateway_logs),
+                "avg_tps": round(sum(tps_vals) / len(tps_vals), 1) if tps_vals else 0.0,
+                "error_count": err_count,
+            },
+            "runtime": supervisor.status(),
+            "hardware": {
+                "gpus": hw.get("gpus") or [],
+                "ram": hw.get("ram") or {},
+                "total_vram_gib": hw.get("total_vram_gib") or 0.0,
+            },
+        }
+
+    @app.get("/api/gateway/keys")
+    def api_gateway_list_keys():
+        primary = tunnel.ensure_api_key()
+        extras = [k for k in (store.config.api_keys or []) if isinstance(k, dict) and k.get("key")]
+        return {
+            "primary_key": primary,
+            "keys": extras,
+        }
+
+    @app.post("/api/gateway/keys")
+    def api_gateway_create_key(req: ApiKeyCreateRequest):
+        name = (req.name or "").strip()[:40] or f"API 密钥 #{len(store.config.api_keys or []) + 1}"
+        entry = {
+            "id": uuid.uuid4().hex[:10],
+            "name": name,
+            "key": "sk-cvllm-" + secrets.token_hex(12),
+            "created_at": time.time(),
+        }
+        cur = [k for k in (store.config.api_keys or []) if isinstance(k, dict)]
+        cur.insert(0, entry)
+        store.update({"api_keys": cur[:32]})
+        return {"ok": True, "key": entry, "keys": cur[:32]}
+
+    @app.delete("/api/gateway/keys/{key_id}")
+    def api_gateway_delete_key(key_id: str):
+        cur = [k for k in (store.config.api_keys or []) if isinstance(k, dict) and str(k.get("id")) != key_id]
+        store.update({"api_keys": cur})
+        return {"ok": True, "keys": cur}
+
     # ---------------- Unified OpenAI & Anthropic Gateway ----------------
+
+    @app.get("/props")
+    def llama_props(request: Request):
+        _require_api_key(request)
+        st = supervisor.status()
+        ctx = int(st.get("context_length") or store.config.context_length or 32768)
+        return {
+            "default_generation_settings": {"n_ctx": ctx},
+            "model_alias": st.get("served_model_id") or "",
+            "total_slots": int((st.get("options") or {}).get("parallel_slots") or 1),
+        }
 
     @app.get("/v1/models")
     def v1_models(request: Request):
@@ -1302,11 +1504,15 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
         st = supervisor.status()
         data = []
         if st["status"] == "ready" and st.get("served_model_id"):
+            ctx = int(st.get("context_length") or store.config.context_length or 32768)
             data.append({
                 "id": st["served_model_id"],
                 "object": "model",
                 "created": int(st.get("ready_at") or time.time()),
                 "owned_by": f"cosmicvllm:{st['engine_id']}",
+                "context_length": ctx,
+                "max_model_len": ctx,
+                "context_window": ctx,
             })
         return {"object": "list", "data": data}
 
@@ -1322,6 +1528,10 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
         stream = bool(body.get("stream"))
         url = f"{st['backend_url']}/v1/chat/completions"
         eng_label = engine_display_name(st["engine_id"])
+        source_label = _detect_call_source(request)
+        task_id = uuid.uuid4().hex[:8]
+        msg_count = len(body.get("messages") or []) if isinstance(body.get("messages"), list) else 0
+        _task_start(task_id, source_label, "/v1/chat/completions", st["served_model_id"], eng_label, stream, msg_count)
         t0 = time.perf_counter()
 
         if not stream:
@@ -1330,17 +1540,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
                 r = await client.post(url, json=body)
             except httpx.HTTPError as e:
                 dt_ms = round((time.perf_counter() - t0) * 1000, 1)
-                gateway_logs.appendleft({
-                    "id": uuid.uuid4().hex[:8],
-                    "ts": time.time(),
-                    "path": "/v1/chat/completions",
-                    "engine": eng_label,
-                    "model": st["served_model_id"],
-                    "status": 502,
-                    "latency_ms": dt_ms,
-                    "completion_tokens": 0,
-                    "stream": False,
-                })
+                _task_finish(task_id, 502, dt_ms, error=str(e))
                 return JSONResponse(
                     status_code=502,
                     content={"error": {"message": f"推理核心连接中断或未响应: {e}", "type": "backend_error"}},
@@ -1360,47 +1560,102 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
                 if "\\" in rm or "/" in rm or rm.lower().endswith(".gguf"):
                     resp_json["model"] = st["served_model_id"]
             usage = resp_json.get("usage") or {} if isinstance(resp_json, dict) else {}
-            gateway_logs.appendleft({
-                "id": uuid.uuid4().hex[:8],
-                "ts": time.time(),
-                "path": "/v1/chat/completions",
-                "engine": eng_label,
-                "model": st["served_model_id"],
-                "status": r.status_code,
-                "latency_ms": dt_ms,
-                "completion_tokens": usage.get("completion_tokens", 0),
-                "stream": False,
-            })
+            tim = resp_json.get("timings") or {} if isinstance(resp_json, dict) else {}
+            err_msg = ""
+            if r.status_code >= 400 and isinstance(resp_json, dict):
+                err_obj = resp_json.get("error")
+                err_msg = err_obj.get("message", str(err_obj)) if isinstance(err_obj, dict) else str(err_obj or f"HTTP {r.status_code}")
+            _task_finish(
+                task_id,
+                r.status_code,
+                dt_ms,
+                tokens=int(usage.get("completion_tokens") or 0),
+                tps=float(tim.get("predicted_per_second") or 0.0),
+                error=err_msg,
+            )
             return JSONResponse(status_code=r.status_code if r.status_code >= 400 or isinstance(resp_json, dict) and "error" not in resp_json else 502, content=resp_json)
 
+        # Streaming: open upstream BEFORE returning StreamingResponse so HTTP 400/500 errors propagate cleanly!
+        client = _get_local_http()
+        try:
+            req_out = client.build_request("POST", url, json=body)
+            upstream_resp = await client.send(req_out, stream=True)
+        except httpx.HTTPError as e:
+            dt_ms = round((time.perf_counter() - t0) * 1000, 1)
+            _task_finish(task_id, 502, dt_ms, error=str(e))
+            return JSONResponse(
+                status_code=502,
+                content={"error": {"message": f"推理核心连接中断或未响应: {e}", "type": "backend_error"}},
+            )
+
+        if upstream_resp.status_code >= 400:
+            raw_err = await upstream_resp.aread()
+            await upstream_resp.aclose()
+            dt_ms = round((time.perf_counter() - t0) * 1000, 1)
+            try:
+                err_json = json.loads(raw_err.decode("utf-8", errors="replace"))
+            except Exception:
+                err_json = {"error": {"message": raw_err.decode("utf-8", errors="replace")[:400], "type": "backend_error"}}
+            err_msg = ""
+            if isinstance(err_json, dict):
+                eo = err_json.get("error")
+                err_msg = eo.get("message", str(eo)) if isinstance(eo, dict) else str(eo or f"HTTP {upstream_resp.status_code}")
+            _task_finish(task_id, upstream_resp.status_code, dt_ms, error=err_msg)
+            return JSONResponse(status_code=upstream_resp.status_code, content=err_json)
+
         async def event_stream():
-            chunks_seen = 0
             first_t = None
-            status_code = 200
-            client = _get_local_http()
-            async with client.stream("POST", url, json=body) as r:
-                status_code = r.status_code
-                async for chunk in r.aiter_bytes():
+            status_code = upstream_resp.status_code
+            tok_count = 0
+            err_text = ""
+            try:
+                aiter = upstream_resp.aiter_bytes().__aiter__()
+                while True:
+                    try:
+                        chunk = await asyncio.wait_for(aiter.__anext__(), timeout=12.0)
+                    except asyncio.TimeoutError:
+                        # Emit standard SSE comment keepalive during heavy prompt prefill or deep thinking
+                        yield b": keepalive\n\n"
+                        continue
+                    except StopAsyncIteration:
+                        break
+                    if not chunk:
+                        continue
                     if first_t is None:
                         first_t = time.perf_counter()
-                    chunks_seen += 1
+                        _task_tick(task_id, tokens_delta=0, first_token=True)
+                    # Estimate streamed tokens from SSE data lines (1 data: chunk ≈ 1 token in llama.cpp/vLLM)
+                    n_events = chunk.count(b"\ndata: {") + (1 if chunk.startswith(b"data: {") else 0)
+                    if n_events > 0:
+                        tok_count += n_events
+                        _task_tick(task_id, tokens_delta=n_events)
                     yield chunk
-            dt_ms = round((time.perf_counter() - t0) * 1000, 1)
-            ttft_ms = round((first_t - t0) * 1000, 1) if first_t else dt_ms
-            gateway_logs.appendleft({
-                "id": uuid.uuid4().hex[:8],
-                "ts": time.time(),
-                "path": "/v1/chat/completions",
-                "engine": eng_label,
-                "model": st["served_model_id"],
-                "status": status_code,
-                "latency_ms": dt_ms,
-                "ttft_ms": ttft_ms,
-                "chunks": chunks_seen,
-                "stream": True,
-            })
+            except asyncio.CancelledError:
+                status_code = 499
+                err_text = "客户端主动取消生成"
+                raise
+            except (httpx.HTTPError, Exception) as e:
+                status_code = 502
+                err_text = str(e) or type(e).__name__
+                err_payload = json.dumps(
+                    {"error": {"message": f"推理流中断: {err_text}", "type": "stream_error"}},
+                    ensure_ascii=False,
+                )
+                yield f"data: {err_payload}\n\ndata: [DONE]\n\n".encode("utf-8")
+            finally:
+                try:
+                    await upstream_resp.aclose()
+                except Exception:
+                    pass
+                dt_ms = round((time.perf_counter() - t0) * 1000, 1)
+                ttft_ms = round((first_t - t0) * 1000, 1) if first_t else None
+                _task_finish(task_id, status_code, dt_ms, ttft_ms=ttft_ms, tokens=tok_count, error=err_text)
 
-        return StreamingResponse(event_stream(), media_type="text/event-stream")
+        return StreamingResponse(
+            event_stream(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
 
     @app.post("/v1/messages")
     async def v1_anthropic_messages(request: Request):
@@ -1411,35 +1666,68 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
 
         body = await request.json()
         eng_label = engine_display_name(st["engine_id"])
+        source_label = _detect_call_source(request)
+        task_id = uuid.uuid4().hex[:8]
+        want_stream = bool(body.get("stream"))
+        msg_count = len(body.get("messages") or []) if isinstance(body.get("messages"), list) else 0
+        _task_start(task_id, source_label, "/v1/messages", st["served_model_id"], eng_label, want_stream, msg_count)
         t0 = time.perf_counter()
 
         if st.get("supports_anthropic_native"):
             body["model"] = st["served_model_id"]
             url = f"{st['backend_url']}/v1/messages"
-            if body.get("stream"):
-                async def passthrough():
-                    client = _get_local_http()
-                    async with client.stream("POST", url, json=body) as r:
-                        async for chunk in r.aiter_bytes():
-                            yield chunk
-                return StreamingResponse(passthrough(), media_type="text/event-stream")
             client = _get_local_http()
-            r = await client.post(url, json=body)
+            if want_stream:
+                try:
+                    req_out = client.build_request("POST", url, json=body)
+                    upstream_resp = await client.send(req_out, stream=True)
+                except httpx.HTTPError as e:
+                    _task_finish(task_id, 502, (time.perf_counter() - t0) * 1000, error=str(e))
+                    return JSONResponse(status_code=502, content={"error": {"type": "backend_error", "message": str(e)}})
+                if upstream_resp.status_code >= 400:
+                    raw_err = await upstream_resp.aread()
+                    await upstream_resp.aclose()
+                    _task_finish(task_id, upstream_resp.status_code, (time.perf_counter() - t0) * 1000, error=raw_err.decode("utf-8", "replace")[:200])
+                    return Response(content=raw_err, status_code=upstream_resp.status_code, media_type="application/json")
+
+                async def passthrough():
+                    first_t = None
+                    toks = 0
+                    st_code = upstream_resp.status_code
+                    err_t = ""
+                    try:
+                        async for chunk in upstream_resp.aiter_bytes():
+                            if chunk:
+                                if first_t is None:
+                                    first_t = time.perf_counter()
+                                    _task_tick(task_id, first_token=True)
+                                n_ev = chunk.count(b"content_block_delta")
+                                if n_ev:
+                                    toks += n_ev
+                                    _task_tick(task_id, tokens_delta=n_ev)
+                                yield chunk
+                    except (httpx.HTTPError, Exception) as e:
+                        st_code = 502
+                        err_t = str(e)
+                    finally:
+                        try:
+                            await upstream_resp.aclose()
+                        except Exception:
+                            pass
+                        _task_finish(task_id, st_code, (time.perf_counter() - t0) * 1000, ttft_ms=((first_t - t0) * 1000 if first_t else None), tokens=toks, error=err_t)
+
+                return StreamingResponse(passthrough(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+            try:
+                r = await client.post(url, json=body)
+            except httpx.HTTPError as e:
+                _task_finish(task_id, 502, (time.perf_counter() - t0) * 1000, error=str(e))
+                return JSONResponse(status_code=502, content={"error": {"type": "backend_error", "message": str(e)}})
             dt_ms = round((time.perf_counter() - t0) * 1000, 1)
             try:
                 resp_json = r.json()
             except Exception:
                 resp_json = {"error": {"type": "backend_error", "message": (r.text or "")[:300]}}
-            gateway_logs.appendleft({
-                "id": uuid.uuid4().hex[:8],
-                "ts": time.time(),
-                "path": "/v1/messages",
-                "engine": eng_label,
-                "model": st["served_model_id"],
-                "status": r.status_code,
-                "latency_ms": dt_ms,
-                "stream": False,
-            })
+            _task_finish(task_id, r.status_code, dt_ms, error="" if r.status_code < 400 else str(resp_json)[:200])
             return JSONResponse(status_code=r.status_code, content=resp_json)
 
         oai_msgs: list[dict[str, Any]] = []
@@ -1462,27 +1750,24 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             "stream": False,
         }
         client = _get_local_http()
-        r = await client.post(f"{st['backend_url']}/v1/chat/completions", json=oai_payload)
+        try:
+            r = await client.post(f"{st['backend_url']}/v1/chat/completions", json=oai_payload)
+        except httpx.HTTPError as e:
+            _task_finish(task_id, 502, (time.perf_counter() - t0) * 1000, error=str(e))
+            raise HTTPException(status_code=502, detail=f"推理核心连接中断: {e}")
         try:
             oai = r.json()
         except Exception:
+            _task_finish(task_id, 502, (time.perf_counter() - t0) * 1000, error=(r.text or "")[:200])
             raise HTTPException(status_code=502, detail=f"推理核心返回非 JSON 响应 (HTTP {r.status_code}): {(r.text or '')[:240]}")
         if r.status_code >= 400:
-            raise HTTPException(status_code=r.status_code, detail=(oai.get("error") or {}).get("message") if isinstance(oai, dict) else str(oai))
+            detail_err = (oai.get("error") or {}).get("message") if isinstance(oai, dict) else str(oai)
+            _task_finish(task_id, r.status_code, (time.perf_counter() - t0) * 1000, error=str(detail_err))
+            raise HTTPException(status_code=r.status_code, detail=detail_err)
         text = (((oai.get("choices") or [{}])[0].get("message") or {}).get("content")) or ""
         usage = oai.get("usage") or {}
         dt_ms = round((time.perf_counter() - t0) * 1000, 1)
-        gateway_logs.appendleft({
-            "id": uuid.uuid4().hex[:8],
-            "ts": time.time(),
-            "path": "/v1/messages",
-            "engine": eng_label,
-            "model": st["served_model_id"],
-            "status": 200,
-            "latency_ms": dt_ms,
-            "completion_tokens": usage.get("completion_tokens", 0),
-            "stream": False,
-        })
+        _task_finish(task_id, 200, dt_ms, tokens=int(usage.get("completion_tokens") or 0))
         return {
             "id": f"msg_{uuid.uuid4().hex[:16]}",
             "type": "message",

@@ -254,7 +254,7 @@ export const CosmicLoginGate: React.FC<Props> = ({ edition, gateInfo, theme, onT
             <span className="brand-title" style={{ fontSize: "1.2rem" }}>
               <CosmicLogo size={22} />
               CosmicVLLM
-              <span className="brand-version">v2.4.0</span>
+              <span className="brand-version">v2.5.0</span>
             </span>
             <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
               <button

@@ -5,6 +5,7 @@ import { api, formatEngineLabel } from "./lib/api";
 import type {
   CosmicAccountStatus,
   DownloadTask,
+  EngineCustomConfig,
   EngineInfo,
   GateInfo,
   HardwareSnapshot,
@@ -212,6 +213,21 @@ export const App: React.FC = () => {
     return () => window.clearInterval(timer);
   }, [canAccessWorkspace, refreshStatic, refreshLive]);
 
+  // Fast 800ms runtime progress polling while a model is loading so the live progress bar moves smoothly
+  useEffect(() => {
+    if (!canAccessWorkspace || runtime?.status !== "loading") return;
+    const fast = window.setInterval(() => {
+      api.runtimeStatus().then((r) => {
+        setRuntime(r);
+        if (r.status === "ready") {
+          refreshStatic();
+          refreshLive();
+        }
+      }).catch(() => {});
+    }, 800);
+    return () => window.clearInterval(fast);
+  }, [canAccessWorkspace, runtime?.status, refreshStatic, refreshLive]);
+
   const handleLogout = async () => {
     try {
       if (isRemote) {
@@ -246,6 +262,7 @@ export const App: React.FC = () => {
     context_length: number;
     kv_cache: string;
     speculative: boolean;
+    engine_config?: EngineCustomConfig;
   }) => {
     setActiveMode(opts.mode);
     const next = await api.loadModel(opts);
@@ -309,7 +326,7 @@ export const App: React.FC = () => {
           type="button"
           className="rail-logo"
           onClick={() => setTab("chat")}
-          title={`CosmicVLLM v2.4.0 · ${edition === "linux" ? "Linux 独立版" : "Windows 独立版"}`}
+          title={`CosmicVLLM v2.5.0 · ${edition === "linux" ? "Linux 独立版" : "Windows 独立版"}`}
           style={{
             padding: 0,
             width: 44,
@@ -380,7 +397,7 @@ export const App: React.FC = () => {
               <CosmicLogo size={17} />
               CosmicVLLM
             </span>
-            <span className="brand-version">v2.4.0</span>
+            <span className="brand-version">v2.5.0</span>
             <span className="tag" style={{ height: 24, fontSize: 11 }}>
               {edition === "linux" ? "Linux" : "Windows"}
             </span>
@@ -391,16 +408,39 @@ export const App: React.FC = () => {
               type="button"
               className="model-pill"
               onClick={() => handleOpenLoadModal()}
-              title={isModelLoaded ? "模式已锁定，点击查看或卸载模型" : "选择要加载的本地模型与模式"}
+              title={isModelLoaded ? "模式已锁定，点击查看或卸载模型" : runtime?.status === "loading" ? (runtime.load_stage || "正在加载模型…") : "选择要加载的本地模型与模式"}
             >
               <span className={`status-dot ${runtime?.status || "idle"}`} />
               <span className="model-pill-name">
                 {isModelLoaded && runtime?.model
                   ? runtime.model.name
                   : runtime?.status === "loading"
-                    ? `正在加载 ${runtime.model?.name || "..."}`
+                    ? `加载中 ${runtime.load_progress_pct ?? 8}% · ${runtime.model?.name || "..."}`
                     : "选择要加载的模型"}
               </span>
+              {runtime?.status === "loading" && (
+                <span
+                  style={{
+                    width: 48,
+                    height: 6,
+                    borderRadius: 99,
+                    background: "rgba(56,189,248,0.18)",
+                    overflow: "hidden",
+                    display: "inline-block",
+                    flexShrink: 0,
+                  }}
+                >
+                  <span
+                    style={{
+                      display: "block",
+                      height: "100%",
+                      width: `${Math.max(6, Math.min(100, runtime.load_progress_pct ?? 10))}%`,
+                      background: "linear-gradient(90deg, #0ea5e9, #6366f1)",
+                      transition: "width 0.35s ease",
+                    }}
+                  />
+                </span>
+              )}
               {isModelLoaded && runtime?.engine_id && (
                 <span className="tag cyan" style={{ height: 22, fontSize: 11 }}>
                   <IconLock size={11} />
@@ -482,6 +522,8 @@ export const App: React.FC = () => {
                 tunnel={tunnel}
                 account={account}
                 models={models}
+                onOpenLoadModal={() => handleOpenLoadModal()}
+                onEject={handleEject}
                 onRefreshAll={() => {
                   checkAccountGate();
                   refreshLive();

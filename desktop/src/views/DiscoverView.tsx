@@ -52,7 +52,7 @@ export const DiscoverView: React.FC<Props> = ({ downloads, onRefreshDownloads })
   const [hasSearched, setHasSearched] = useState(false);
 
   // File picker modal state
-  const [selectedRepo, setSelectedRepo] = useState<{ source: HubSource; repoId: string; title: string } | null>(null);
+  const [selectedRepo, setSelectedRepo] = useState<{ source: HubSource; repoId: string; title: string; avatarUrl?: string } | null>(null);
   const [files, setFiles] = useState<HubFileItem[]>([]);
   const [filesLoading, setFilesLoading] = useState(false);
   const [filesErr, setFilesErr] = useState("");
@@ -132,11 +132,11 @@ export const DiscoverView: React.FC<Props> = ({ downloads, onRefreshDownloads })
     }
   };
 
-  const quickInstallModel = async (src: HubSource, repoId: string, preferredFile = "") => {
+  const quickInstallModel = async (src: HubSource, repoId: string, preferredFile = "", avatarUrl = "") => {
     setQuickBusyId(repoId);
     setQuickToast(null);
     try {
-      const res = await api.hubQuickDownload(src, repoId, preferredFile);
+      const res = await api.hubQuickDownload(src, repoId, preferredFile, avatarUrl);
       const names = (res.selected_files || []).map((f) => f.name).join(" / ");
       setQuickToast({
         ok: true,
@@ -153,8 +153,8 @@ export const DiscoverView: React.FC<Props> = ({ downloads, onRefreshDownloads })
     }
   };
 
-  const openRepoFiles = async (src: HubSource, repoId: string, title: string) => {
-    setSelectedRepo({ source: src, repoId, title });
+  const openRepoFiles = async (src: HubSource, repoId: string, title: string, avatarUrl = "") => {
+    setSelectedRepo({ source: src, repoId, title, avatarUrl });
     setFiles([]);
     setFilesErr("");
     setFilesLoading(true);
@@ -179,6 +179,7 @@ export const DiscoverView: React.FC<Props> = ({ downloads, onRefreshDownloads })
         url: file.download_url,
         total_bytes: file.size_bytes,
         expected_sha256: file.sha256 || "",
+        avatar_url: selectedRepo.avatarUrl || "",
       });
       onRefreshDownloads();
       closeFilesDialog();
@@ -477,7 +478,7 @@ export const DiscoverView: React.FC<Props> = ({ downloads, onRefreshDownloads })
                       className="btn btn-primary"
                       style={{ flex: 1 }}
                       disabled={quickBusyId === item.repo_id}
-                      onClick={() => quickInstallModel(item.source, item.repo_id)}
+                      onClick={() => quickInstallModel(item.source, item.repo_id, "", item.avatar_url || "")}
                     >
                       <IconBolt size={14} />
                       {quickBusyId === item.repo_id ? "匹配最佳量化中..." : "一键下载安装"}
@@ -486,7 +487,7 @@ export const DiscoverView: React.FC<Props> = ({ downloads, onRefreshDownloads })
                       type="button"
                       className="btn"
                       title="手动选择其他量化文件"
-                      onClick={() => openRepoFiles(item.source, item.repo_id, item.name)}
+                      onClick={() => openRepoFiles(item.source, item.repo_id, item.name, item.avatar_url || "")}
                     >
                       <IconFolder size={14} />
                       选版本
@@ -548,7 +549,7 @@ export const DiscoverView: React.FC<Props> = ({ downloads, onRefreshDownloads })
                       className="btn btn-primary"
                       style={{ flex: 1 }}
                       disabled={quickBusyId === targetRepo}
-                      onClick={() => quickInstallModel(f.source, targetRepo, f.recommended_file)}
+                      onClick={() => quickInstallModel(f.source, targetRepo, f.recommended_file, f.avatar_url || "")}
                     >
                       <IconBolt size={14} />
                       {quickBusyId === targetRepo ? "自动加入下载..." : "一键下载安装"}
@@ -557,7 +558,7 @@ export const DiscoverView: React.FC<Props> = ({ downloads, onRefreshDownloads })
                       type="button"
                       className="btn"
                       title="浏览全部量化版本"
-                      onClick={() => openRepoFiles(f.source, targetRepo, f.title)}
+                      onClick={() => openRepoFiles(f.source, targetRepo, f.title, f.avatar_url || "")}
                     >
                       <IconFolder size={14} />
                       选量化

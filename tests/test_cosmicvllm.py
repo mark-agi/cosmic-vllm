@@ -815,6 +815,151 @@ class CosmicVLLMV2Tests(unittest.TestCase):
         bad_av = self.client.get("/api/hub/avatar?url=https://evil.example.com/x.png")
         self.assertEqual(bad_av.status_code, 403)
 
+    def test_v25_moe_auto_offload_progress_live_gateway_and_multi_keys(self):
+        from cosmicvllm.config import CosmicConfig
+        from cosmicvllm.engines.adapters import _build_native_llama_cmd, plan_auto_offload, resolve_launch_spec
+        from cosmicvllm.library import scan_library
+        from cosmicvllm.supervisor import parse_load_progress_line
+
+        # 1. Smart MoE auto-offload on RTX 5080 16GB + 23.1GB RAM with 20.22 GiB Qwen3.6-35B-A3B
+        model_35b = {
+            "id": "m35b",
+            "name": "Qwen3.6-35B-A3B-MXFP4_MOE",
+            "path": "/tmp/Qwen3.6-35B-A3B-MXFP4_MOE.gguf",
+            "format": "gguf",
+            "size_gib": 20.22,
+            "is_moe": True,
+            "block_count": 40,
+            "expert_count": 256,
+            "is_hybrid_ssm": True,
+            "kv_heads": 2,
+        }
+        plan = plan_auto_offload(
+            model=model_35b,
+            engine_id="cosmic_turbo",
+            ctx=32768,
+            kv_request="auto",
+            total_vram_gib=15.92,
+            free_vram_gib=14.6,
+            free_ram_gib=12.0,
+            total_ram_gib=23.12,
+            cpu_threads=16,
+        )
+        self.assertEqual(plan["offload_mode"], "moe_tiered")
+        self.assertGreaterEqual(plan["n_cpu_moe"], 10)
+        self.assertLess(plan["n_cpu_moe"], 40)
+        self.assertEqual(plan["n_gpu_layers"], 99)
+        self.assertEqual(plan["parallel_slots"], 1)
+        self.assertEqual(plan["kv_type"], "q4_0")
+        self.assertLessEqual(plan["vram_est_gib"], 15.92)
+
+        caps = {"--cache-type-k", "--cache-type-v", "-fa", "-ncmoe", "--n-cpu-moe", "--fit", "--fit-target", "--jinja", "--reasoning-format", "-np", "-b", "-ub", "-t", "--alias"}
+        cmd, _env, opts = _build_native_llama_cmd(
+            lc_bin="/fake/llama-server",
+            model=model_35b,
+            engine_id="cosmic_turbo",
+            port=18090,
+            ctx=32768,
+            kv="auto",
+            caps=caps,
+            total_vram_gib=15.92,
+            free_vram_gib=14.6,
+            free_ram_gib=12.0,
+            total_ram_gib=23.12,
+            cpu_threads=16,
+        )
+        self.assertIn("-ncmoe", cmd)
+        self.assertIn("-ctk", cmd)
+        self.assertIn("q4_0", cmd)
+        self.assertIn("-np", cmd)
+        self.assertIn("--jinja", cmd)
+        self.assertIn("--reasoning-format", cmd)
+        self.assertNotIn("--fit", cmd)  # Must NEVER clash --fit on with explicit -ncmoe!
+        self.assertTrue(bool(opts.get("plan_summary")))
+
+        # 2. Power-user custom engine_config passthrough on standard mode
+        cmd_std, _, _ = _build_native_llama_cmd(
+            lc_bin="/fake/llama-server",
+            model=model_35b,
+            engine_id="standard",
+            port=18091,
+            ctx=16384,
+            kv="q8_0",
+            caps=caps,
+            total_vram_gib=20.0,
+            free_vram_gib=19.5,
+            engine_config={"n_cpu_moe": 6, "ctx_size": 65536, "kv_cache_type": "q8_0", "parallel": 2, "extra_args": "--seed 42"},
+        )
+        self.assertIn("-ncmoe", cmd_std)
+        self.assertEqual(cmd_std[cmd_std.index("-ncmoe") + 1], "6")
+        self.assertEqual(cmd_std[cmd_std.index("-c") + 1], "65536")
+        self.assertEqual(cmd_std[cmd_std.index("-np") + 1], "2")
+        self.assertIn("--seed", cmd_std)
+
+        # 3. Live load progress line parser
+        p1, s1 = parse_load_progress_line("I srv load_model: loading model 'Qwen3.6-35B.gguf'")
+        p2, _ = parse_load_progress_line("llm_load_tensors: offloaded 24/40 layers to GPU")
+        p3, _ = parse_load_progress_line("I srv load_model: initializing, n_slots = 1, n_ctx_slot = 32768")
+        p4, _ = parse_load_progress_line("I srv server_on_li: listening on http://127.0.0.1:18080")
+        self.assertTrue(p1 < p2 < p3 < p4)
+        self.assertTrue(bool(s1))
+
+        # 4. Sidecar .cosmic_meta.json avatar persistence in scan_library
+        with tempfile.TemporaryDirectory() as tmp:
+            mdir = Path(tmp) / "Qwen3.6-35B-A3B-GGUF"
+            mdir.mkdir()
+            (mdir / "Qwen3.6-35B-A3B-MXFP4_MOE.gguf").write_bytes(b"NOT_REAL_GGUF_BYTES")
+            (mdir / ".cosmic_meta.json").write_text(
+                json.dumps({"repo_id": "unsloth/Qwen3.6-35B-A3B-GGUF", "avatar_url": "https://modelscope.cn/api/v1/models/avatar.png"}),
+                encoding="utf-8",
+            )
+            found = scan_library([tmp], {"total_vram_gib": 16.0, "ram": {"total_gib": 24.0}})
+            self.assertEqual(len(found), 1)
+            self.assertEqual(found[0]["avatar_url"], "https://modelscope.cn/api/v1/models/avatar.png")
+            self.assertEqual(found[0]["repo_id"], "unsloth/Qwen3.6-35B-A3B-GGUF")
+
+        # 5. Multi-API-Key CRUD & Gateway Live Monitor + /props + /v1/models context window
+        rk = self.client.get("/api/gateway/keys")
+        self.assertEqual(rk.status_code, 200)
+        created = self.client.post("/api/gateway/keys", json={"name": "Cosmic Bot 专用"})
+        self.assertEqual(created.status_code, 200)
+        sec_key = created.json()["key"]["key"]
+        sec_id = created.json()["key"]["id"]
+        self.assertTrue(sec_key.startswith("sk-cvllm-"))
+
+        # Remote tunneled /props & /v1/models authenticate cleanly with secondary key!
+        fake_ready = {
+            "status": "ready",
+            "engine_id": "cosmic_turbo",
+            "served_model_id": "Qwen3.6-35B-A3B-MXFP4_MOE",
+            "context_length": 65536,
+            "options": {"parallel_slots": 1},
+            "ready_at": 1796100000,
+        }
+        with mock.patch("cosmicvllm.supervisor.RuntimeSupervisor.status", return_value=fake_ready):
+            r_props = self.client.get(
+                "/props",
+                headers={"x-cosmic-tunnel-prefix": "/vllm-tunnel/abc123", "Authorization": f"Bearer {sec_key}"},
+            )
+            self.assertEqual(r_props.status_code, 200)
+            self.assertEqual(r_props.json()["default_generation_settings"]["n_ctx"], 65536)
+
+            r_mod = self.client.get(
+                "/v1/models",
+                headers={"x-cosmic-tunnel-prefix": "/vllm-tunnel/abc123", "Authorization": f"Bearer {sec_key}"},
+            )
+            self.assertEqual(r_mod.status_code, 200)
+            self.assertEqual(r_mod.json()["data"][0]["context_length"], 65536)
+
+        rlive = self.client.get("/api/gateway/live")
+        self.assertEqual(rlive.status_code, 200)
+        self.assertIn("active_tasks", rlive.json())
+        self.assertIn("stats", rlive.json())
+
+        rdel = self.client.delete(f"/api/gateway/keys/{sec_id}")
+        self.assertEqual(rdel.status_code, 200)
+        self.assertEqual(len(rdel.json()["keys"]), 0)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

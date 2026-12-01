@@ -9,7 +9,7 @@ from typing import Any
 from .downloads import open_url_resilient
 from .hardware import evaluate_model_fit
 
-USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) CosmicVLLM/2.4.0"
+USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) CosmicVLLM/2.5.0"
 
 
 def _normalize_avatar_url(raw: str | None) -> str:

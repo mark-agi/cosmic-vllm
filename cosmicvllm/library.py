@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
+import struct
 from typing import Any
 
 from .hardware import evaluate_model_fit
@@ -10,6 +12,198 @@ from .hub import guess_is_moe, infer_model_vendor, parse_quant
 
 SHARD_RE = re.compile(r"^(.+)-(\d{5})-of-(\d{5})\.gguf$", re.IGNORECASE)
 PARAM_RE = re.compile(r"(\d+(?:\.\d+)?)\s*[Bb](?:[-_ ]?A(\d+(?:\.\d+)?)[Bb])?", re.IGNORECASE)
+
+_GGUF_META_CACHE: dict[tuple[str, int, int], dict[str, Any]] = {}
+_GGUF_SCALAR_FMTS: dict[int, tuple[str, int]] = {
+    0: ("<B", 1),
+    1: ("<b", 1),
+    2: ("<H", 2),
+    3: ("<h", 2),
+    4: ("<I", 4),
+    5: ("<i", 4),
+    6: ("<f", 4),
+    7: ("<?", 1),
+    10: ("<Q", 8),
+    11: ("<q", 8),
+    12: ("<d", 8),
+}
+
+
+def read_gguf_metadata(path: str) -> dict[str, Any]:
+    """Fast (<3ms) pure-Python GGUF v2/v3 header reader for exact MoE/layer/KV/context planning."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return {}
+    key = (os.path.normcase(os.path.abspath(path)), int(st.st_mtime), int(st.st_size))
+    cached = _GGUF_META_CACHE.get(key)
+    if cached is not None:
+        return dict(cached)
+
+    meta: dict[str, Any] = {}
+    try:
+        with open(path, "rb") as f:
+            if f.read(4) != b"GGUF":
+                return {}
+            hdr = f.read(20)
+            if len(hdr) < 20:
+                return {}
+            version, _n_tensors, n_kv = struct.unpack("<IQQ", hdr)
+            if version not in (2, 3) or n_kv > 4096:
+                return {}
+
+            def _read_str() -> str:
+                raw_len = f.read(8)
+                if len(raw_len) < 8:
+                    raise EOFError
+                n = struct.unpack("<Q", raw_len)[0]
+                if n > 8 * 1024 * 1024:
+                    raise ValueError("gguf string too large")
+                return f.read(n).decode("utf-8", errors="replace")
+
+            def _skip_or_read(vt: int, keep: bool) -> Any:
+                if vt in _GGUF_SCALAR_FMTS:
+                    fmt, sz = _GGUF_SCALAR_FMTS[vt]
+                    raw = f.read(sz)
+                    if len(raw) < sz:
+                        raise EOFError
+                    return struct.unpack(fmt, raw)[0] if keep else None
+                if vt == 8:
+                    raw_len = f.read(8)
+                    if len(raw_len) < 8:
+                        raise EOFError
+                    n = struct.unpack("<Q", raw_len)[0]
+                    if n > 16 * 1024 * 1024:
+                        raise ValueError("gguf string too large")
+                    if keep and n <= 1024:
+                        return f.read(n).decode("utf-8", errors="replace")
+                    f.seek(n, 1)
+                    return None
+                if vt == 9:
+                    raw_arr = f.read(12)
+                    if len(raw_arr) < 12:
+                        raise EOFError
+                    et, cnt = struct.unpack("<IQ", raw_arr)
+                    if cnt > 2_000_000:
+                        raise ValueError("gguf array too large")
+                    if et in _GGUF_SCALAR_FMTS:
+                        _, sz = _GGUF_SCALAR_FMTS[et]
+                        if keep and cnt <= 64:
+                            return [struct.unpack(_GGUF_SCALAR_FMTS[et][0], f.read(sz))[0] for _ in range(cnt)]
+                        f.seek(sz * cnt, 1)
+                        return None
+                    if et == 8:
+                        for _ in range(cnt):
+                            rl = f.read(8)
+                            if len(rl) < 8:
+                                raise EOFError
+                            f.seek(struct.unpack("<Q", rl)[0], 1)
+                        return None
+                    for _ in range(cnt):
+                        _skip_or_read(et, False)
+                    return None
+                raise ValueError(f"unsupported gguf value type {vt}")
+
+            wanted_suffixes = (
+                "general.architecture",
+                ".block_count",
+                ".context_length",
+                ".embedding_length",
+                ".attention.head_count",
+                ".attention.head_count_kv",
+                ".expert_count",
+                ".expert_used_count",
+                ".ssm.state_size",
+                ".ssm.inner_size",
+                "general.file_type",
+            )
+            raw_kv: dict[str, Any] = {}
+            for _ in range(n_kv):
+                k = _read_str()
+                vt_raw = f.read(4)
+                if len(vt_raw) < 4:
+                    break
+                vt = struct.unpack("<I", vt_raw)[0]
+                keep = any(k == w or k.endswith(w) for w in wanted_suffixes)
+                val = _skip_or_read(vt, keep)
+                if keep and val is not None:
+                    raw_kv[k] = val
+
+            arch = str(raw_kv.get("general.architecture") or "").strip().lower()
+            if arch:
+                meta["architecture"] = arch
+
+            def _pick_int(suffix: str) -> int | None:
+                for k, v in raw_kv.items():
+                    if k.endswith(suffix):
+                        if isinstance(v, list) and v:
+                            vals = [int(x) for x in v if isinstance(x, (int, float)) and int(x) > 0]
+                            return max(vals) if vals else None
+                        if isinstance(v, (int, float)):
+                            return int(v)
+                return None
+
+            bc = _pick_int(".block_count")
+            if bc:
+                meta["block_count"] = bc
+            ctx = _pick_int(".context_length")
+            if ctx:
+                meta["native_context_length"] = ctx
+            ec = _pick_int(".expert_count")
+            if ec:
+                meta["expert_count"] = ec
+            euc = _pick_int(".expert_used_count")
+            if euc:
+                meta["expert_used_count"] = euc
+            kvh = _pick_int(".attention.head_count_kv")
+            if kvh:
+                meta["kv_heads"] = kvh
+            emb = _pick_int(".embedding_length")
+            if emb:
+                meta["embedding_length"] = emb
+            ssm = _pick_int(".ssm.state_size") or _pick_int(".ssm.inner_size")
+            if ssm or any(tag in arch for tag in ("qwen35", "mamba", "jamba", "hybrid", "rwkv")):
+                meta["is_hybrid_ssm"] = True
+    except Exception:
+        pass
+
+    if len(_GGUF_META_CACHE) > 256:
+        _GGUF_META_CACHE.clear()
+    _GGUF_META_CACHE[key] = dict(meta)
+    return meta
+
+
+def _read_folder_meta(dirpath: str) -> dict[str, Any]:
+    meta_path = os.path.join(dirpath, ".cosmic_meta.json")
+    if not os.path.isfile(meta_path):
+        return {}
+    try:
+        with open(meta_path, "r", encoding="utf-8-sig") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _lookup_avatar_and_repo(
+    dirpath: str,
+    filename: str,
+    folder_meta: dict[str, Any],
+    downloads_index: dict[str, dict[str, str]],
+) -> tuple[str, str]:
+    avatar_url = ""
+    repo_id = ""
+    files_map = folder_meta.get("files") if isinstance(folder_meta.get("files"), dict) else {}
+    f_entry = files_map.get(filename) if isinstance(files_map.get(filename), dict) else {}
+    avatar_url = str(f_entry.get("avatar_url") or folder_meta.get("avatar_url") or "").strip()
+    repo_id = str(f_entry.get("repo_id") or folder_meta.get("repo_id") or "").strip()
+    if not avatar_url or not repo_id:
+        dl = downloads_index.get(filename.lower()) or downloads_index.get(os.path.basename(dirpath).lower()) or {}
+        if not avatar_url:
+            avatar_url = str(dl.get("avatar_url") or "").strip()
+        if not repo_id:
+            repo_id = str(dl.get("repo_id") or "").strip()
+    return avatar_url, repo_id
 
 
 def _model_id(path: str) -> str:
@@ -30,7 +224,9 @@ def _parse_params(name: str) -> str:
     return f"{m.group(1)}B"
 
 
-def _infer_max_context(name: str) -> int:
+def _infer_max_context(name: str, gguf_meta: dict[str, Any] | None = None) -> int:
+    if gguf_meta and int(gguf_meta.get("native_context_length") or 0) >= 2048:
+        return int(gguf_meta["native_context_length"])
     low = name.lower()
     if any(k in low for k in ["qwen3.8", "qwen3.6", "qwen3.5", "flash-next", "1m"]):
         return 262144
@@ -41,15 +237,31 @@ def _infer_max_context(name: str) -> int:
     return 65536
 
 
-def scan_library(model_dirs: list[str], hw: dict[str, Any]) -> list[dict[str, Any]]:
+def scan_library(
+    model_dirs: list[str],
+    hw: dict[str, Any],
+    downloads_tasks: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
     models: list[dict[str, Any]] = []
     seen_paths: set[str] = set()
+    downloads_index: dict[str, dict[str, str]] = {}
+    for t in (downloads_tasks or []):
+        fn = str(t.get("filename") or "").strip().lower()
+        repo = str(t.get("repo_id") or "").strip()
+        av = str(t.get("avatar_url") or "").strip()
+        if fn and (av or repo):
+            downloads_index[fn] = {"avatar_url": av, "repo_id": repo}
+        if repo:
+            folder_key = repo.split("/")[-1].lower()
+            if folder_key and (av or repo) and folder_key not in downloads_index:
+                downloads_index[folder_key] = {"avatar_url": av, "repo_id": repo}
 
     for root in model_dirs:
         if not root or not os.path.isdir(root):
             continue
         for dirpath, dirnames, filenames in os.walk(root):
             dirnames[:] = [d for d in dirnames if not d.startswith(".") and d not in ("__pycache__", "node_modules")]
+            folder_meta = _read_folder_meta(dirpath)
             if "config.json" in filenames and any(f.endswith(".safetensors") for f in filenames):
                 folder_name = os.path.basename(dirpath)
                 if "dflash" in folder_name.lower():
@@ -64,10 +276,13 @@ def scan_library(model_dirs: list[str], hw: dict[str, Any]) -> list[dict[str, An
                     )
                     is_moe = guess_is_moe(folder_name)
                     fit = evaluate_model_fit(total_bytes, is_moe, folder_name + ".safetensors", hw)
+                    avatar_url, repo_id = _lookup_avatar_and_repo(dirpath, folder_name, folder_meta, downloads_index)
                     models.append({
                         "id": _model_id(dirpath),
                         "name": folder_name,
-                        "vendor": infer_model_vendor(folder_name),
+                        "vendor": infer_model_vendor(folder_name + " " + repo_id),
+                        "avatar_url": avatar_url,
+                        "repo_id": repo_id,
                         "path": dirpath,
                         "format": "safetensors",
                         "quant": parse_quant(folder_name),
@@ -112,21 +327,31 @@ def scan_library(model_dirs: list[str], hw: dict[str, Any]) -> list[dict[str, An
                 seen_paths.add(norm)
                 total_bytes = sum(os.path.getsize(x[2]) for x in group if os.path.isfile(x[2]))
                 expected_shards = group[0][1]
-                is_moe = guess_is_moe(prefix + " " + dirpath)
+                gmeta = read_gguf_metadata(first_path)
+                is_moe = bool(int(gmeta.get("expert_count") or 0) > 1) or guess_is_moe(prefix + " " + dirpath)
                 low_name = prefix.lower()
                 engines = ["cosmic_turbo", "cosmic_compress", "cosmic_universe", "standard"] if os.name != "nt" else ["cosmic_turbo", "cosmic_compress", "standard"]
                 fit = evaluate_model_fit(total_bytes, is_moe, prefix, hw)
+                avatar_url, repo_id = _lookup_avatar_and_repo(dirpath, os.path.basename(first_path), folder_meta, downloads_index)
                 models.append({
                     "id": _model_id(first_path),
                     "name": prefix,
-                    "vendor": infer_model_vendor(prefix + " " + dirpath),
+                    "vendor": infer_model_vendor(prefix + " " + dirpath + " " + repo_id),
+                    "avatar_url": avatar_url,
+                    "repo_id": repo_id,
                     "path": first_path,
                     "folder": dirpath,
                     "format": "gguf",
                     "quant": parse_quant(prefix),
                     "params": _parse_params(prefix),
                     "is_moe": is_moe,
-                    "max_context": _infer_max_context(prefix),
+                    "architecture": gmeta.get("architecture", ""),
+                    "block_count": gmeta.get("block_count"),
+                    "expert_count": gmeta.get("expert_count"),
+                    "expert_used_count": gmeta.get("expert_used_count"),
+                    "kv_heads": gmeta.get("kv_heads"),
+                    "is_hybrid_ssm": bool(gmeta.get("is_hybrid_ssm")),
+                    "max_context": _infer_max_context(prefix, gmeta),
                     "size_bytes": total_bytes,
                     "size_gib": round(total_bytes / (1024 ** 3), 2),
                     "shards": len(group),
@@ -144,21 +369,31 @@ def scan_library(model_dirs: list[str], hw: dict[str, Any]) -> list[dict[str, An
                 fn = os.path.basename(full)
                 stem = fn[:-5]
                 size_bytes = os.path.getsize(full)
-                is_moe = guess_is_moe(stem + " " + dirpath)
+                gmeta = read_gguf_metadata(full)
+                is_moe = bool(int(gmeta.get("expert_count") or 0) > 1) or guess_is_moe(stem + " " + dirpath)
                 low_name = (stem + " " + dirpath).lower()
                 engines = ["cosmic_turbo", "cosmic_compress", "cosmic_universe", "standard"] if os.name != "nt" else ["cosmic_turbo", "cosmic_compress", "standard"]
                 fit = evaluate_model_fit(size_bytes, is_moe, stem, hw)
+                avatar_url, repo_id = _lookup_avatar_and_repo(dirpath, fn, folder_meta, downloads_index)
                 models.append({
                     "id": _model_id(full),
                     "name": stem,
-                    "vendor": infer_model_vendor(stem + " " + dirpath),
+                    "vendor": infer_model_vendor(stem + " " + dirpath + " " + repo_id),
+                    "avatar_url": avatar_url,
+                    "repo_id": repo_id,
                     "path": full,
                     "folder": dirpath,
                     "format": "gguf",
                     "quant": parse_quant(stem),
                     "params": _parse_params(stem),
                     "is_moe": is_moe,
-                    "max_context": _infer_max_context(stem),
+                    "architecture": gmeta.get("architecture", ""),
+                    "block_count": gmeta.get("block_count"),
+                    "expert_count": gmeta.get("expert_count"),
+                    "expert_used_count": gmeta.get("expert_used_count"),
+                    "kv_heads": gmeta.get("kv_heads"),
+                    "is_hybrid_ssm": bool(gmeta.get("is_hybrid_ssm")),
+                    "max_context": _infer_max_context(stem, gmeta),
                     "size_bytes": size_bytes,
                     "size_gib": round(size_bytes / (1024 ** 3), 2),
                     "shards": 1,

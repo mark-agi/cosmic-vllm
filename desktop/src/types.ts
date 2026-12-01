@@ -76,6 +76,8 @@ export interface LocalModel {
   id: string;
   name: string;
   vendor?: string;
+  avatar_url?: string;
+  repo_id?: string;
   path: string;
   display_path?: string;
   folder?: string;
@@ -83,6 +85,12 @@ export interface LocalModel {
   quant: string;
   params: string;
   is_moe: boolean;
+  architecture?: string;
+  block_count?: number | null;
+  expert_count?: number | null;
+  expert_used_count?: number | null;
+  kv_heads?: number | null;
+  is_hybrid_ssm?: boolean;
   max_context?: number;
   size_bytes: number;
   size_gib: number;
@@ -91,6 +99,57 @@ export interface LocalModel {
   has_mtp: boolean;
   compatible_engines: string[];
   fit: FitInfo;
+}
+
+export interface EngineCustomConfig {
+  // llama.cpp (standard)
+  n_gpu_layers?: number;
+  n_cpu_moe?: number | string;
+  ctx_size?: number;
+  kv_cache_type?: string;
+  batch_size?: number;
+  ubatch_size?: number;
+  parallel?: number;
+  threads?: number;
+  // vLLM
+  dtype?: string;
+  gpu_memory_utilization?: number;
+  max_model_len?: number;
+  tensor_parallel_size?: number;
+  kv_cache_dtype?: string;
+  enforce_eager?: boolean;
+  // shared
+  extra_args?: string;
+}
+
+export interface LoadPlanPreview {
+  engine_id: string;
+  engine_label?: string;
+  supports_custom_config?: boolean;
+  offload_mode: string;
+  is_moe: boolean;
+  is_hybrid_ssm?: boolean;
+  block_count: number;
+  expert_count: number;
+  n_gpu_layers: number;
+  n_cpu_moe: number | null;
+  all_cpu_moe: boolean;
+  kv_type: string;
+  kv_gib: number;
+  batch_size: number;
+  ubatch_size: number;
+  parallel_slots: number;
+  threads: number;
+  context_length: number;
+  vram_est_gib: number;
+  ram_est_gib: number;
+  usable_vram_gib: number;
+  free_vram_gib: number;
+  total_vram_gib: number;
+  free_ram_gib: number;
+  total_ram_gib: number;
+  summary: string;
+  warning: string;
 }
 
 export interface EngineInstallState {
@@ -146,7 +205,15 @@ export interface RuntimeStatus {
   supports_anthropic_native: boolean;
   model: LocalModel | null;
   served_model_id: string | null;
+  context_length?: number | null;
   options: Record<string, unknown>;
+  plan_summary?: string;
+  plan_warning?: string;
+  load_progress_pct?: number;
+  load_stage?: string;
+  loaded_gib?: number;
+  target_gib?: number;
+  load_elapsed_s?: number | null;
   started_at: number | null;
   ready_at: number | null;
   load_seconds: number | null;
@@ -532,15 +599,59 @@ export interface HardwareCalcPayload {
 export interface GatewayLogEntry {
   id: string;
   ts: number;
+  source?: string;
   path: string;
   engine: string;
   model: string;
   status: number;
   latency_ms: number;
-  ttft_ms?: number;
+  ttft_ms?: number | null;
   completion_tokens?: number;
+  tps?: number;
   chunks?: number;
   stream: boolean;
+  error?: string;
+}
+
+export interface ActiveGatewayTask {
+  id: string;
+  source: string;
+  path: string;
+  model: string;
+  engine: string;
+  stream: boolean;
+  messages: number;
+  status: "prefill" | "generating" | string;
+  started_at: number;
+  elapsed_ms: number;
+  ttft_ms: number | null;
+  tokens: number;
+  tps: number;
+  error: string;
+}
+
+export interface GatewayLivePayload {
+  active_tasks: ActiveGatewayTask[];
+  recent_logs: GatewayLogEntry[];
+  stats: {
+    active_count: number;
+    total_requests: number;
+    avg_tps: number;
+    error_count: number;
+  };
+  runtime: RuntimeStatus;
+  hardware: {
+    gpus: GpuInfo[];
+    ram: HardwareSnapshot["ram"];
+    total_vram_gib: number;
+  };
+}
+
+export interface GatewayApiKeyItem {
+  id: string;
+  name: string;
+  key: string;
+  created_at: number;
 }
 
 export interface ChatMessage {

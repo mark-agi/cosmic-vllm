@@ -250,6 +250,7 @@ class CosmicConfig:
     gateway_host: str = "0.0.0.0"
     gateway_port: int = 1234
     api_key: str = ""
+    api_keys: list[dict[str, Any]] = field(default_factory=list)
     default_mode: str = "balanced"
     preferred_hub: str = "modelscope"
     hf_mirror: str = "https://hf-mirror.com"
@@ -269,7 +270,7 @@ class CosmicConfig:
     speculative_method: str = "auto"
     gpu_unlock_linux_enabled: bool = False
     tailscale_expose: bool = True
-    context_length: int = 16384
+    context_length: int = 32768
     gpu_memory_utilization: float = 0.88
     # Built-in zero-login reverse tunnel & cloud compute account binding
     device_id: str = field(default_factory=lambda: uuid.uuid4().hex[:16])

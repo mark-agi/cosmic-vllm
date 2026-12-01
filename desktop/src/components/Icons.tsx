@@ -1,4 +1,5 @@
-import React from "react";
+import React, { useState } from "react";
+import { hubAvatarProxyUrl } from "../lib/api";
 
 interface IconProps {
   size?: number;
@@ -279,15 +280,15 @@ export const ModelBrandIcon: React.FC<{ vendor?: string; name?: string; size?: n
   size = 34,
 }) => {
   const v = detectVendor(vendor, name);
-  const palettes: Record<string, { bg: string; fg: string; ring: string }> = {
-    qwen: { bg: "linear-gradient(135deg, rgba(99,102,241,0.18), rgba(14,165,233,0.18))", fg: "#4f46e5", ring: "rgba(99,102,241,0.34)" },
-    deepseek: { bg: "linear-gradient(135deg, rgba(2,132,199,0.20), rgba(56,189,248,0.18))", fg: "#0284c7", ring: "rgba(14,165,233,0.38)" },
-    llama: { bg: "linear-gradient(135deg, rgba(37,99,235,0.18), rgba(14,165,233,0.16))", fg: "#2563eb", ring: "rgba(37,99,235,0.34)" },
-    gemma: { bg: "linear-gradient(135deg, rgba(16,185,129,0.18), rgba(59,130,246,0.18))", fg: "#059669", ring: "rgba(16,185,129,0.34)" },
-    mistral: { bg: "linear-gradient(135deg, rgba(245,158,11,0.20), rgba(239,68,68,0.16))", fg: "#d97706", ring: "rgba(245,158,11,0.36)" },
-    glm: { bg: "linear-gradient(135deg, rgba(16,185,129,0.20), rgba(6,182,212,0.18))", fg: "#047857", ring: "rgba(16,185,129,0.36)" },
-    minimax: { bg: "linear-gradient(135deg, rgba(236,72,153,0.18), rgba(99,102,241,0.16))", fg: "#db2777", ring: "rgba(236,72,153,0.34)" },
-    generic: { bg: "linear-gradient(135deg, rgba(14,165,233,0.16), rgba(99,102,241,0.12))", fg: "#0284c7", ring: "rgba(14,165,233,0.28)" },
+  const palettes: Record<string, { bg: string; fg: string; ring: string; glow: string }> = {
+    qwen: { bg: "linear-gradient(135deg, #5b4bff 0%, #0ea5e9 100%)", fg: "#ffffff", ring: "rgba(99,102,241,0.52)", glow: "0 6px 18px rgba(79,70,229,0.28)" },
+    deepseek: { bg: "linear-gradient(135deg, #0284c7 0%, #38bdf8 100%)", fg: "#ffffff", ring: "rgba(56,189,248,0.52)", glow: "0 6px 18px rgba(2,132,199,0.28)" },
+    llama: { bg: "linear-gradient(135deg, #2563eb 0%, #60a5fa 100%)", fg: "#ffffff", ring: "rgba(59,130,246,0.52)", glow: "0 6px 18px rgba(37,99,235,0.28)" },
+    gemma: { bg: "linear-gradient(135deg, #059669 0%, #38bdf8 100%)", fg: "#ffffff", ring: "rgba(16,185,129,0.48)", glow: "0 6px 18px rgba(5,150,105,0.26)" },
+    mistral: { bg: "linear-gradient(135deg, #f59e0b 0%, #ef4444 100%)", fg: "#ffffff", ring: "rgba(245,158,11,0.5)", glow: "0 6px 18px rgba(245,158,11,0.28)" },
+    glm: { bg: "linear-gradient(135deg, #047857 0%, #06b6d4 100%)", fg: "#ffffff", ring: "rgba(6,182,212,0.48)", glow: "0 6px 18px rgba(4,120,87,0.26)" },
+    minimax: { bg: "linear-gradient(135deg, #db2777 0%, #6366f1 100%)", fg: "#ffffff", ring: "rgba(236,72,153,0.48)", glow: "0 6px 18px rgba(219,39,119,0.28)" },
+    generic: { bg: "linear-gradient(135deg, #0284c7 0%, #6366f1 100%)", fg: "#ffffff", ring: "rgba(56,189,248,0.46)", glow: "0 6px 18px rgba(2,132,199,0.24)" },
   };
   const pal = palettes[v] || palettes.generic;
 
@@ -296,9 +297,10 @@ export const ModelBrandIcon: React.FC<{ vendor?: string; name?: string; size?: n
       style={{
         width: size,
         height: size,
-        borderRadius: Math.round(size * 0.3),
+        borderRadius: Math.round(size * 0.28),
         background: pal.bg,
         border: `1px solid ${pal.ring}`,
+        boxShadow: `${pal.glow}, inset 0 1px 0 rgba(255,255,255,0.34)`,
         color: pal.fg,
         display: "grid",
         placeItems: "center",
@@ -356,4 +358,32 @@ export const ModelBrandIcon: React.FC<{ vendor?: string; name?: string; size?: n
       </svg>
     </div>
   );
+};
+
+export const ModelAvatar: React.FC<{ avatarUrl?: string; vendor?: string; name?: string; size?: number }> = ({
+  avatarUrl,
+  vendor,
+  name = "",
+  size = 46,
+}) => {
+  const [failed, setFailed] = useState(false);
+  const proxied = hubAvatarProxyUrl(avatarUrl);
+  if (proxied && !failed) {
+    return (
+      <div
+        className="model-avatar-lg"
+        style={{ width: size, height: size, borderRadius: Math.round(size * 0.28) }}
+      >
+        <img
+          src={proxied}
+          alt={name || "Model"}
+          loading="lazy"
+          referrerPolicy="no-referrer"
+          onError={() => setFailed(true)}
+          style={{ width: "100%", height: "100%", objectFit: "cover", display: "block" }}
+        />
+      </div>
+    );
+  }
+  return <ModelBrandIcon vendor={vendor} name={name} size={size} />;
 };

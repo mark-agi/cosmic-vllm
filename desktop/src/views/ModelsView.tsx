@@ -3,7 +3,7 @@ import gsap from "gsap";
 import { useGSAP } from "@gsap/react";
 import { api, formatEngineLabel } from "../lib/api";
 import type { HardwareSnapshot, LocalModel, RuntimeStatus } from "../types";
-import { IconFolder, IconLock, IconPlay, IconRefresh, IconSearch, IconStop, IconTrash, ModelBrandIcon } from "../components/Icons";
+import { IconFolder, IconLock, IconPlay, IconRefresh, IconSearch, IconStop, IconTrash, ModelAvatar } from "../components/Icons";
 
 interface Props {
   models: LocalModel[];
@@ -196,8 +196,8 @@ export const ModelsView: React.FC<Props> = ({
                 }}
               >
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 10 }}>
-                  <div style={{ display: "flex", alignItems: "flex-start", gap: 10, minWidth: 0, flex: 1 }}>
-                    <ModelBrandIcon vendor={m.vendor} name={m.name} size={36} />
+                  <div style={{ display: "flex", alignItems: "flex-start", gap: 12, minWidth: 0, flex: 1 }}>
+                    <ModelAvatar avatarUrl={m.avatar_url} vendor={m.vendor} name={m.name} size={46} />
                     <div style={{ minWidth: 0 }}>
                       <div
                         style={{
@@ -222,7 +222,7 @@ export const ModelsView: React.FC<Props> = ({
                         }}
                         title={m.display_path || m.path}
                       >
-                        {m.folder || m.display_path || m.path}
+                        {m.repo_id || m.folder || m.display_path || m.path}
                       </div>
                     </div>
                   </div>
@@ -268,6 +268,11 @@ export const ModelsView: React.FC<Props> = ({
                 <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
                   <span className="tag">{m.format.toUpperCase()}</span>
                   {m.params && <span className="tag">{m.params}</span>}
+                  {m.block_count && (
+                    <span className="tag indigo">
+                      {m.block_count} 层{m.expert_count ? ` · ${m.expert_count} 专家` : ""}
+                    </span>
+                  )}
                   {m.shards > 1 && (
                     <span className={`tag ${m.complete_shards === false ? "warn" : ""}`}>
                       {m.shards} 分片{m.complete_shards === false ? " (不完整)" : ""}
@@ -281,22 +286,48 @@ export const ModelsView: React.FC<Props> = ({
                   )}
                 </div>
 
+                {isLoadingThis && (
+                  <div
+                    className="glass-card-subtle"
+                    style={{ padding: "8px 10px", display: "flex", flexDirection: "column", gap: 6 }}
+                  >
+                    <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11.5, fontWeight: 700, color: "var(--cyan-500)" }}>
+                      <span>{runtime?.load_stage || "正在写入显存与内存…"}</span>
+                      <span style={{ fontFamily: "var(--font-mono)" }}>{runtime?.load_progress_pct ?? 10}%</span>
+                    </div>
+                    <div className="progress-track" style={{ height: 6 }}>
+                      <div
+                        className="progress-fill"
+                        style={{
+                          width: `${Math.max(8, Math.min(100, runtime?.load_progress_pct ?? 10))}%`,
+                          background: "linear-gradient(90deg, #0ea5e9, #6366f1)",
+                          transition: "width 0.35s ease",
+                        }}
+                      />
+                    </div>
+                  </div>
+                )}
+
                 <div style={{ marginTop: "auto", display: "flex", gap: 8, paddingTop: 4 }}>
                   {isLoaded ? (
                     <button type="button" className="btn btn-danger" style={{ flex: 1 }} onClick={onEject}>
                       <IconStop size={14} />
                       卸载模型并解锁模式
                     </button>
+                  ) : isLoadingThis ? (
+                    <button type="button" className="btn btn-primary" style={{ flex: 1 }} onClick={() => onLoadModelClick(m.id)}>
+                      查看加载进度 ({runtime?.load_progress_pct ?? 10}%)
+                    </button>
                   ) : (
                     <button
                       type="button"
                       className="btn btn-primary"
                       style={{ flex: 1 }}
-                      disabled={isLoadingThis || m.complete_shards === false}
+                      disabled={m.complete_shards === false}
                       onClick={() => onLoadModelClick(m.id)}
                     >
                       <IconPlay size={14} />
-                      {isLoadingThis ? "正在加载..." : "选择模式并加载"}
+                      选择模式并加载
                     </button>
                   )}
                   <button

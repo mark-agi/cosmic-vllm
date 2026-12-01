@@ -13,7 +13,7 @@ from dataclasses import dataclass, asdict
 from pathlib import Path
 from typing import Any
 
-USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) CosmicVLLM/2.4.0"
+USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) CosmicVLLM/2.5.0"
 CHUNK_SIZE = 16 * 1024 * 1024  # 16 MiB per range slice
 READ_SLICE = 256 * 1024        # 256 KiB live-progress read slices (never stuck at 0 KB!)
 WORKERS = 6
@@ -74,6 +74,7 @@ class DownloadTask:
     url: str
     dest_path: str
     expected_sha256: str = ""
+    avatar_url: str = ""
     status: str = "queued"  # queued | downloading | verifying | completed | paused | cancelled | failed
     total_bytes: int = 0
     downloaded_bytes: int = 0
@@ -134,11 +135,37 @@ class DownloadManager:
         dest_dir: str,
         total_bytes: int = 0,
         expected_sha256: str = "",
+        avatar_url: str = "",
     ) -> dict[str, Any]:
         safe_repo = repo_id.replace("/", os.sep).replace("\\", os.sep).strip(os.sep)
         safe_name = filename.replace("/", os.sep).replace("\\", os.sep).lstrip(os.sep)
         dest_path = os.path.join(dest_dir, safe_repo.split(os.sep)[-1], os.path.basename(safe_name))
         os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+        # Persist repo metadata & real avatar URL alongside the model folder for Local Library display
+        try:
+            meta_file = Path(os.path.dirname(dest_path)) / ".cosmic_meta.json"
+            existing_meta: dict[str, Any] = {}
+            if meta_file.is_file():
+                existing_meta = json.loads(meta_file.read_text(encoding="utf-8"))
+            if not isinstance(existing_meta, dict):
+                existing_meta = {}
+            if repo_id:
+                existing_meta["repo_id"] = repo_id
+            if source:
+                existing_meta["source"] = source
+            if avatar_url:
+                existing_meta["avatar_url"] = avatar_url
+            files_map = existing_meta.get("files") if isinstance(existing_meta.get("files"), dict) else {}
+            files_map[os.path.basename(safe_name)] = {
+                "repo_id": repo_id,
+                "source": source,
+                "avatar_url": avatar_url or existing_meta.get("avatar_url") or "",
+                "updated_at": time.time(),
+            }
+            existing_meta["files"] = files_map
+            meta_file.write_text(json.dumps(existing_meta, indent=2, ensure_ascii=False), encoding="utf-8")
+        except Exception:
+            pass
 
         now = time.time()
         task = DownloadTask(
@@ -149,6 +176,7 @@ class DownloadManager:
             url=url,
             dest_path=dest_path,
             expected_sha256=expected_sha256 or "",
+            avatar_url=avatar_url or "",
             status="queued",
             total_bytes=int(total_bytes or 0),
             created_at=now,

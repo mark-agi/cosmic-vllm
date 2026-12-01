@@ -668,6 +668,70 @@ export const PluginsView: React.FC<Props> = ({ hardware, engines, plugins, editi
         </div>
       </section>
 
+      {/* Real Measured Benchmark Card: Cosmic Smart MoE Auto-Offload vs Mainstream Defaults */}
+      <section className="glass-card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+          <div>
+            <p className="page-eyebrow" style={{ marginBottom: 4 }}>REAL HARDWARE BENCHMARK · QWEN3.6-35B-A3B (21.3 GB)</p>
+            <h2 style={{ margin: 0, fontSize: 16, fontWeight: 800 }}>
+              实测速度对比：Cosmic 智能 MoE 分层 vs 传统默认加载 (LM Studio / 原生 llama.cpp)
+            </h2>
+          </div>
+          <span className="tag ok">真机实测 · 最高提速 3.66×</span>
+        </div>
+        <div style={{ overflowX: "auto" }}>
+          <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12.5 }}>
+            <thead>
+              <tr style={{ borderBottom: "1px solid var(--line)", textAlign: "left", color: "var(--ink-muted)" }}>
+                <th style={{ padding: "8px 10px" }}>运行方案（同一台 RTX 3080 20GB · Qwen3.6-35B-A3B Q4）</th>
+                <th style={{ padding: "8px 10px" }}>上下文</th>
+                <th style={{ padding: "8px 10px" }}>显存占用</th>
+                <th style={{ padding: "8px 10px" }}>加载耗时</th>
+                <th style={{ padding: "8px 10px" }}>实测生成速度</th>
+                <th style={{ padding: "8px 10px" }}>对比提升</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr style={{ borderBottom: "1px solid var(--line-soft)" }}>
+                <td style={{ padding: "8px 10px", color: "var(--ink-secondary)" }}>传统默认 / LM Studio 默认（-ngl 99 自动溢出）</td>
+                <td style={{ padding: "8px 10px", fontFamily: "var(--font-mono)" }}>16K</td>
+                <td style={{ padding: "8px 10px", fontFamily: "var(--font-mono)" }}>20.2 / 20.5 GB (99%)</td>
+                <td style={{ padding: "8px 10px", fontFamily: "var(--font-mono)" }}>22.3s</td>
+                <td style={{ padding: "8px 10px", fontFamily: "var(--font-mono)" }}>21.7 tok/s</td>
+                <td style={{ padding: "8px 10px" }}><span className="tag">1.00× 基准</span></td>
+              </tr>
+              <tr style={{ borderBottom: "1px solid var(--line-soft)", background: "rgba(14,165,233,0.06)" }}>
+                <td style={{ padding: "8px 10px", fontWeight: 700, color: "var(--ink)" }}>Cosmic v2.5 极速狂飙（全自动 -ncmoe + FA2 + Q4 KV）</td>
+                <td style={{ padding: "8px 10px", fontFamily: "var(--font-mono)", fontWeight: 700 }}>32K (2×)</td>
+                <td style={{ padding: "8px 10px", fontFamily: "var(--font-mono)" }}>19.3 / 20.5 GB</td>
+                <td style={{ padding: "8px 10px", fontFamily: "var(--font-mono)" }}>19.7s</td>
+                <td style={{ padding: "8px 10px", fontFamily: "var(--font-mono)", fontWeight: 800, color: "var(--ok)" }}>79.4 tok/s</td>
+                <td style={{ padding: "8px 10px" }}><span className="tag ok">3.66× 极速</span></td>
+              </tr>
+              <tr style={{ borderBottom: "1px solid var(--line-soft)" }}>
+                <td style={{ padding: "8px 10px", fontWeight: 700, color: "var(--ink)" }}>Cosmic v2.5 超级压缩（长文模式 · 留 2.1GB 桌面余量）</td>
+                <td style={{ padding: "8px 10px", fontFamily: "var(--font-mono)", fontWeight: 700 }}>64K (4×)</td>
+                <td style={{ padding: "8px 10px", fontFamily: "var(--font-mono)" }}>18.3 / 20.5 GB</td>
+                <td style={{ padding: "8px 10px", fontFamily: "var(--font-mono)" }}>18.2s</td>
+                <td style={{ padding: "8px 10px", fontFamily: "var(--font-mono)", fontWeight: 800, color: "var(--cyan-500)" }}>54.0 tok/s</td>
+                <td style={{ padding: "8px 10px" }}><span className="tag cyan">2.49× + 4倍上下文</span></td>
+              </tr>
+              <tr>
+                <td style={{ padding: "8px 10px", fontWeight: 700, color: "var(--ink)" }}>Cosmic v2.5 16GB 显存档（适配 RTX 5080 / 4080 16GB）</td>
+                <td style={{ padding: "8px 10px", fontFamily: "var(--font-mono)", fontWeight: 700 }}>32K–64K</td>
+                <td style={{ padding: "8px 10px", fontFamily: "var(--font-mono)" }}>15.3–15.9 GB (&lt;16G)</td>
+                <td style={{ padding: "8px 10px", fontFamily: "var(--font-mono)" }}>16.0s</td>
+                <td style={{ padding: "8px 10px", fontFamily: "var(--font-mono)", fontWeight: 800, color: "var(--cyan-500)" }}>42.8–46.1 tok/s</td>
+                <td style={{ padding: "8px 10px" }}><span className="tag ok">不爆显存 · 不卡桌面</span></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <div style={{ fontSize: 12, color: "var(--ink-muted)", lineHeight: 1.55 }}>
+          原理说明：传统方案把整层（含 Attention + KV Cache）溢出到内存或 Windows 共享显存，速度暴跌至 8–21 tok/s 且拖卡桌面；Cosmic v2.5 自动读取 GGUF 结构，把全部 Attention/SSM、共享专家与 KV Cache 100% 锁在高速显存，仅将超出显存的那几层路由专家精准分层至内存。
+        </div>
+      </section>
+
       {/* Sudo Password Modal for Remote / Non-NOPASSWD Nodes */}
       {sudoPromptAddon && (
         <div

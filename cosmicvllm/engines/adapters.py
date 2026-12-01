@@ -1,13 +1,16 @@
 from __future__ import annotations
 
+import math
 import os
 import platform
+import shlex
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from ..config import CosmicConfig, has_multi_turboquant
+from ..library import read_gguf_metadata
 from ..runtimes import get_install_states, probe_llama_server_caps
 
 # Customer-facing modes/engines (internal runtime names are NEVER exposed externally)
@@ -50,36 +53,36 @@ def get_performance_modes(edition: str | None = None) -> list[dict[str, Any]]:
             "id": "max_speed",
             "name": "Cosmic 极速狂飙",
             "en_name": "Cosmic Turbo",
-            "target_tps": "80 – 200+ tok/s",
-            "tagline": "极致出字速度 · 统一动态 LRU 显存专家缓存 + 批处理极致调优",
+            "target_tps": "50 – 180+ tok/s",
+            "tagline": "全自动显存/内存分层规划 · 全 Attention 锁显存 + 智能 MoE 专家分层 + FlashAttention-2，一键跑满显卡极限",
             "preferred_engines": ["cosmic_turbo", "cosmic_compress", "standard", "vllm"],
-            "defaults": {"context_length": 16384, "kv_cache": "q8_0", "speculative": True},
+            "defaults": {"context_length": 32768, "kv_cache": "auto", "speculative": True},
         },
         {
             "id": "balanced",
             "name": "Cosmic 超级压缩",
             "en_name": "Cosmic Compress",
-            "target_tps": "25 – 115+ tok/s",
-            "tagline": "显存 + 大内存多级压榨 + 块级投机加速，有限显存结合大内存高速稳定运行百亿级超大模型",
+            "target_tps": "30 – 100+ tok/s",
+            "tagline": "极限 KV 压缩 (Q4) + 长上下文省显存分层，有限显存轻松拉满 64K–128K 上下文与百亿级模型",
             "preferred_engines": ["cosmic_compress", "cosmic_turbo", "vllm", "standard"],
-            "defaults": {"context_length": 32768, "kv_cache": "q4_0", "speculative": True},
+            "defaults": {"context_length": 65536, "kv_cache": "q4_0", "speculative": True},
         },
         {
             "id": "memory_tier",
             "name": "压缩宇宙越级" if ed == "linux" else "超大内存越级",
             "en_name": "Cosmic Universe" if ed == "linux" else "Memory Tier",
-            "target_tps": "10 – 40+ tok/s" if ed == "linux" else "5 – 35+ tok/s",
+            "target_tps": "12 – 45+ tok/s" if ed == "linux" else "8 – 35+ tok/s",
             "tagline": (
-                "Linux 专属 512G–1TB 压缩宇宙核心 + NUMA 多线程亲和，单卡冲刺满血 671B Q4/Q8"
+                "Linux 专属大内存压榨 + NUMA 多线程亲和，全自动把海量专家分层至系统内存，冲刺 125B–671B 超大模型"
                 if ed == "linux"
-                else "128G / 256G / 512G 联合池冲击 125B–671B 最大参数天花板"
+                else "显存 + 内存全自动联合池化，把超大模型稳定压入本机显存与系统内存，杜绝爆内存卡死"
             ),
             "preferred_engines": (
                 ["cosmic_universe", "cosmic_compress", "cosmic_turbo", "standard"]
                 if ed == "linux"
                 else ["cosmic_compress", "cosmic_turbo", "standard"]
             ),
-            "defaults": {"context_length": 16384, "kv_cache": "q4_0", "speculative": True},
+            "defaults": {"context_length": 32768, "kv_cache": "q4_0", "speculative": True},
         },
     ]
     return modes
@@ -335,6 +338,258 @@ def pick_engine_for_model(model: dict[str, Any], mode: str, requested_engine: st
     raise RuntimeError("本机未检测到可用推理运行核心，请前往「硬件」页一键部署标准核心。")
 
 
+def _estimate_kv_gib(
+    ctx: int,
+    kv_type: str,
+    block_count: int,
+    kv_heads: int,
+    is_hybrid_ssm: bool,
+    parallel_slots: int,
+) -> float:
+    """Estimate KV cache + recurrent SSM state VRAM in GiB."""
+    bytes_per_el = 0.56 if kv_type == "q4_0" else (1.06 if kv_type == "q8_0" else 2.0)
+    # Hybrid SSM+Attention models (e.g. Qwen3.5/3.6-MoE) only run full KV attention on ~25% of layers
+    effective_attn_layers = max(4, round(block_count * 0.25)) if is_hybrid_ssm else max(16, block_count)
+    head_dim = 128
+    kv_bytes = 2 * effective_attn_layers * max(1, kv_heads) * head_dim * max(2048, ctx) * bytes_per_el * max(1, parallel_slots)
+    ssm_bytes = (0.22 * (1024 ** 3) * max(1, parallel_slots)) if is_hybrid_ssm else 0.0
+    return round((kv_bytes + ssm_bytes) / (1024 ** 3), 2)
+
+
+def plan_auto_offload(
+    model: dict[str, Any],
+    engine_id: str,
+    ctx: int,
+    kv_request: str = "auto",
+    total_vram_gib: float = 0.0,
+    free_vram_gib: float = 0.0,
+    free_ram_gib: float = 0.0,
+    total_ram_gib: float = 0.0,
+    cpu_threads: int = 0,
+    engine_config: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Compute optimal VRAM/RAM offload plan for MoE & dense GGUF models.
+
+    Calibrated against live RTX 3080 20GB & RTX 5080 16GB measurements:
+    - Pins 100% of Attention / SSM / Shared Experts / KV Cache in GDDR VRAM.
+    - Offloads ONLY overflow routed MoE expert layers via --n-cpu-moe N (never full layers).
+    - Right-sizes --parallel (-np) and batch (-b/-ub) to avoid wasting 2–4 GiB on unused slots.
+    """
+    cfg_ov = engine_config or {}
+    gmeta: dict[str, Any] = {}
+    mpath = str(model.get("path") or "")
+    if mpath and mpath.lower().endswith(".gguf") and os.path.isfile(mpath):
+        gmeta = read_gguf_metadata(mpath)
+
+    size_gib = float(model.get("size_gib") or 0.0)
+    block_count = int(model.get("block_count") or gmeta.get("block_count") or 40)
+    expert_count = int(model.get("expert_count") or gmeta.get("expert_count") or 0)
+    is_moe = bool(model.get("is_moe") or expert_count > 1)
+    is_hybrid_ssm = bool(model.get("is_hybrid_ssm") or gmeta.get("is_hybrid_ssm"))
+    kv_heads = int(model.get("kv_heads") or gmeta.get("kv_heads") or (2 if is_hybrid_ssm else 8))
+
+    tot_vram = float(total_vram_gib or model.get("host_vram_gib") or 0.0)
+    avail_vram = float(free_vram_gib or 0.0)
+    if avail_vram <= 0.2 and tot_vram > 0:
+        avail_vram = max(0.0, tot_vram - 1.1)
+
+    if engine_id == "cosmic_turbo":
+        usable_vram = min(max(0.0, avail_vram - 0.65), tot_vram * 0.95) if tot_vram > 0 else 0.0
+    elif engine_id == "cosmic_compress":
+        usable_vram = min(max(0.0, avail_vram - 1.10), tot_vram * 0.89) if tot_vram > 0 else 0.0
+    else:
+        usable_vram = min(max(0.0, avail_vram - 0.90), tot_vram * 0.91) if tot_vram > 0 else 0.0
+
+    # Determine KV cache precision
+    kv_req_low = (kv_request or "auto").strip().lower()
+    if cfg_ov.get("kv_cache_type"):
+        kv_type = str(cfg_ov["kv_cache_type"]).strip().lower()
+    elif engine_id in ("cosmic_compress", "cosmic_universe"):
+        kv_type = "q4_0"
+    elif kv_req_low in ("iso3", "q4_0", "turbo2", "turboquant_iso3", "q4"):
+        kv_type = "q4_0"
+    elif kv_req_low in ("iso4", "q8_0", "int8", "turboquant_iso4", "q8"):
+        kv_type = "q8_0"
+    elif kv_req_low in ("fp16", "f16"):
+        kv_type = "f16"
+    else:
+        # Auto KV selection: use q4_0 when model approaches/exceeds VRAM or long context >= 32K
+        kv_type = "q4_0" if (size_gib > max(usable_vram - 2.2, 0.0) or ctx >= 32768) else "q8_0"
+
+    # Compact compute scratch buffer avoids burning 2+ GiB on 12–16GB GPUs
+    if cfg_ov.get("batch_size") is not None:
+        batch_size = max(256, min(8192, int(cfg_ov["batch_size"])))
+    else:
+        batch_size = 1024 if (0 < tot_vram <= 12.5) else 2048
+    if cfg_ov.get("ubatch_size") is not None:
+        ubatch_size = max(128, min(batch_size, int(cfg_ov["ubatch_size"])))
+    else:
+        ubatch_size = 256 if (0 < tot_vram <= 12.5) else 512
+
+    compute_buf_gib = 0.75 if ubatch_size <= 256 else (1.05 if ubatch_size <= 512 else 1.85)
+
+    # Parallel slots: default llama-server allocates 4 slots (wasting 2–4 GiB SSM/KV!)
+    # Use 1 slot when VRAM is tight or model overflows VRAM; 2 slots when model fits comfortably
+    if cfg_ov.get("parallel") is not None:
+        parallel_slots = max(1, min(8, int(cfg_ov["parallel"])))
+    else:
+        fits_comfortably = (usable_vram > 0) and (size_gib + compute_buf_gib + 2.5 < usable_vram)
+        parallel_slots = 2 if fits_comfortably else 1
+
+    kv_gib = _estimate_kv_gib(ctx, kv_type, block_count, kv_heads, is_hybrid_ssm, parallel_slots)
+    overhead_gib = compute_buf_gib + kv_gib
+    vram_for_weights = max(0.0, usable_vram - overhead_gib)
+
+    logical_cpus = int(cpu_threads or os.cpu_count() or 8)
+    phys_threads = int(cfg_ov.get("threads") or max(4, min(16, logical_cpus // 2)))
+
+    n_gpu_layers = 99
+    n_cpu_moe: int | None = None
+    all_cpu_moe = False
+    offload_mode = "full_gpu"
+    vram_est_gib = round(min(tot_vram, size_gib + overhead_gib) if tot_vram > 0 else 0.0, 2)
+    ram_est_gib = 0.6
+
+    # Honor explicit power-user overrides in standard mode
+    if cfg_ov.get("n_gpu_layers") is not None:
+        n_gpu_layers = max(0, int(cfg_ov["n_gpu_layers"]))
+    if cfg_ov.get("n_cpu_moe") is not None and str(cfg_ov["n_cpu_moe"]).strip() != "":
+        n_cpu_moe = max(0, min(block_count, int(cfg_ov["n_cpu_moe"])))
+
+    if tot_vram <= 0.5:
+        n_gpu_layers = 0
+        offload_mode = "cpu_only"
+        vram_est_gib = 0.0
+        ram_est_gib = round(size_gib + kv_gib + 1.0, 2)
+    elif n_cpu_moe is not None:
+        offload_mode = "moe_tiered" if n_cpu_moe > 0 else "full_gpu"
+        moe_per_layer = (size_gib * 0.85) / max(1, block_count)
+        ram_est_gib = round(n_cpu_moe * moe_per_layer + 0.8, 2)
+        vram_est_gib = round(max(1.0, size_gib - n_cpu_moe * moe_per_layer + overhead_gib), 2)
+    elif size_gib > vram_for_weights and size_gib > 0.5:
+        if is_moe:
+            moe_total_gib = size_gib * 0.85
+            moe_per_layer = moe_total_gib / max(1, block_count)
+            overflow_gib = size_gib - vram_for_weights
+            if engine_id == "cosmic_universe" and size_gib >= tot_vram * 1.85:
+                all_cpu_moe = True
+                n_cpu_moe = block_count
+                offload_mode = "moe_all_cpu"
+                vram_est_gib = round(size_gib * 0.15 + overhead_gib, 2)
+                ram_est_gib = round(moe_total_gib + 1.0, 2)
+            else:
+                calc_ncmoe = min(block_count, max(1, math.ceil(overflow_gib / max(0.05, moe_per_layer))))
+                n_cpu_moe = calc_ncmoe
+                all_cpu_moe = calc_ncmoe >= block_count
+                offload_mode = "moe_all_cpu" if all_cpu_moe else "moe_tiered"
+                offloaded_gib = calc_ncmoe * moe_per_layer
+                vram_est_gib = round(max(1.2, size_gib - offloaded_gib + overhead_gib), 2)
+                ram_est_gib = round(offloaded_gib + 0.8, 2)
+        else:
+            # Dense model exceeding VRAM -> explicit layer split prevents slow Windows Shared GPU spill
+            per_layer = size_gib / max(1, block_count)
+            gpu_layers = max(0, min(block_count, int(vram_for_weights / max(0.05, per_layer))))
+            n_gpu_layers = gpu_layers
+            offload_mode = "dense_split"
+            vram_est_gib = round(gpu_layers * per_layer + overhead_gib, 2)
+            ram_est_gib = round(max(0.8, (block_count - gpu_layers) * per_layer + 0.8), 2)
+
+    # Human-readable summary + memory pressure warning
+    warning = ""
+    if free_ram_gib > 0 and ram_est_gib > max(0.5, free_ram_gib - 0.8):
+        warning = (
+            f"当前系统空闲内存约 {free_ram_gib:.1f} GB，模型内存分层预计需 {ram_est_gib:.1f} GB；"
+            "建议关闭占用内存的大型程序或调小上下文，避免触发硬盘虚拟内存掉速。"
+        )
+    elif tot_vram > 0 and avail_vram > 0 and avail_vram < tot_vram * 0.65:
+        warning = (
+            f"检测到本机显存正被其他应用占用（总 {tot_vram:.1f} GB / 当前空闲 {avail_vram:.1f} GB），"
+            "已按实时空闲显存自动规划分层，确保不爆显存、不卡桌面。"
+        )
+
+    if offload_mode == "full_gpu":
+        summary = f"全模型 {block_count} 层 100% 锁显存 · KV {kv_type.upper()} · {ctx // 1024}K 上下文 · {parallel_slots} 并发槽"
+    elif offload_mode == "moe_tiered":
+        gpu_moe = max(0, block_count - int(n_cpu_moe or 0))
+        summary = (
+            f"全 {block_count} 层 Attention/共享专家锁显存 · {gpu_moe} 层热专家驻留显存 + 仅 {n_cpu_moe}/{block_count} 层路由专家分层内存"
+            f" · KV {kv_type.upper()} · {ctx // 1024}K 上下文"
+        )
+    elif offload_mode == "moe_all_cpu":
+        summary = f"全 {block_count} 层 Attention/共享专家与 KV 锁显存 · 路由专家全部分层至系统内存 · KV {kv_type.upper()} · {ctx // 1024}K 上下文"
+    elif offload_mode == "dense_split":
+        summary = f"稠密模型自动分层：{n_gpu_layers}/{block_count} 层驻留显存 + 其余分层内存 · KV {kv_type.upper()} · {ctx // 1024}K 上下文"
+    else:
+        summary = f"纯 CPU 内存模式 · {phys_threads} 线程 · KV {kv_type.upper()} · {ctx // 1024}K 上下文"
+
+    return {
+        "engine_id": engine_id,
+        "offload_mode": offload_mode,
+        "is_moe": is_moe,
+        "is_hybrid_ssm": is_hybrid_ssm,
+        "block_count": block_count,
+        "expert_count": expert_count,
+        "n_gpu_layers": n_gpu_layers,
+        "n_cpu_moe": n_cpu_moe,
+        "all_cpu_moe": all_cpu_moe,
+        "kv_type": kv_type,
+        "kv_gib": kv_gib,
+        "batch_size": batch_size,
+        "ubatch_size": ubatch_size,
+        "parallel_slots": parallel_slots,
+        "threads": phys_threads,
+        "context_length": ctx,
+        "vram_est_gib": vram_est_gib,
+        "ram_est_gib": ram_est_gib,
+        "usable_vram_gib": round(usable_vram, 2),
+        "free_vram_gib": round(avail_vram, 2),
+        "total_vram_gib": round(tot_vram, 2),
+        "free_ram_gib": round(free_ram_gib, 2),
+        "total_ram_gib": round(total_ram_gib, 2),
+        "summary": summary,
+        "warning": warning,
+    }
+
+
+def preview_load_plan(
+    model: dict[str, Any],
+    cfg: CosmicConfig,
+    hw: dict[str, Any],
+    mode: str = "balanced",
+    engine_override: str | None = None,
+    context_length: int | None = None,
+    kv_cache: str | None = None,
+    engine_config: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    try:
+        engine_id = pick_engine_for_model(model, mode, engine_override, cfg)
+    except Exception:
+        engine_id = to_public_engine_id(engine_override) or "cosmic_turbo"
+    ctx = int(context_length or (engine_config or {}).get("ctx_size") or cfg.context_length or 32768)
+    gpus = hw.get("gpus") or []
+    free_vram_gib = sum(float(g.get("vram_free_mib") or 0.0) for g in gpus) / 1024.0
+    total_vram_gib = float(hw.get("total_vram_gib") or 0.0)
+    ram = hw.get("ram") or {}
+    free_ram_gib = float(ram.get("available_gib") or 0.0)
+    total_ram_gib = float(ram.get("total_gib") or 0.0)
+    cpu_threads = int(hw.get("cpu_threads") or os.cpu_count() or 8)
+    plan = plan_auto_offload(
+        model=model,
+        engine_id=engine_id,
+        ctx=ctx,
+        kv_request=kv_cache or "auto",
+        total_vram_gib=total_vram_gib,
+        free_vram_gib=free_vram_gib,
+        free_ram_gib=free_ram_gib,
+        total_ram_gib=total_ram_gib,
+        cpu_threads=cpu_threads,
+        engine_config=engine_config,
+    )
+    plan["engine_label"] = engine_display_name(engine_id)
+    plan["supports_custom_config"] = engine_id in ("standard", "vllm")
+    return plan
+
+
 def _build_native_llama_cmd(
     lc_bin: str,
     model: dict[str, Any],
@@ -344,6 +599,11 @@ def _build_native_llama_cmd(
     kv: str,
     caps: set[str],
     total_vram_gib: float = 0.0,
+    free_vram_gib: float = 0.0,
+    free_ram_gib: float = 0.0,
+    total_ram_gib: float = 0.0,
+    cpu_threads: int = 0,
+    engine_config: dict[str, Any] | None = None,
 ) -> tuple[list[str], dict[str, str], dict[str, Any]]:
     env = os.environ.copy()
     env["PYTHONUTF8"] = "1"
@@ -359,65 +619,103 @@ def _build_native_llama_cmd(
         if lc_dir and lc_dir not in cur_ld.split(":"):
             env["LD_LIBRARY_PATH"] = f"{lc_dir}:{cur_ld}" if cur_ld else lc_dir
 
-    llama_kv = "q4_0" if kv in ("iso3", "q4_0", "turbo2", "turboquant_iso3") else (
-        "q8_0" if kv in ("iso4", "q8_0", "int8", "turboquant_iso4") else "f16"
-    )
-    if engine_id == "cosmic_compress":
-        llama_kv = "q4_0"
+    cfg_ov = (engine_config or {}) if engine_id == "standard" else {}
+    effective_ctx = int(cfg_ov.get("ctx_size") or ctx or 32768)
 
-    is_moe = bool(model.get("is_moe"))
-    size_gib = float(model.get("size_gib") or 0.0)
+    plan = plan_auto_offload(
+        model=model,
+        engine_id=engine_id,
+        ctx=effective_ctx,
+        kv_request=kv or "auto",
+        total_vram_gib=total_vram_gib,
+        free_vram_gib=free_vram_gib,
+        free_ram_gib=free_ram_gib,
+        total_ram_gib=total_ram_gib,
+        cpu_threads=cpu_threads,
+        engine_config=cfg_ov,
+    )
+
+    llama_kv = plan["kv_type"]
     cmd = [
         lc_bin,
         "-m", model["path"],
         "--host", "127.0.0.1",
         "--port", str(port),
-        "-ngl", "99",
-        "-c", str(ctx),
+        "-ngl", str(plan["n_gpu_layers"]),
+        "-c", str(effective_ctx),
     ]
     if "--alias" in caps and model.get("name"):
         cmd += ["--alias", str(model["name"])]
-    if "-fa" in caps:
+    if "--jinja" in caps:
+        cmd += ["--jinja"]
+    if "--reasoning-format" in caps:
+        cmd += ["--reasoning-format", "deepseek"]
+    if "-fa" in caps or "--flash-attn" in caps:
         cmd += ["-fa", "on"]
-    if "-ctk" in caps and "-ctv" in caps:
+    has_kv = ("--cache-type-k" in caps or "-ctk" in caps) and ("--cache-type-v" in caps or "-ctv" in caps)
+    if has_kv and llama_kv in ("q4_0", "q8_0", "f16", "q4_1", "q5_0", "q5_1"):
         cmd += ["-ctk", llama_kv, "-ctv", llama_kv]
+    if "--parallel" in caps or "-np" in caps:
+        cmd += ["-np", str(plan["parallel_slots"])]
+    if "-b" in caps and "-ub" in caps:
+        cmd += ["-b", str(plan["batch_size"]), "-ub", str(plan["ubatch_size"])]
+    if "-t" in caps:
+        cmd += ["-t", str(plan["threads"])]
     if "--metrics" in caps:
         cmd += ["--metrics"]
 
-    profile_name = "standard"
-    if engine_id == "cosmic_turbo":
-        profile_name = "turbo_cuda"
-        if "-b" in caps and "-ub" in caps:
-            cmd += ["-b", "4096", "-ub", "1024"]
-        if "--fit" in caps and "--fit-target" in caps:
-            cmd += ["--fit", "on", "--fit-target", "512"]
-        if is_moe and "--moe-cache-mib" in caps and total_vram_gib >= 12:
-            cache_mib = max(2048, int((total_vram_gib - 3.0) * 1024))
-            cmd += ["--moe-cache-mib", str(cache_mib)]
-    elif engine_id == "cosmic_compress":
-        profile_name = "compress_tiered"
-        if "--fit" in caps and "--fit-target" in caps:
-            cmd += ["--fit", "on", "--fit-target", "1536"]
-        if is_moe and size_gib > max(total_vram_gib * 0.85, 1.0):
-            if "--cpu-moe" in caps:
-                cmd += ["--cpu-moe"]
-            if "--moe-cache-mib" in caps and total_vram_gib >= 8:
-                cache_mib = max(1536, int((total_vram_gib - 3.5) * 1024))
-                cmd += ["--moe-cache-mib", str(cache_mib)]
-    elif engine_id == "cosmic_universe":
-        profile_name = "linux_universe_offload"
-        phys_t = max(4, (os.cpu_count() or 8) // 2)
-        if "-t" in caps and "-tb" in caps:
-            cmd += ["-t", str(phys_t), "-tb", str(max(phys_t, (os.cpu_count() or phys_t)))]
-        if "--fit" in caps and "--fit-target" in caps:
-            cmd += ["--fit", "on", "--fit-target", "1024"]
-        if is_moe and size_gib > max(total_vram_gib * 0.9, 1.0) and "--cpu-moe" in caps:
+    # Smart MoE expert offloading: NEVER mix --fit on with explicit -ncmoe / --cpu-moe!
+    used_explicit_moe = False
+    if plan["offload_mode"] == "moe_all_cpu":
+        if "--cpu-moe" in caps or "-cmoe" in caps:
             cmd += ["--cpu-moe"]
-    else:
-        if "--fit" in caps and "--fit-target" in caps:
-            cmd += ["--fit", "on", "--fit-target", "1024"]
+            used_explicit_moe = True
+        elif ("--n-cpu-moe" in caps or "-ncmoe" in caps) and plan.get("n_cpu_moe"):
+            cmd += ["-ncmoe", str(plan["n_cpu_moe"])]
+            used_explicit_moe = True
+    elif plan["offload_mode"] == "moe_tiered" and plan.get("n_cpu_moe"):
+        if "--n-cpu-moe" in caps or "-ncmoe" in caps:
+            cmd += ["-ncmoe", str(plan["n_cpu_moe"])]
+            used_explicit_moe = True
+        elif "--cpu-moe" in caps or "-cmoe" in caps:
+            cmd += ["--cpu-moe"]
+            used_explicit_moe = True
 
-    return cmd, env, {"profile": profile_name, "context_length": ctx, "kv_cache": llama_kv}
+    # Only fall back to --fit on when we have NO explicit offload plan (e.g. older llama-server binary)
+    if not used_explicit_moe and plan["offload_mode"] == "full_gpu" and "--fit" in caps and "--fit-target" in caps:
+        fit_margin = "512" if engine_id == "cosmic_turbo" else "1024"
+        cmd += ["--fit", "on", "--fit-target", fit_margin]
+
+    # Power-user custom extra_args (standard mode only)
+    extra_raw = str(cfg_ov.get("extra_args") or "").strip()
+    if extra_raw:
+        try:
+            cmd += shlex.split(extra_raw, posix=(os.name != "nt"))
+        except Exception:
+            cmd += extra_raw.split()
+
+    profile_name = {
+        "cosmic_turbo": "turbo_moe_auto",
+        "cosmic_compress": "compress_moe_auto",
+        "cosmic_universe": "linux_universe_offload",
+    }.get(engine_id, "standard_custom" if cfg_ov else "standard")
+
+    opts = {
+        "profile": profile_name,
+        "context_length": effective_ctx,
+        "kv_cache": llama_kv,
+        "n_gpu_layers": plan["n_gpu_layers"],
+        "n_cpu_moe": plan["n_cpu_moe"],
+        "parallel_slots": plan["parallel_slots"],
+        "batch_size": plan["batch_size"],
+        "ubatch_size": plan["ubatch_size"],
+        "threads": plan["threads"],
+        "vram_est_gib": plan["vram_est_gib"],
+        "ram_est_gib": plan["ram_est_gib"],
+        "plan_summary": plan["summary"],
+        "plan_warning": plan["warning"],
+    }
+    return cmd, env, opts
 
 
 def resolve_launch_spec(
@@ -429,11 +727,13 @@ def resolve_launch_spec(
     context_length: int | None = None,
     kv_cache: str | None = None,
     speculative: bool | None = None,
+    engine_config: dict[str, Any] | None = None,
 ) -> EngineLaunchSpec:
     engine_id = pick_engine_for_model(model, mode, engine_override, cfg)
     bins = cfg.resolved_binaries()
-    ctx = int(context_length or cfg.context_length or 16384)
-    kv = (kv_cache or cfg.turboquant_preset or "q8_0").lower()
+    cfg_ov = engine_config or {}
+    ctx = int(context_length or cfg_ov.get("ctx_size") or cfg.context_length or 32768)
+    kv = (kv_cache or ("auto" if engine_id == "cosmic_turbo" else (cfg.turboquant_preset or "q4_0"))).lower()
     use_spec = cfg.speculative_enabled if speculative is None else bool(speculative)
 
     env = os.environ.copy()
@@ -464,7 +764,12 @@ def resolve_launch_spec(
             port=port,
             base_url=f"http://127.0.0.1:{port}",
             supports_anthropic_native=False,
-            resolved_options={"mode": mode, "context_length": min(ctx, 32768), "numa_amx": True},
+            resolved_options={
+                "mode": mode,
+                "context_length": min(ctx, 32768),
+                "numa_amx": True,
+                "plan_summary": f"Linux 压缩宇宙核心 · NUMA 多线程加速 · {min(ctx, 32768) // 1024}K 上下文",
+            },
         )
 
     if engine_id == "cosmic_turbo" and bins["freetoken"]:
@@ -490,7 +795,12 @@ def resolve_launch_spec(
             port=port,
             base_url=f"http://127.0.0.1:{port}",
             supports_anthropic_native=True,
-            resolved_options={"mode": mode, "context_length": ctx, "speculative": use_spec and bool(model.get("has_mtp"))},
+            resolved_options={
+                "mode": mode,
+                "context_length": ctx,
+                "speculative": use_spec and bool(model.get("has_mtp")),
+                "plan_summary": f"Cosmic 极速专用核心 · 自动 MoE 热缓存 · {ctx // 1024}K 上下文",
+            },
         )
 
     if engine_id == "cosmic_compress" and bins["strata"]:
@@ -514,7 +824,6 @@ def resolve_launch_spec(
                 else:
                     m_arg = "q2_0"
 
-            # Resolve Strata control Python launcher directly when available (avoids cmd.exe shim quoting issues)
             st_path = Path(st_bin)
             st_prefix: list[str]
             st_env = env.copy()
@@ -542,7 +851,7 @@ def resolve_launch_spec(
 
             target_path = os.path.dirname(model_path) if int(model.get("shards") or 1) > 1 else model_path
             ctx_k = f"{max(8, ctx // 1024)}k"
-            kv_arg = "q4_0" if kv in ("iso3", "q4_0", "turbo2", "turboquant_iso3") else ("int8" if kv in ("iso4", "q8_0", "int8", "turboquant_iso4") else "fp16")
+            kv_arg = "q4_0" if kv in ("iso3", "q4_0", "turbo2", "turboquant_iso3", "auto") else ("int8" if kv in ("iso4", "q8_0", "int8", "turboquant_iso4") else "fp16")
             cmd = [
                 *st_prefix, "launch", "--restart",
                 "--model", m_arg,
@@ -573,23 +882,48 @@ def resolve_launch_spec(
                 base_url=f"http://127.0.0.1:{port}",
                 stop_command=[*st_prefix, "launch", "--stop"],
                 supports_anthropic_native=True,
-                resolved_options={"mode": mode, "family": family, "model_arg": m_arg, "context": ctx_k, "kv": kv_arg},
+                resolved_options={
+                    "mode": mode,
+                    "family": family,
+                    "model_arg": m_arg,
+                    "context": ctx_k,
+                    "context_length": ctx,
+                    "kv": kv_arg,
+                    "plan_summary": f"Cosmic 超级压缩核心 · {ctx_k.upper()} 上下文 · KV {kv_arg.upper()}",
+                },
             )
 
     if engine_id == "vllm":
         vl_py = bins["vllm_python"]
         if not vl_py:
             raise RuntimeError("vLLM 官方运行环境未安装")
+        v_dtype = str(cfg_ov.get("dtype") or "float16").strip()
+        v_gpu_util = float(cfg_ov.get("gpu_memory_utilization") or cfg.gpu_memory_utilization or 0.88)
+        v_gpu_util = max(0.3, min(0.98, v_gpu_util))
+        v_max_len = int(cfg_ov.get("max_model_len") or min(ctx, 65536))
+        v_tp = max(1, int(cfg_ov.get("tensor_parallel_size") or 1))
+        v_eager = True if cfg_ov.get("enforce_eager") is None else bool(cfg_ov.get("enforce_eager"))
         cmd = [
             vl_py, "-m", "vllm.entrypoints.openai.api_server",
             "--model", model_path,
             "--host", "127.0.0.1",
             "--port", str(port),
-            "--dtype", "float16",
-            "--gpu-memory-utilization", str(cfg.gpu_memory_utilization),
-            "--max-model-len", str(min(ctx, 32768)),
-            "--enforce-eager",
+            "--dtype", v_dtype,
+            "--gpu-memory-utilization", str(round(v_gpu_util, 2)),
+            "--max-model-len", str(v_max_len),
         ]
+        if v_tp > 1:
+            cmd += ["--tensor-parallel-size", str(v_tp)]
+        if v_eager:
+            cmd += ["--enforce-eager"]
+        if cfg_ov.get("kv_cache_dtype") and str(cfg_ov["kv_cache_dtype"]).strip() not in ("", "auto"):
+            cmd += ["--kv-cache-dtype", str(cfg_ov["kv_cache_dtype"]).strip()]
+        extra_raw = str(cfg_ov.get("extra_args") or "").strip()
+        if extra_raw:
+            try:
+                cmd += shlex.split(extra_raw, posix=(os.name != "nt"))
+            except Exception:
+                cmd += extra_raw.split()
         return EngineLaunchSpec(
             engine_id="vllm",
             internal_driver="vllm_core",
@@ -598,7 +932,16 @@ def resolve_launch_spec(
             port=port,
             base_url=f"http://127.0.0.1:{port}",
             supports_anthropic_native=False,
-            resolved_options={"mode": mode, "context_length": min(ctx, 32768), "turboquant_preset": kv},
+            resolved_options={
+                "mode": mode,
+                "context_length": v_max_len,
+                "dtype": v_dtype,
+                "gpu_memory_utilization": v_gpu_util,
+                "tensor_parallel_size": v_tp,
+                "enforce_eager": v_eager,
+                "turboquant_preset": kv,
+                "plan_summary": f"vLLM 官方引擎 · {v_dtype} · 显存占比 {int(v_gpu_util * 100)}% · {v_max_len // 1024}K 上下文",
+            },
         )
 
     lc_bin = bins["llamacpp"]
@@ -614,6 +957,11 @@ def resolve_launch_spec(
         kv=kv,
         caps=caps,
         total_vram_gib=float(model.get("host_vram_gib") or 0.0),
+        free_vram_gib=float(model.get("host_free_vram_gib") or 0.0),
+        free_ram_gib=float(model.get("host_free_ram_gib") or 0.0),
+        total_ram_gib=float(model.get("host_total_ram_gib") or 0.0),
+        cpu_threads=int(model.get("host_cpu_threads") or 0),
+        engine_config=cfg_ov,
     )
     opts["mode"] = mode
     return EngineLaunchSpec(

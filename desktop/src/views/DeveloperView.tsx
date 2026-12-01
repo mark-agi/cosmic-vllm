@@ -2,17 +2,31 @@ import React, { useEffect, useRef, useState } from "react";
 import gsap from "gsap";
 import { useGSAP } from "@gsap/react";
 import { api, formatEngineLabel } from "../lib/api";
-import type { CosmicAccountStatus, GatewayLogEntry, LocalModel, PluginsPayload, RuntimeStatus, TunnelStatus } from "../types";
+import type {
+  CosmicAccountStatus,
+  GatewayApiKeyItem,
+  GatewayLivePayload,
+  GatewayLogEntry,
+  LocalModel,
+  PluginsPayload,
+  RuntimeStatus,
+  TunnelStatus,
+} from "../types";
 import {
   CosmicLogo,
+  IconBolt,
   IconBot,
   IconCheck,
   IconCloud,
   IconCopy,
   IconGlobe,
   IconNetwork,
+  IconPlus,
   IconRefresh,
+  IconStop,
   IconTerminal,
+  IconTrash,
+  ModelAvatar,
 } from "../components/Icons";
 
 gsap.registerPlugin(useGSAP);
@@ -23,14 +37,29 @@ interface Props {
   tunnel: TunnelStatus | null;
   account: CosmicAccountStatus | null;
   models: LocalModel[];
+  onOpenLoadModal?: () => void;
+  onEject?: () => Promise<void>;
   onRefreshAll: () => void;
 }
 
 type SnippetTab = "curl" | "python" | "claude" | "codex";
 
-export const DeveloperView: React.FC<Props> = ({ runtime, plugins, tunnel, account, models, onRefreshAll }) => {
+export const DeveloperView: React.FC<Props> = ({
+  runtime,
+  plugins,
+  tunnel,
+  account,
+  models,
+  onOpenLoadModal,
+  onEject,
+  onRefreshAll,
+}) => {
   const rootRef = useRef<HTMLDivElement | null>(null);
   const [logs, setLogs] = useState<GatewayLogEntry[]>([]);
+  const [live, setLive] = useState<GatewayLivePayload | null>(null);
+  const [extraKeys, setExtraKeys] = useState<GatewayApiKeyItem[]>([]);
+  const [newKeyName, setNewKeyName] = useState<string>("");
+  const [keyBusy, setKeyBusy] = useState<boolean>(false);
   const [apiKey, setApiKey] = useState<string>("");
   const [dashboardPin, setDashboardPin] = useState<string>("");
   const [pinBusy, setPinBusy] = useState<boolean>(false);
@@ -78,11 +107,47 @@ export const DeveloperView: React.FC<Props> = ({ runtime, plugins, tunnel, accou
 
   useEffect(() => {
     api.config().then((c) => setApiKey(String(c.api_key || ""))).catch(() => {});
-    const poll = () => api.gatewayLogs().then((r) => setLogs(r.entries)).catch(() => {});
+    api.gatewayKeys().then((r) => {
+      if (r.primary_key) setApiKey(r.primary_key);
+      setExtraKeys(r.keys || []);
+    }).catch(() => {});
+    const poll = () => {
+      api.gatewayLive().then((r) => {
+        setLive(r);
+        setLogs(r.recent_logs || []);
+      }).catch(() => {
+        api.gatewayLogs().then((r) => setLogs(r.entries)).catch(() => {});
+      });
+    };
     poll();
-    const t = window.setInterval(poll, 4000);
+    const t = window.setInterval(poll, 1600);
     return () => window.clearInterval(t);
   }, []);
+
+  const handleCreateExtraKey = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setKeyBusy(true);
+    try {
+      const res = await api.createGatewayKey(newKeyName.trim());
+      setExtraKeys(res.keys || []);
+      setNewKeyName("");
+      notify(`已生成新密钥「${res.key.name}」，可单独分发给客户端或团队成员`);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), "err");
+    } finally {
+      setKeyBusy(false);
+    }
+  };
+
+  const handleDeleteExtraKey = async (id: string) => {
+    try {
+      const res = await api.deleteGatewayKey(id);
+      setExtraKeys(res.keys || []);
+      notify("已删除该子密钥");
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), "err");
+    }
+  };
 
   useEffect(() => {
     if (tunnel?.api_key) setApiKey(tunnel.api_key);
@@ -296,6 +361,158 @@ MODEL=${modelId}`,
           {toast.text}
         </div>
       )}
+
+      {/* NEW v2.5.0 Live Compute, Quick Model Switcher & Concurrency Command Center */}
+      <div className="glass-card hud-card dev-stagger" style={{ padding: "18px 20px", display: "flex", flexDirection: "column", gap: 14 }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 12 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 12, minWidth: 0, flex: "1 1 320px" }}>
+            <ModelAvatar
+              avatarUrl={runtime?.model?.avatar_url}
+              vendor={runtime?.model?.vendor}
+              name={runtime?.model?.name || "CosmicVLLM"}
+              size={46}
+            />
+            <div style={{ minWidth: 0 }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                <span style={{ fontWeight: 800, fontSize: 15, color: "var(--ink)" }}>
+                  {runtime?.status === "ready" && runtime.model
+                    ? runtime.model.name
+                    : runtime?.status === "loading"
+                      ? `正在加载 ${runtime.model?.name || "模型"} (${runtime.load_progress_pct ?? 10}%)`
+                      : "当前未挂载推理模型"}
+                </span>
+                <span className={`tag ${runtime?.status === "ready" ? "ok" : runtime?.status === "loading" ? "cyan" : "warn"}`}>
+                  {runtime?.status === "ready"
+                    ? `● 运行中 · ${runtime.engine_label || formatEngineLabel(runtime.engine_id)}`
+                    : runtime?.status === "loading"
+                      ? "加载中"
+                      : "空闲待命"}
+                </span>
+                {runtime?.context_length && (
+                  <span className="tag">{Math.round(runtime.context_length / 1024)}K 上下文</span>
+                )}
+              </div>
+              <div style={{ fontSize: 12, color: "var(--ink-muted)", marginTop: 4 }}>
+                {runtime?.status === "loading"
+                  ? runtime.load_stage || "正在将权重写入显存与内存…"
+                  : runtime?.plan_summary || "在网关页即可直接切换/加载模型，实时监控每一笔远程与本地并发调用"}
+              </div>
+            </div>
+          </div>
+
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+            {onOpenLoadModal && (
+              <button type="button" className="btn btn-primary" onClick={onOpenLoadModal}>
+                <IconBolt size={14} />
+                {runtime?.status === "ready" ? "查看 / 切换模型" : runtime?.status === "loading" ? "查看加载进度" : "加载模型"}
+              </button>
+            )}
+            {runtime?.status === "ready" && onEject && (
+              <button type="button" className="btn btn-danger" onClick={() => void onEject()}>
+                <IconStop size={13} /> 卸载释放显存
+              </button>
+            )}
+          </div>
+        </div>
+
+        {runtime?.status === "loading" && (
+          <div className="progress-track" style={{ height: 7 }}>
+            <div
+              className="progress-fill"
+              style={{
+                width: `${Math.max(8, Math.min(100, runtime.load_progress_pct ?? 10))}%`,
+                background: "linear-gradient(90deg, #0ea5e9, #6366f1)",
+                transition: "width 0.35s ease",
+              }}
+            />
+          </div>
+        )}
+
+        {/* 4 Live Concurrency & Hardware Telemetry Tiles */}
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(4, minmax(0, 1fr))", gap: 10 }}>
+          <div className="glass-card-subtle" style={{ padding: "10px 12px" }}>
+            <div style={{ fontSize: 11, color: "var(--ink-muted)" }}>实时并发任务</div>
+            <div style={{ fontSize: 20, fontWeight: 900, fontFamily: "var(--font-mono)", color: (live?.stats.active_count || 0) > 0 ? "var(--ok)" : "var(--ink)", marginTop: 2 }}>
+              {live?.stats.active_count ?? 0}
+              <span style={{ fontSize: 11.5, fontWeight: 600, color: "var(--ink-muted)", marginLeft: 5 }}>进行中</span>
+            </div>
+          </div>
+          <div className="glass-card-subtle" style={{ padding: "10px 12px" }}>
+            <div style={{ fontSize: 11, color: "var(--ink-muted)" }}>近期平均速度</div>
+            <div style={{ fontSize: 20, fontWeight: 900, fontFamily: "var(--font-mono)", color: "var(--cyan-500)", marginTop: 2 }}>
+              {live?.stats.avg_tps ? `${live.stats.avg_tps}` : "--"}
+              <span style={{ fontSize: 11.5, fontWeight: 600, color: "var(--ink-muted)", marginLeft: 4 }}>tok/s</span>
+            </div>
+          </div>
+          <div className="glass-card-subtle" style={{ padding: "10px 12px" }}>
+            <div style={{ fontSize: 11, color: "var(--ink-muted)" }}>GPU 显存与负载</div>
+            <div style={{ fontSize: 15, fontWeight: 800, fontFamily: "var(--font-mono)", color: "var(--ink)", marginTop: 5 }}>
+              {live?.hardware?.gpus?.[0]
+                ? `${(live.hardware.gpus[0].vram_used_mib / 1024).toFixed(1)}/${(live.hardware.gpus[0].vram_total_mib / 1024).toFixed(0)}G · ${live.hardware.gpus[0].utilization_pct}%`
+                : "--"}
+            </div>
+          </div>
+          <div className="glass-card-subtle" style={{ padding: "10px 12px" }}>
+            <div style={{ fontSize: 11, color: "var(--ink-muted)" }}>累计请求 / 异常</div>
+            <div style={{ fontSize: 18, fontWeight: 800, fontFamily: "var(--font-mono)", color: "var(--ink)", marginTop: 3 }}>
+              {live?.stats.total_requests ?? logs.length}
+              <span style={{ fontSize: 12, color: (live?.stats.error_count || 0) > 0 ? "var(--danger)" : "var(--ok)", marginLeft: 6 }}>
+                ({live?.stats.error_count ?? 0} 异常)
+              </span>
+            </div>
+          </div>
+        </div>
+
+        {/* Live In-Flight Active Tasks Monitor */}
+        {(live?.active_tasks?.length || 0) > 0 && (
+          <div
+            style={{
+              padding: "10px 12px",
+              borderRadius: 12,
+              background: "rgba(14,165,233,0.08)",
+              border: "1px solid rgba(14,165,233,0.26)",
+              display: "flex",
+              flexDirection: "column",
+              gap: 8,
+            }}
+          >
+            <div style={{ fontSize: 12, fontWeight: 800, color: "var(--cyan-500)" }}>
+              ⚡ 正在执行的并发任务 ({live!.active_tasks.length})
+            </div>
+            {live!.active_tasks.map((task) => (
+              <div
+                key={task.id}
+                style={{
+                  display: "flex",
+                  justifyContent: "space-between",
+                  alignItems: "center",
+                  flexWrap: "wrap",
+                  gap: 8,
+                  padding: "7px 10px",
+                  borderRadius: 9,
+                  background: "var(--glass-input)",
+                  fontSize: 12,
+                  fontFamily: "var(--font-mono)",
+                }}
+              >
+                <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                  <span className="status-dot loading" />
+                  <strong>{task.source}</strong>
+                  <span style={{ color: "var(--ink-muted)" }}>{task.model}</span>
+                  <span className="tag cyan" style={{ height: 20, fontSize: 10.5 }}>
+                    {task.status === "prefill" ? "首字预填充中" : "高速生成中"}
+                  </span>
+                </span>
+                <span style={{ color: "var(--ink-secondary)" }}>
+                  {task.tokens} tok · {task.tps > 0 ? `${task.tps} tok/s · ` : ""}
+                  {task.ttft_ms ? `首字 ${task.ttft_ms}ms · ` : ""}
+                  已耗时 {(task.elapsed_ms / 1000).toFixed(1)}s
+                </span>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
 
       {/* Futuristic Interactive Architecture Pipeline Visual */}
       <div className="glass-card hud-card dev-stagger" style={{ padding: "16px 22px" }}>
@@ -705,6 +922,66 @@ MODEL=${modelId}`,
         )}
       </div>
 
+      {/* Multi-API-Key Manager */}
+      <div className="glass-card dev-stagger" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+          <div>
+            <div style={{ fontWeight: 800, fontSize: 14.5 }}>🔑 多密钥权限管理（支持为不同设备/团队分配独立 API Key）</div>
+            <div style={{ fontSize: 12, color: "var(--ink-muted)", marginTop: 2 }}>
+              所有子密钥均可用于本地、局域网与公网穿透 `/v1` 接口，随时一键新增或吊销。
+            </div>
+          </div>
+          <form onSubmit={handleCreateExtraKey} style={{ display: "flex", gap: 8, alignItems: "center" }}>
+            <input
+              type="text"
+              className="input"
+              style={{ width: 200, height: 34 }}
+              placeholder="备注名，如 Cosmic Bot / 手机"
+              value={newKeyName}
+              onChange={(e) => setNewKeyName(e.target.value)}
+            />
+            <button type="submit" className="btn btn-primary btn-sm" disabled={keyBusy}>
+              <IconPlus size={13} /> 新增密钥
+            </button>
+          </form>
+        </div>
+
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(290px, 1fr))", gap: 8 }}>
+          <div className="glass-card-subtle" style={{ padding: "9px 12px", display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+            <div style={{ minWidth: 0 }}>
+              <div style={{ fontSize: 12, fontWeight: 700, display: "flex", alignItems: "center", gap: 6 }}>
+                主密钥 <span className="tag ok" style={{ height: 18, fontSize: 10 }}>默认</span>
+              </div>
+              <div style={{ fontSize: 11.5, fontFamily: "var(--font-mono)", color: "var(--ink-muted)", overflow: "hidden", textOverflow: "ellipsis" }}>
+                {apiKey || "未设置"}
+              </div>
+            </div>
+            <button type="button" className="btn btn-sm" onClick={() => copyText("k-primary", apiKey)}>
+              {copiedId === "k-primary" ? <IconCheck size={12} /> : <IconCopy size={12} />}
+            </button>
+          </div>
+
+          {extraKeys.map((item) => (
+            <div key={item.id} className="glass-card-subtle" style={{ padding: "9px 12px", display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+              <div style={{ minWidth: 0 }}>
+                <div style={{ fontSize: 12, fontWeight: 700 }}>{item.name}</div>
+                <div style={{ fontSize: 11.5, fontFamily: "var(--font-mono)", color: "var(--ink-muted)", overflow: "hidden", textOverflow: "ellipsis" }}>
+                  {item.key}
+                </div>
+              </div>
+              <div style={{ display: "flex", gap: 4 }}>
+                <button type="button" className="btn btn-sm" onClick={() => copyText(item.id, item.key)}>
+                  {copiedId === item.id ? <IconCheck size={12} /> : <IconCopy size={12} />}
+                </button>
+                <button type="button" className="btn btn-sm btn-danger" title="吊销删除" onClick={() => void handleDeleteExtraKey(item.id)}>
+                  <IconTrash size={12} />
+                </button>
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
+
       {/* Bottom Row: Code Snippets + Gateway Logs & Optional Tailscale */}
       <div className="grid-2 dev-stagger">
         <div className="glass-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
@@ -727,17 +1004,17 @@ MODEL=${modelId}`,
         <div className="glass-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
             <div style={{ fontWeight: 800, fontSize: 14, display: "flex", alignItems: "center", gap: 8 }}>
-              <IconTerminal size={16} /> 实时网关调用日志
+              <IconTerminal size={16} /> 实时网关调用记录与诊断
             </div>
             <span className={`tag ${runtime?.status === "ready" ? "ok" : "cyan"}`}>
               {runtime?.status === "ready" ? `就绪 · ${formatEngineLabel(runtime.engine_id)}` : "网关监听 :1234"}
             </span>
           </div>
 
-          <div className="scroll-area" style={{ maxHeight: 165, display: "flex", flexDirection: "column", gap: 6 }}>
+          <div className="scroll-area" style={{ maxHeight: 210, display: "flex", flexDirection: "column", gap: 6 }}>
             {logs.length === 0 ? (
               <div style={{ fontSize: 12.5, color: "var(--ink-muted)", padding: "16px 0", textAlign: "center" }}>
-                暂无 API 请求记录 · 开启对话或通过穿透地址调用后实时展示
+                暂无 API 请求记录 · 开启对话或通过 Cosmic Bot / 穿透地址调用后实时展示速度与状态
               </div>
             ) : (
               logs.map((entry) => (
@@ -745,19 +1022,33 @@ MODEL=${modelId}`,
                   key={entry.id}
                   style={{
                     display: "flex",
-                    justifyContent: "space-between",
-                    alignItems: "center",
-                    padding: "7px 10px",
+                    flexDirection: "column",
+                    gap: 3,
+                    padding: "8px 10px",
                     borderRadius: 10,
                     background: "var(--glass-input)",
+                    border: entry.status >= 400 ? "1px solid rgba(220,38,38,0.28)" : undefined,
                     fontSize: 11.5,
                     fontFamily: "var(--font-mono)",
                   }}
                 >
-                  <span>
-                    <strong style={{ color: entry.status < 400 ? "var(--ok)" : "var(--danger)" }}>{entry.status}</strong> {entry.path} · {entry.engine}
-                  </span>
-                  <span style={{ color: "var(--ink-muted)" }}>{entry.latency_ms}ms</span>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                    <span>
+                      <strong style={{ color: entry.status < 400 ? "var(--ok)" : "var(--danger)" }}>{entry.status}</strong>{" "}
+                      {entry.source && <span style={{ color: "var(--cyan-500)" }}>[{entry.source}]</span>}{" "}
+                      {entry.path}
+                    </span>
+                    <span style={{ color: "var(--ink-muted)" }}>
+                      {entry.tps ? `${entry.tps} t/s · ` : ""}
+                      {entry.completion_tokens ? `${entry.completion_tokens} tok · ` : ""}
+                      {entry.latency_ms}ms
+                    </span>
+                  </div>
+                  {entry.error && (
+                    <div style={{ color: "var(--danger)", fontSize: 11, whiteSpace: "pre-wrap", wordBreak: "break-word" }}>
+                      错误原因：{entry.error}
+                    </div>
+                  )}
                 </div>
               ))
             )}

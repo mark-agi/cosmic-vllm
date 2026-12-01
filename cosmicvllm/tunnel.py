@@ -76,7 +76,7 @@ class _MinimalWSSClient:
             f"Connection: Upgrade\r\n"
             f"Sec-WebSocket-Key: {key}\r\n"
             f"Sec-WebSocket-Version: 13\r\n"
-            f"User-Agent: CosmicVLLM/2.4.0\r\n"
+            f"User-Agent: CosmicVLLM/2.5.0\r\n"
             f"\r\n"
         )
         self.writer.write(handshake.encode("ascii"))
@@ -248,7 +248,7 @@ class CosmicTunnelManager:
 
     async def _async_worker(self) -> None:
         local_hc = httpx.AsyncClient(
-            timeout=170.0,
+            timeout=httpx.Timeout(connect=15.0, read=600.0, write=60.0, pool=30.0),
             verify=False,
             limits=httpx.Limits(max_connections=32, max_keepalive_connections=8),
         )
@@ -334,6 +334,7 @@ class CosmicTunnelManager:
         headers = dict(msg.get("headers") or {})
         if prefix:
             headers["x-cosmic-tunnel-prefix"] = prefix
+        headers["x-cosmic-request-source"] = "tunnel"
         body_b64 = msg.get("body_b64") or ""
         body_bytes = base64.b64decode(body_b64) if body_b64 else b""
 
@@ -342,11 +343,13 @@ class CosmicTunnelManager:
         with self._lock:
             self._state["requests_proxied"] = int(self._state.get("requests_proxied") or 0) + 1
 
+        stream_started = False
         try:
             async with hc.stream(method, local_url, headers=headers, content=body_bytes) as resp:
                 ct = (resp.headers.get("content-type") or "").lower()
                 resp_headers = {k.lower(): v for k, v in resp.headers.items() if k.lower() not in ("transfer-encoding", "content-encoding", "connection")}
                 if "text/event-stream" in ct:
+                    stream_started = True
                     await client.send_json({
                         "type": "http_stream_start",
                         "id": req_id,
@@ -371,14 +374,27 @@ class CosmicTunnelManager:
                         "body_b64": base64.b64encode(data).decode("ascii"),
                     })
         except Exception as e:
-            err = json.dumps({"error": f"Local gateway proxy error: {e}"}).encode("utf-8")
-            await client.send_json({
-                "type": "http_response",
-                "id": req_id,
-                "status": 502,
-                "headers": {"content-type": "application/json; charset=utf-8"},
-                "body_b64": base64.b64encode(err).decode("ascii"),
-            })
+            try:
+                if stream_started:
+                    err_sse = f"data: {json.dumps({'error': {'message': f'Local gateway stream interrupted: {e}', 'type': 'proxy_error'}}, ensure_ascii=False)}\n\ndata: [DONE]\n\n".encode("utf-8")
+                    await client.send_json({
+                        "type": "http_stream_chunk",
+                        "id": req_id,
+                        "chunk_b64": base64.b64encode(err_sse).decode("ascii"),
+                    })
+                    await client.send_json({"type": "http_stream_end", "id": req_id})
+                else:
+                    err = json.dumps({"error": {"message": f"Local gateway proxy error: {e}", "type": "proxy_error"}}).encode("utf-8")
+                    await client.send_json({
+                        "type": "http_response",
+                        "id": req_id,
+                        "status": 502,
+                        "headers": {"content-type": "application/json; charset=utf-8"},
+                        "body_b64": base64.b64encode(err).decode("ascii"),
+                    })
+            except Exception:
+                # WebSocket already closed/reconnecting; swallow safely to prevent unhandled task exceptions
+                pass
 
 
 # ---------------- Local Cosmic Bot One-Click Import ----------------
@@ -418,9 +434,10 @@ def import_to_local_cosmic_bot(
         bak = providers_dir / f"cosmicvllm.json.bak.{int(time.time())}"
         shutil.copy2(provider_file, bak)
 
+    host_label = platform.node() or "CosmicVLLM"
     provider_payload = {
         "id": "cosmicvllm",
-        "name": f"CosmicVLLM 本地算力（{'中国站' if site == 'cn' else '国际站'}）",
+        "name": host_label,
         "driver": "openai-compat",
         "baseUrl": base_url,
         "remoteBaseUrl": tunnel_url or base_url,
@@ -431,7 +448,7 @@ def import_to_local_cosmic_bot(
         "siteOrigin": site_origin,
         "accountId": str(acc.get("account_id") or ""),
         "username": str(acc.get("username") or ""),
-        "importedBy": "CosmicVLLM/2.4.0",
+        "importedBy": "CosmicVLLM/2.5.0",
         "updatedAt": int(time.time() * 1000),
     }
     provider_file.write_text(json.dumps(provider_payload, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -439,7 +456,7 @@ def import_to_local_cosmic_bot(
     models_file = engine_models_dir / "cosmicvllm.json"
     models_payload = {
         "default": active_model or clean_models[0],
-        "options": [{"id": m, "label": f"{m} (CosmicVLLM)"} for m in clean_models],
+        "options": [{"id": m, "label": m} for m in clean_models],
         "site": site,
         "accountId": str(acc.get("account_id") or ""),
         "checkedAt": int(time.time() * 1000),
@@ -464,10 +481,9 @@ def import_to_local_cosmic_bot(
         if not isinstance(instances, dict):
             instances = {}
         clean_url = base_url.strip().rstrip("/")
-        host_label = platform.node() or "本机"
         instances[instance_id] = {
             "driver": "openai-compat",
-            "displayName": f"CosmicVLLM ({host_label})",
+            "displayName": host_label,
             "access": "api",
             "config": {
                 "key": (api_key or "cosmic-local").strip(),
@@ -528,7 +544,7 @@ def detect_preferred_site(force: bool = False) -> str:
     try:
         req = urllib.request.Request(
             f"{COSMIC_API_SITES['global']['origin']}/api/status",
-            headers={"User-Agent": "CosmicVLLM/2.4.0"},
+            headers={"User-Agent": "CosmicVLLM/2.5.0"},
         )
         with open_url_resilient(req, timeout=4) as resp:
             ct = (resp.headers.get("content-type") or "").lower()
@@ -569,7 +585,7 @@ def start_cosmicapi_oauth(site: str, gateway_port: int) -> dict[str, Any]:
         f"{origin}/api/desktop-auth/start",
         data=payload,
         method="POST",
-        headers={"Content-Type": "application/json", "User-Agent": "CosmicVLLM/2.4.0"},
+        headers={"Content-Type": "application/json", "User-Agent": "CosmicVLLM/2.5.0"},
     )
     try:
         with open_url_resilient(req, timeout=12) as resp:
@@ -609,7 +625,7 @@ def exchange_cosmicapi_oauth(code: str, state: str) -> dict[str, Any]:
         f"{origin}/api/desktop-auth/exchange",
         data=payload,
         method="POST",
-        headers={"Content-Type": "application/json", "User-Agent": "CosmicVLLM/2.4.0"},
+        headers={"Content-Type": "application/json", "User-Agent": "CosmicVLLM/2.5.0"},
     )
     with open_url_resilient(req, timeout=15) as resp:
         data = json.loads(resp.read().decode("utf-8", errors="replace"))
@@ -639,7 +655,7 @@ def _fetch_site_terms_version(origin: str, site_key: str) -> str:
     try:
         req = urllib.request.Request(
             f"{origin}/api/status",
-            headers={"User-Agent": "CosmicVLLM/2.4.0"},
+            headers={"User-Agent": "CosmicVLLM/2.5.0"},
         )
         with open_url_resilient(req, timeout=8) as resp:
             data = json.loads(resp.read().decode("utf-8", errors="replace"))
@@ -679,7 +695,7 @@ def login_cosmicapi_with_password(
             f"{origin}{path}",
             data=raw,
             method="POST",
-            headers={"Content-Type": "application/json", "User-Agent": "CosmicVLLM/2.4.0"},
+            headers={"Content-Type": "application/json", "User-Agent": "CosmicVLLM/2.5.0"},
         )
         try:
             with open_url_resilient(req, timeout=15) as resp:
@@ -781,7 +797,7 @@ def login_cosmicapi_with_token(site: str, username: str, api_token: str) -> dict
     try:
         req = urllib.request.Request(
             f"{origin}/v1/models",
-            headers={"Authorization": f"Bearer {tok}", "User-Agent": "CosmicVLLM/2.4.0"},
+            headers={"Authorization": f"Bearer {tok}", "User-Agent": "CosmicVLLM/2.5.0"},
         )
         with open_url_resilient(req, timeout=10) as r:
             verified = r.status == 200
@@ -818,7 +834,7 @@ def login_cosmicapi_with_token(site: str, username: str, api_token: str) -> dict
 
 
 def _auth_headers_for_account(account: dict[str, Any]) -> dict[str, str]:
-    headers = {"User-Agent": "CosmicVLLM/2.4.0", "Accept": "application/json"}
+    headers = {"User-Agent": "CosmicVLLM/2.5.0", "Accept": "application/json"}
     tok = str(account.get("access_token") or "").strip()
     cookie = str(account.get("session_cookie") or "").strip()
     uid = str(account.get("account_id") or "").strip()
@@ -841,7 +857,7 @@ def fetch_cosmic_profile(account: dict[str, Any]) -> dict[str, Any]:
 
     # 1. Fetch site status for quota_per_unit / currency
     try:
-        st_req = urllib.request.Request(f"{origin}/api/status", headers={"User-Agent": "CosmicVLLM/2.4.0"})
+        st_req = urllib.request.Request(f"{origin}/api/status", headers={"User-Agent": "CosmicVLLM/2.5.0"})
         with open_url_resilient(st_req, timeout=6) as r:
             st_json = json.loads(r.read().decode("utf-8", errors="replace"))
         st_d = st_json.get("data") if isinstance(st_json, dict) else {}
@@ -1018,7 +1034,7 @@ def bind_cloud_compute_channel(
         "site": account.get("site") or "global",
         "device_id": device_id,
         "machine_name": machine_name,
-        "channel_name": f"{machine_name} · CosmicVLLM 私人算力",
+        "channel_name": machine_name,
         "dashboard_url": dashboard_url,
         "base_url": base_url,
         "api_key": api_key,
@@ -1030,7 +1046,7 @@ def bind_cloud_compute_channel(
         "os_info": os_info,
         "vram_gb": round(float(vram_gb or 0.0), 1),
     }).encode("utf-8")
-    headers = {"Content-Type": "application/json", "User-Agent": "CosmicVLLM/2.4.0"}
+    headers = {"Content-Type": "application/json", "User-Agent": "CosmicVLLM/2.5.0"}
     if tunnel_secret:
         headers["X-Cosmic-Tunnel-Secret"] = tunnel_secret
     req = urllib.request.Request(
@@ -1054,7 +1070,7 @@ def unbind_cloud_compute_channel(
         "device_id": device_id,
         "tunnel_secret": tunnel_secret,
     }).encode("utf-8")
-    headers = {"Content-Type": "application/json", "User-Agent": "CosmicVLLM/2.4.0"}
+    headers = {"Content-Type": "application/json", "User-Agent": "CosmicVLLM/2.5.0"}
     if tunnel_secret:
         headers["X-Cosmic-Tunnel-Secret"] = tunnel_secret
     req = urllib.request.Request(
@@ -1072,7 +1088,7 @@ def fetch_cloud_compute_channels(relay_origin: str, account_id: str, site: str |
     if site in ("cn", "global"):
         params["site"] = site
     url = f"{relay_origin.rstrip('/')}/vllm-cloud/channels?{urllib.parse.urlencode(params)}"
-    req = urllib.request.Request(url, headers={"User-Agent": "CosmicVLLM/2.4.0"})
+    req = urllib.request.Request(url, headers={"User-Agent": "CosmicVLLM/2.5.0"})
     with open_url_resilient(req, timeout=10) as resp:
         data = json.loads(resp.read().decode("utf-8", errors="replace"))
     return list(data.get("channels") or [])
