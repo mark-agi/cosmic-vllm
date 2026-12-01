@@ -1022,7 +1022,7 @@ class CosmicVLLMV2Tests(unittest.TestCase):
             self.assertEqual(summary["total_tokens"], 2_000_000)
             self.assertEqual(summary["total_requests"], 1)
             self.assertGreater(summary["estimated_saved_cny"], 0.0)
-            self.assertEqual(summary["hardware_cost_cny"], 15000.0)
+            self.assertEqual(summary["hardware_cost_cny"], 22000.0)
 
             ledger.set_hardware_cost_cny(18000.0)
             summary2 = ledger.get_summary()
@@ -1075,6 +1075,108 @@ class CosmicVLLMV2Tests(unittest.TestCase):
         m8_comp = next(m for m in r_comp["models"] if m["id"] == "m-8b")
         self.assertGreater(m8_comp["max_concurrency"], m8_vllm["max_concurrency"])
         self.assertGreater(m8_vllm["total_concurrent_tps"], m8_comp["total_concurrent_tps"])
+
+    def test_v281_remote_api_key_mount_custom_b_calc_and_prefill_flags(self):
+        from cosmicvllm.engines.adapters import _build_native_llama_cmd
+
+        # 1. Remote tunnel requests with node API key can access runtime/library (Cosmic Bots remote mount!),
+        #    while unauthenticated remote requests are blocked with 401 REMOTE_UNLOCK_REQUIRED,
+        #    and account mutation endpoints remain strictly PIN-locked even with API key.
+        api_key = self.client.get("/api/tunnel/status").json().get("api_key") or ""
+        self.assertTrue(bool(api_key))
+        tunnel_hdr = {"X-Cosmic-Tunnel-Prefix": "/vllm-tunnel/testnode"}
+        r_no_key = self.client.get("/api/runtime/status", headers=tunnel_hdr)
+        self.assertEqual(r_no_key.status_code, 401)
+        self.assertEqual(r_no_key.json().get("detail"), "REMOTE_UNLOCK_REQUIRED")
+
+        r_with_key = self.client.get(
+            "/api/runtime/status",
+            headers={**tunnel_hdr, "Authorization": f"Bearer {api_key}"},
+        )
+        self.assertEqual(r_with_key.status_code, 200)
+
+        r_lib_key = self.client.get(
+            "/api/library",
+            headers={**tunnel_hdr, "X-API-Key": api_key},
+        )
+        self.assertEqual(r_lib_key.status_code, 200)
+
+        r_dl_key = self.client.get(
+            "/api/downloads",
+            headers={**tunnel_hdr, "Authorization": f"Bearer {api_key}"},
+        )
+        self.assertEqual(r_dl_key.status_code, 401)
+
+        # 2. Custom arbitrary-B simulator (5B runnable, 500B insufficient with shortfall & verdict)
+        r_5b = self.client.post("/api/calculator/estimate", json={
+            "gpu_model": "rtx_5080_16g",
+            "gpu_count": 1,
+            "ram_gb": 64,
+            "pcie_gen": 5,
+            "ram_type": "ddr5",
+            "ram_channels": 2,
+            "context_tier": "mid",
+            "custom_params_b": 5,
+            "custom_is_moe": False,
+        }).json()
+        cm5 = r_5b["custom_model"]
+        self.assertIsNotNone(cm5)
+        self.assertEqual(cm5["params_b"], 5.0)
+        self.assertEqual(cm5["status"], "ready")
+        self.assertEqual(cm5["shortfall_gib"], 0.0)
+        self.assertGreater(cm5["decode_tps"], 150.0)
+        self.assertGreater(r_5b["summary"]["max_pool_b"], r_5b["summary"]["max_vram_only_b"])
+
+        r_500b = self.client.post("/api/calculator/estimate", json={
+            "gpu_model": "rtx_5080_16g",
+            "gpu_count": 1,
+            "ram_gb": 64,
+            "pcie_gen": 5,
+            "ram_type": "ddr5",
+            "ram_channels": 2,
+            "context_tier": "mid",
+            "custom_params_b": 500,
+            "custom_is_moe": False,
+        }).json()
+        cm500 = r_500b["custom_model"]
+        self.assertEqual(cm500["status"], "insufficient")
+        self.assertGreater(cm500["shortfall_gib"], 100.0)
+        self.assertIn("不足", cm500["verdict"])
+        self.assertIn("500B", cm500["verdict"])
+
+        # 3. Native llama-server cmd uses --load-mode none, -tb, and --cache-reuse 256 on CPU-offloaded MoE
+        model_35b = {
+            "path": "/tmp/fake-qwen35b.gguf",
+            "name": "Qwen3.6-35B-A3B-MXFP4_MOE",
+            "size_gib": 20.22,
+            "is_moe": True,
+            "is_hybrid_ssm": True,
+            "block_count": 40,
+            "expert_count": 256,
+            "expert_used_count": 8,
+            "kv_heads": 2,
+            "max_context": 262144,
+        }
+        caps = {"-fa", "-ctk", "-ctv", "-ncmoe", "-lm", "-tb", "--cache-reuse", "-ub", "--jinja"}
+        cmd, _env, _plan = _build_native_llama_cmd(
+            lc_bin="/usr/bin/llama-server",
+            model=model_35b,
+            engine_id="cosmic_turbo",
+            port=18181,
+            ctx=65536,
+            kv="auto",
+            caps=caps,
+            total_vram_gib=15.92,
+            free_vram_gib=14.6,
+            free_ram_gib=20.0,
+            total_ram_gib=32.0,
+            cpu_threads=16,
+        )
+        self.assertIn("--load-mode", cmd)
+        self.assertEqual(cmd[cmd.index("--load-mode") + 1], "none")
+        self.assertIn("-tb", cmd)
+        self.assertIn("--cache-reuse", cmd)
+        self.assertEqual(cmd[cmd.index("--cache-reuse") + 1], "256")
 
 
 if __name__ == "__main__":

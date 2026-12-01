@@ -55,7 +55,6 @@ export const ProfileView: React.FC<Props> = ({ isRemote, theme, onToggleTheme, o
   const [editingRigCost, setEditingRigCost] = useState(false);
   const [rigCostDraft, setRigCostDraft] = useState("");
   const [savingRigCost, setSavingRigCost] = useState(false);
-  const [showPriceTiers, setShowPriceTiers] = useState(false);
 
   const loadProfile = useCallback(async () => {
     setLoading(true);
@@ -564,20 +563,13 @@ export const ProfileView: React.FC<Props> = ({ isRemote, theme, onToggleTheme, o
                   本机推理消耗、API 省钱与回本看板
                 </div>
                 <div style={{ fontSize: 12, color: "var(--ink-muted)", marginTop: 3 }}>
-                  实时记录本机所有免费推理的 Tokens，按模型参数量级折算海外公有云 API 等价费用，并自动同步至 Cosmic API 账号
+                  实时记录本机所有免费推理的 Tokens，自动折算等价云端 API 省下的费用，并同步至 Cosmic API 账号
                 </div>
               </div>
               <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
                 <span className={`tag ${lu.last_cloud_sync_at > 0 ? "ok" : "cyan"}`}>
                   {lu.last_cloud_sync_at > 0 ? "已同步至云端总账" : "本地实时记账"}
                 </span>
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  onClick={() => setShowPriceTiers((v) => !v)}
-                >
-                  {showPriceTiers ? "收起各档参考价" : "查看各量级参考价"}
-                </button>
               </div>
             </div>
 
@@ -599,7 +591,7 @@ export const ProfileView: React.FC<Props> = ({ isRemote, theme, onToggleTheme, o
                   ¥{lu.estimated_saved_cny.toFixed(2)}
                 </div>
                 <div className="kpi-sub">
-                  约 ${lu.estimated_saved_usd.toFixed(2)} · 均价约 ¥{lu.effective_cny_per_1m}/百万 tok
+                  按各模型参数量级自动计价 · 约折合 ${lu.estimated_saved_usd.toFixed(2)}
                 </div>
               </div>
 
@@ -615,7 +607,10 @@ export const ProfileView: React.FC<Props> = ({ isRemote, theme, onToggleTheme, o
 
               <div className="kpi-tile" style={{ padding: "14px 16px" }}>
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
-                  <span className="kpi-label">本机硬件回本进度</span>
+                  <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                    <span className="kpi-label">本机硬件回本进度</span>
+                    <span className="tag cyan" style={{ height: 18, fontSize: 10, padding: "0 6px" }}>成本可编辑</span>
+                  </div>
                   {!editingRigCost && (
                     <button
                       type="button"
@@ -626,7 +621,7 @@ export const ProfileView: React.FC<Props> = ({ isRemote, theme, onToggleTheme, o
                         setEditingRigCost(true);
                       }}
                     >
-                      改成本
+                      修改金额
                     </button>
                   )}
                 </div>
@@ -639,11 +634,12 @@ export const ProfileView: React.FC<Props> = ({ isRemote, theme, onToggleTheme, o
                       step={500}
                       value={rigCostDraft}
                       onChange={(e) => setRigCostDraft(e.target.value)}
-                      style={{ height: 30, fontSize: 12.5, width: 100 }}
-                      placeholder="整机 ¥"
+                      style={{ height: 30, fontSize: 12.5, width: 110 }}
+                      placeholder="输入整机价格 ¥"
+                      autoFocus
                     />
                     <button type="submit" className="btn btn-primary btn-sm" style={{ height: 30 }} disabled={savingRigCost}>
-                      存
+                      保存
                     </button>
                     <button type="button" className="btn btn-sm" style={{ height: 30 }} onClick={() => setEditingRigCost(false)}>
                       取消
@@ -655,7 +651,7 @@ export const ProfileView: React.FC<Props> = ({ isRemote, theme, onToggleTheme, o
                       {lu.payback_pct.toFixed(1)}%
                     </div>
                     <div className="kpi-sub">
-                      估价 ¥{Math.round(lu.hardware_cost_cny).toLocaleString()} · 距回本还需约 {lu.remaining_tokens_million}M tok
+                      {lu.hardware_cost_is_custom ? "自定义整机成本" : "参考整机成本"} ¥{Math.round(lu.hardware_cost_cny).toLocaleString()} · 距回本还需约 {lu.remaining_tokens_million}M tok
                     </div>
                   </>
                 )}
@@ -664,12 +660,32 @@ export const ProfileView: React.FC<Props> = ({ isRemote, theme, onToggleTheme, o
 
             {/* Hardware Payback Progress Bar */}
             <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-              <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12, color: "var(--ink-secondary)" }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8, fontSize: 12, color: "var(--ink-secondary)" }}>
                 <span>
-                  按当前常用模型档位（约 ¥{lu.effective_cny_per_1m} / 百万 tokens），整机 ¥{Math.round(lu.hardware_cost_cny).toLocaleString()} 累计跑满约 <strong style={{ color: "var(--ink)" }}>{lu.payback_total_tokens_million}M tokens</strong> 即可回本
+                  整机投入 <strong style={{ color: "var(--ink)" }}>¥{Math.round(lu.hardware_cost_cny).toLocaleString()}</strong>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRigCostDraft(String(Math.round(lu.hardware_cost_cny)));
+                      setEditingRigCost(true);
+                    }}
+                    style={{
+                      marginLeft: 6,
+                      padding: "1px 6px",
+                      fontSize: 11,
+                      borderRadius: 6,
+                      border: "1px solid var(--line-strong)",
+                      background: "var(--surface-subtle)",
+                      color: "var(--accent)",
+                      cursor: "pointer",
+                    }}
+                  >
+                    点击修改整机价格
+                  </button>
+                  {" "}· 累计跑满约 <strong style={{ color: "var(--ink)" }}>{lu.payback_total_tokens_million}M tokens</strong> 即可回本
                 </span>
                 <span style={{ fontFamily: "var(--font-mono)", fontWeight: 600, color: "var(--accent)" }}>
-                  ¥{lu.estimated_saved_cny.toFixed(2)} / ¥{Math.round(lu.hardware_cost_cny).toLocaleString()}
+                  已回本 ¥{lu.estimated_saved_cny.toFixed(2)} / ¥{Math.round(lu.hardware_cost_cny).toLocaleString()}
                 </span>
               </div>
               <div className="progress-track" style={{ height: 6 }}>
@@ -677,40 +693,7 @@ export const ProfileView: React.FC<Props> = ({ isRemote, theme, onToggleTheme, o
               </div>
             </div>
 
-            {/* Collapsible Public API Equivalent Price Tiers Reference */}
-            {showPriceTiers && lu.price_tiers?.length > 0 && (
-              <div
-                style={{
-                  padding: "12px 14px",
-                  borderRadius: 12,
-                  background: "var(--surface-subtle)",
-                  border: "1px solid var(--line)",
-                  display: "grid",
-                  gridTemplateColumns: "repeat(auto-fit, minmax(170px, 1fr))",
-                  gap: 8,
-                }}
-              >
-                {lu.price_tiers.map((tier) => (
-                  <div
-                    key={tier.id}
-                    style={{
-                      padding: "8px 10px",
-                      borderRadius: 9,
-                      background: "var(--surface-panel)",
-                      border: "1px solid var(--line)",
-                    }}
-                  >
-                    <div style={{ fontSize: 12, fontWeight: 600, color: "var(--ink)" }}>{tier.label}</div>
-                    <div style={{ fontFamily: "var(--font-mono)", fontSize: 13.5, fontWeight: 600, color: "var(--accent)", marginTop: 2 }}>
-                      ¥{tier.cny_per_1m} / 1M <span style={{ fontSize: 11, color: "var(--ink-muted)", fontWeight: 400 }}>(${tier.usd_per_1m})</span>
-                    </div>
-                    <div style={{ fontSize: 11, color: "var(--ink-muted)", marginTop: 2 }}>{tier.examples}</div>
-                  </div>
-                ))}
-              </div>
-            )}
-
-            {/* Per-Model Breakdown Table */}
+            {/* Per-Model Breakdown Table (cleanly hides internal unit rates) */}
             {lu.models.length > 0 ? (
               <div className="table-wrap">
                 <table>
@@ -718,7 +701,6 @@ export const ProfileView: React.FC<Props> = ({ isRemote, theme, onToggleTheme, o
                     <tr>
                       <th>本机推理模型</th>
                       <th>参数档位</th>
-                      <th>云端参考单价</th>
                       <th>累计 Tokens</th>
                       <th>调用次数</th>
                       <th>折合省下</th>
@@ -732,9 +714,6 @@ export const ProfileView: React.FC<Props> = ({ isRemote, theme, onToggleTheme, o
                         </td>
                         <td>
                           <span className="tag">{m.params_b}B · {m.tier_label}</span>
-                        </td>
-                        <td style={{ fontFamily: "var(--font-mono)", fontSize: 12, color: "var(--ink-secondary)" }}>
-                          ¥{m.cny_per_1m}/1M
                         </td>
                         <td style={{ fontFamily: "var(--font-mono)", fontWeight: 600 }}>
                           {m.total_tokens.toLocaleString()}

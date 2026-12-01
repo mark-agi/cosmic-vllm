@@ -212,6 +212,8 @@ export const DiscoverView: React.FC<Props> = ({ downloads, onRefreshDownloads })
               style={{ display: "inline-flex", alignItems: "center", gap: 7 }}
               onClick={() => {
                 setSource(src);
+                setSearchErr("");
+                setSearchNotice("");
                 if (query.trim()) doSearch(query, src);
               }}
             >

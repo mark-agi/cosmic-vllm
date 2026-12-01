@@ -9,7 +9,7 @@ from typing import Any
 from .downloads import open_url_resilient
 from .hardware import evaluate_model_fit
 
-USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) CosmicVLLM/2.8.0"
+USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) CosmicVLLM/2.8.1"
 
 # Official verified organization/model avatars hosted on ModelScope's fast global/China CDN
 OFFICIAL_ORG_AVATARS: dict[str, str] = {
@@ -471,15 +471,58 @@ _HF_HOST_CACHE: str = ""
 
 def _hf_candidate_bases(preferred: str = "") -> list[str]:
     out: list[str] = []
-    for base in (_HF_HOST_CACHE, "https://huggingface.co", preferred, "https://hf-mirror.com"):
+    for base in (_HF_HOST_CACHE, "https://hf-mirror.com", "https://huggingface.co", preferred):
         clean = (base or "").strip().rstrip("/")
         if clean and clean not in out:
             out.append(clean)
     return out
 
 
-def search_huggingface(query: str, page: int = 1, page_size: int = 20, mirror: str = "https://huggingface.co") -> dict[str, Any]:
+def _hf_fetch_json_parallel(path_and_query: str, preferred: str = "", timeout: int = 8) -> tuple[list[dict[str, Any]], str]:
+    """Fetch JSON list from HuggingFace or hf-mirror using cached winner first, else parallel race.
+    Ensures sub-second results both inside Mainland China (without VPN) and overseas/with VPN."""
     global _HF_HOST_CACHE
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
+    bases = _hf_candidate_bases(preferred)
+    if _HF_HOST_CACHE and _HF_HOST_CACHE in bases:
+        url = f"{_HF_HOST_CACHE}{path_and_query}"
+        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
+        try:
+            with open_url_resilient(req, timeout=min(timeout, 6)) as resp:
+                parsed = json.loads(resp.read().decode("utf-8", errors="replace"))
+            if isinstance(parsed, list):
+                return parsed, _HF_HOST_CACHE
+        except Exception:
+            pass
+
+    def _try_base(base: str) -> tuple[list[dict[str, Any]], str]:
+        url = f"{base}{path_and_query}"
+        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
+        with open_url_resilient(req, timeout=timeout) as resp:
+            parsed = json.loads(resp.read().decode("utf-8", errors="replace"))
+        if not isinstance(parsed, list):
+            raise RuntimeError(f"Unexpected payload from {base}")
+        return parsed, base
+
+    last_err: Exception | None = None
+    pool = ThreadPoolExecutor(max_workers=max(1, len(bases)))
+    try:
+        futs = {pool.submit(_try_base, b): b for b in bases}
+        for fut in as_completed(futs, timeout=timeout + 4):
+            try:
+                parsed, winner = fut.result()
+                _HF_HOST_CACHE = winner
+                return parsed, winner
+            except Exception as e:
+                last_err = e
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+    raise RuntimeError(f"HuggingFace 检索暂不可用（huggingface.co 与镜像均连接失败：{last_err}）")
+
+
+def search_huggingface(query: str, page: int = 1, page_size: int = 20, mirror: str = "https://huggingface.co") -> dict[str, Any]:
     q = query.strip() or "GGUF"
     limit = min(max(page_size, 1), 36)
     params = urllib.parse.urlencode({
@@ -489,26 +532,7 @@ def search_huggingface(query: str, page: int = 1, page_size: int = 20, mirror: s
         "limit": limit,
     })
 
-    raw_models: list[dict[str, Any]] | None = None
-    active_base = "https://huggingface.co"
-    last_err: Exception | None = None
-    for base in _hf_candidate_bases(mirror):
-        url = f"{base}/api/models?{params}"
-        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
-        try:
-            with open_url_resilient(req, timeout=12) as resp:
-                parsed = json.loads(resp.read().decode("utf-8", errors="replace"))
-            if isinstance(parsed, list):
-                raw_models = parsed
-                active_base = base
-                _HF_HOST_CACHE = base
-                break
-        except Exception as e:
-            last_err = e
-            continue
-
-    if raw_models is None:
-        raise RuntimeError(f"HuggingFace 检索暂不可用（huggingface.co 与镜像均连接失败：{last_err}）")
+    raw_models, active_base = _hf_fetch_json_parallel(f"/api/models?{params}", preferred=mirror, timeout=8)
 
     items: list[dict[str, Any]] = []
     for m in raw_models:
@@ -555,27 +579,11 @@ def search_huggingface(query: str, page: int = 1, page_size: int = 20, mirror: s
 
 
 def list_huggingface_files(repo_id: str, hw: dict[str, Any], mirror: str = "https://huggingface.co") -> dict[str, Any]:
-    global _HF_HOST_CACHE
-    raw_files: list[dict[str, Any]] | None = None
-    active_base = "https://huggingface.co"
-    last_err: Exception | None = None
-    for base in _hf_candidate_bases(mirror):
-        url = f"{base}/api/models/{repo_id}/tree/main?recursive=true"
-        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
-        try:
-            with open_url_resilient(req, timeout=16) as resp:
-                parsed = json.loads(resp.read().decode("utf-8", errors="replace"))
-            if isinstance(parsed, list):
-                raw_files = parsed
-                active_base = base
-                _HF_HOST_CACHE = base
-                break
-        except Exception as e:
-            last_err = e
-            continue
-
-    if raw_files is None:
-        raise RuntimeError(f"无法获取 HuggingFace 仓库文件列表 ({repo_id})：{last_err}")
+    raw_files, active_base = _hf_fetch_json_parallel(
+        f"/api/models/{repo_id}/tree/main?recursive=true",
+        preferred=mirror,
+        timeout=12,
+    )
 
     is_moe = guess_is_moe(repo_id)
     files: list[dict[str, Any]] = []

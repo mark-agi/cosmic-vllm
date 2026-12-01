@@ -78,6 +78,9 @@ export const CalculatorView: React.FC<Props> = ({ hardware, edition, onRefreshDo
   const [inferenceMode, setInferenceMode] = useState<
     "auto" | "cosmic_turbo" | "cosmic_compress" | "cosmic_universe" | "standard" | "vllm"
   >("auto");
+  const [customParamsStr, setCustomParamsStr] = useState("27");
+  const [customIsMoe, setCustomIsMoe] = useState(false);
+  const [customActiveStr, setCustomActiveStr] = useState("");
   const [gpuUnlock, setGpuUnlock] = useState<boolean>(edition === "linux");
   const [onlyRunnable, setOnlyRunnable] = useState<boolean>(false);
 
@@ -92,6 +95,15 @@ export const CalculatorView: React.FC<Props> = ({ hardware, edition, onRefreshDo
   const ssdGb = parseIntStrict(ssdGbStr, 1000, 0, 65536);
   const hddGb = parseIntStrict(hddGbStr, 4000, 0, 131072);
   const concurrency = parseIntStrict(concurrencyStr, 1, 1, 256);
+  const parsedCustomB = (() => {
+    const n = Number.parseFloat(customParamsStr);
+    return Number.isFinite(n) && n > 0 ? Math.max(0.1, Math.min(5000, n)) : null;
+  })();
+  const parsedCustomActiveB = (() => {
+    if (!customIsMoe || !customActiveStr.trim()) return null;
+    const n = Number.parseFloat(customActiveStr);
+    return Number.isFinite(n) && n > 0 ? n : null;
+  })();
 
   const syncFromLocalHardware = () => {
     if (!hardware) return;
@@ -139,6 +151,9 @@ export const CalculatorView: React.FC<Props> = ({ hardware, edition, onRefreshDo
           edition,
           arch_filter: archFilter,
           inference_mode: inferenceMode,
+          custom_params_b: parsedCustomB,
+          custom_is_moe: customIsMoe,
+          custom_active_b: parsedCustomActiveB,
         })
         .then((res) => {
           if (alive) setData(res);
@@ -168,6 +183,9 @@ export const CalculatorView: React.FC<Props> = ({ hardware, edition, onRefreshDo
     edition,
     archFilter,
     inferenceMode,
+    parsedCustomB,
+    customIsMoe,
+    parsedCustomActiveB,
   ]);
 
   const handleQuickDownloadModel = async (rowId: string, repoId: string, modelLabel: string) => {
@@ -539,8 +557,9 @@ export const CalculatorView: React.FC<Props> = ({ hardware, edition, onRefreshDo
             {data ? (data.summary.max_deployable_b > 0 ? formatParams(data.summary.max_deployable_b) : "不足") : "—"}
           </div>
           <div className="kpi-sub">
-            {data?.inputs.gpu_count || 1} × {data?.inputs.gpu_name || "GPU"} · {quantLevel.toUpperCase()} ·{" "}
-            {contextTier === "min" ? "最小可用上下文" : contextTier === "mid" ? "中等均衡上下文" : "拉满原生上下文"}
+            {data?.summary.max_vram_only_b !== undefined && data?.summary.max_pool_b !== undefined
+              ? `全显存最高 ~${formatParams(data.summary.max_vram_only_b)} · 显存+内存混跑 ~${formatParams(data.summary.max_pool_b)}`
+              : `${data?.inputs.gpu_count || 1} × ${data?.inputs.gpu_name || "GPU"} · ${quantLevel.toUpperCase()}`}
           </div>
         </div>
         <div className="kpi-tile calc-kpi">
@@ -562,6 +581,219 @@ export const CalculatorView: React.FC<Props> = ({ hardware, edition, onRefreshDo
           </div>
         </div>
       </div>
+
+      {/* Custom Arbitrary-B Model Simulator */}
+      {(() => {
+        const cm = data?.custom_model;
+        const statusTone =
+          cm?.status === "ready"
+            ? { color: "var(--ok)", border: "rgba(5,150,105,0.32)", bg: "rgba(5,150,105,0.06)", tag: "ok" }
+            : cm?.status === "playable"
+              ? { color: "var(--cyan-600)", border: "rgba(8,145,178,0.32)", bg: "rgba(8,145,178,0.06)", tag: "cyan" }
+              : cm?.status === "slow"
+                ? { color: "var(--warn)", border: "rgba(217,119,6,0.34)", bg: "rgba(217,119,6,0.07)", tag: "warn" }
+                : { color: "var(--danger)", border: "rgba(220,38,38,0.34)", bg: "rgba(220,38,38,0.06)", tag: "danger" };
+        const quickSizes: { label: string; b: string; moe: boolean; active?: string }[] = [
+          { label: "5B 稠密", b: "5", moe: false },
+          { label: "12B 稠密", b: "12", moe: false },
+          { label: "27B 稠密", b: "27", moe: false },
+          { label: "42B 稠密", b: "42", moe: false },
+          { label: "110B MoE", b: "110", moe: true, active: "14" },
+          { label: "500B 大模", b: "500", moe: true, active: "36" },
+        ];
+        return (
+          <section className="glass-card" style={{ padding: "18px 20px", display: "flex", flexDirection: "column", gap: 14 }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+              <div>
+                <h2 style={{ margin: 0, fontSize: 15.5, fontWeight: 800 }}>自定义任意参数量模型测算器</h2>
+                <div style={{ fontSize: 12, color: "var(--ink-muted)", marginTop: 2 }}>
+                  输入任意模型参数规模（如 5B、27B、42B、500B），实时按当前硬件算力池计算单人独享速度与是否内存不足
+                </div>
+              </div>
+              {data?.summary && (
+                <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                  <span className="tag ok">
+                    全显存上限 ~{formatParams(data.summary.max_vram_only_b ?? data.summary.max_deployable_b)}
+                  </span>
+                  <span className="tag cyan">
+                    显存+内存混跑上限 ~{formatParams(data.summary.max_pool_b ?? data.summary.max_deployable_b)}
+                  </span>
+                </div>
+              )}
+            </div>
+
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(185px, 1fr))", gap: 10, alignItems: "end" }}>
+              <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
+                <label style={{ fontSize: 11.5, fontWeight: 700, color: "var(--ink-secondary)" }}>模型总参数量 (B)</label>
+                <div style={{ position: "relative" }}>
+                  <input
+                    className="input"
+                    type="number"
+                    min={0.1}
+                    max={5000}
+                    step={0.5}
+                    value={customParamsStr}
+                    onChange={(e) => setCustomParamsStr(e.target.value)}
+                    placeholder="如 27 / 5 / 500"
+                    style={{ width: "100%", paddingRight: 30, fontFamily: "var(--font-mono)", fontWeight: 700 }}
+                  />
+                  <span
+                    style={{
+                      position: "absolute",
+                      right: 10,
+                      top: "50%",
+                      transform: "translateY(-50%)",
+                      fontSize: 12,
+                      fontWeight: 700,
+                      color: "var(--ink-muted)",
+                      pointerEvents: "none",
+                    }}
+                  >
+                    B
+                  </span>
+                </div>
+              </div>
+
+              <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
+                <label style={{ fontSize: 11.5, fontWeight: 700, color: "var(--ink-secondary)" }}>模型架构</label>
+                <div className="seg-pills" style={{ width: "100%" }}>
+                  <button
+                    type="button"
+                    style={{ flex: 1 }}
+                    className={`seg-btn ${!customIsMoe ? "active" : ""}`}
+                    onClick={() => setCustomIsMoe(false)}
+                  >
+                    稠密 Dense
+                  </button>
+                  <button
+                    type="button"
+                    style={{ flex: 1 }}
+                    className={`seg-btn ${customIsMoe ? "active" : ""}`}
+                    onClick={() => setCustomIsMoe(true)}
+                  >
+                    稀疏 MoE
+                  </button>
+                </div>
+              </div>
+
+              <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
+                <label style={{ fontSize: 11.5, fontWeight: 700, color: "var(--ink-secondary)" }}>
+                  激活参数 B {customIsMoe ? "(可留空自动推算)" : "(稠密即总参)"}
+                </label>
+                <input
+                  className="input"
+                  type="number"
+                  min={0.1}
+                  max={5000}
+                  step={0.5}
+                  disabled={!customIsMoe}
+                  value={customIsMoe ? customActiveStr : ""}
+                  onChange={(e) => setCustomActiveStr(e.target.value)}
+                  placeholder={customIsMoe && cm ? `自动约 ${cm.active_b}B` : "同总参数量"}
+                  style={{ width: "100%", fontFamily: "var(--font-mono)", opacity: customIsMoe ? 1 : 0.55 }}
+                />
+              </div>
+
+              <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
+                <label style={{ fontSize: 11.5, fontWeight: 700, color: "var(--ink-secondary)" }}>常用非标准档位速试</label>
+                <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                  {quickSizes.map((q) => {
+                    const active = customParamsStr === q.b && customIsMoe === q.moe;
+                    return (
+                      <button
+                        key={q.label}
+                        type="button"
+                        className={`btn btn-sm ${active ? "btn-primary" : "btn-ghost"}`}
+                        style={{ height: 32, padding: "0 10px", fontSize: 12 }}
+                        onClick={() => {
+                          setCustomParamsStr(q.b);
+                          setCustomIsMoe(q.moe);
+                          setCustomActiveStr(q.active || "");
+                        }}
+                      >
+                        {q.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+
+            {cm && (
+              <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                <div
+                  style={{
+                    padding: "10px 14px",
+                    borderRadius: 12,
+                    border: `1px solid ${statusTone.border}`,
+                    background: statusTone.bg,
+                    display: "flex",
+                    justifyContent: "space-between",
+                    alignItems: "center",
+                    gap: 10,
+                    flexWrap: "wrap",
+                  }}
+                >
+                  <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                    <span className={`tag ${statusTone.tag}`} style={{ fontWeight: 800 }}>
+                      {cm.tier_label}
+                    </span>
+                    <span style={{ fontSize: 13, fontWeight: 700, color: statusTone.color }}>{cm.verdict}</span>
+                  </div>
+                  <span style={{ fontSize: 11.5, color: "var(--ink-muted)", fontFamily: "var(--font-mono)" }}>
+                    {formatParams(cm.params_b)} {cm.is_moe ? `MoE (激活 ${cm.active_b}B)` : "Dense"} · {quantLevel.toUpperCase()} · {cm.mode_label}
+                  </span>
+                </div>
+
+                <div className="grid-4">
+                  <div className="kpi-tile" style={{ padding: "12px 14px" }}>
+                    <div className="kpi-label">单人独享生成速度</div>
+                    <div className="kpi-value" style={{ fontSize: 22, color: cm.status === "insufficient" ? "var(--danger)" : statusTone.color }}>
+                      {cm.status === "insufficient" ? "内存不足" : `${cm.decode_tps} tok/s`}
+                    </div>
+                    <div className="kpi-sub" style={{ fontFamily: "var(--font-mono)" }}>
+                      {cm.status === "insufficient"
+                        ? `约差 ${cm.shortfall_gib} GiB 统一算力池`
+                        : `小 ${cm.context_tiers.min.decode_tps} / 中 ${cm.context_tiers.mid.decode_tps} / 满 ${cm.context_tiers.max.decode_tps}`}
+                    </div>
+                  </div>
+                  <div className="kpi-tile" style={{ padding: "12px 14px" }}>
+                    <div className="kpi-label">模型权重 / KV 占用</div>
+                    <div className="kpi-value" style={{ fontSize: 22 }}>
+                      {cm.size_gib} GiB
+                    </div>
+                    <div className="kpi-sub">
+                      KV {cm.kv_cache_gib}G ({cm.applied_ctx_k}K 上下文) · 显存命中 {cm.vram_hit_pct}%
+                    </div>
+                  </div>
+                  <div className="kpi-tile" style={{ padding: "12px 14px" }}>
+                    <div className="kpi-label">首字 Prefill / 最大并发</div>
+                    <div className="kpi-value" style={{ fontSize: 22 }}>
+                      {cm.status === "insufficient" ? "—" : `${cm.prefill_tps} tok/s`}
+                    </div>
+                    <div className="kpi-sub">
+                      {cm.status === "insufficient"
+                        ? `需至少 ${(cm.size_gib + cm.kv_cache_gib + 1.5).toFixed(1)} GiB 显存+内存`
+                        : `最高可承接 ${cm.max_concurrency} 路并发 · 原生 ${cm.native_max_ctx_k}K`}
+                    </div>
+                  </div>
+                  <div className="kpi-tile" style={{ padding: "12px 14px" }}>
+                    <div className="kpi-label">{concurrency} 路并发总吞吐 / 加载</div>
+                    <div className="kpi-value" style={{ fontSize: 22, color: "var(--indigo-500)" }}>
+                      {cm.status === "insufficient" ? "—" : `${cm.total_concurrent_tps} tok/s`}
+                    </div>
+                    <div className="kpi-sub">
+                      {cm.status === "insufficient"
+                        ? cm.storage_note
+                        : `单人 ${cm.concurrent_per_user_tps} tok/s · 冷加载约 ${cm.load_seconds}s`}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            )}
+          </section>
+        );
+      })()}
 
       {dlToast && (
         <div
@@ -588,11 +820,12 @@ export const CalculatorView: React.FC<Props> = ({ hardware, edition, onRefreshDo
         </div>
       )}
 
-      {/* Pure Ascending 0.5B -> 3000B Matrix Table */}
+      {/* Reference Benchmark Table 0.5B -> 3000B */}
       <section style={{ display: "flex", flexDirection: "column", gap: 10 }}>
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 10 }}>
-          <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-            <h2 style={{ margin: 0, fontSize: 16, fontWeight: 800 }}>0.5B → 3000B 全参数量速度与并发测算表</h2>
+          <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+            <h2 style={{ margin: 0, fontSize: 16, fontWeight: 800 }}>常见模型参数量参考对照表 (0.5B → 3000B)</h2>
+            <span style={{ fontSize: 12, color: "var(--ink-muted)" }}>代表模型参考，任意非标准参数量请在上方自定义测算</span>
             {loading && <span className="tag cyan">测算中...</span>}
           </div>
           <div className="seg-pills">

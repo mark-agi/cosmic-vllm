@@ -74,23 +74,23 @@ def default_hardware_cost_cny(hw: dict[str, Any] | None) -> int:
     elif "a100" in name:
         per = 75000
     elif "5090" in name:
-        per = 22000
+        per = 28000
     elif "4090" in name:
-        per = 17500
+        per = 19500
     elif "5080" in name:
-        per = 11500
+        per = 14000
     elif "4080" in name:
-        per = 9500
+        per = 10500
     elif "5070" in name or "4070" in name:
-        per = 7500
+        per = 8000
     elif "3090" in name:
-        per = 8500
+        per = 9000
     elif "3080" in name:
-        per = 6000
-    else:
         per = 6500
-    # Add modest base workstation cost for single-GPU consumer rigs
-    base = 3500 if per < 30000 else 15000
+    else:
+        per = 7000
+    # Add realistic workstation host cost (CPU/motherboard/DDR5 RAM/NVMe/PSU) — always editable by user
+    base = 8000 if per < 30000 else 18000
     return int(per * cnt + base)
 
 

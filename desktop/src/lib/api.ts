@@ -80,10 +80,28 @@ export function formatEngineLabel(engineId?: string | null): string {
 }
 
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(getApiBase() + path, {
+  const url = getApiBase() + path;
+  const method = (init?.method || "GET").toUpperCase();
+  const fetchInit: RequestInit = {
     ...init,
     headers: { "Content-Type": "application/json", ...(init?.headers || {}) },
-  });
+  };
+  let res: Response;
+  try {
+    res = await fetch(url, fetchInit);
+  } catch (err) {
+    // Auto-retry once on transient socket reset / Failed to fetch for idempotent GET requests
+    if (method === "GET") {
+      await new Promise((r) => setTimeout(r, 350));
+      try {
+        res = await fetch(url, fetchInit);
+      } catch {
+        throw new Error("网络连接中断或服务响应超时，请稍后重试");
+      }
+    } else {
+      throw new Error(err instanceof Error && err.message !== "Failed to fetch" ? err.message : "网络连接中断或服务响应超时，请稍后重试");
+    }
+  }
   if (!res.ok) {
     let msg = `HTTP ${res.status}`;
     try {
@@ -279,6 +297,9 @@ export const api = {
     edition?: "windows" | "linux";
     arch_filter?: "all" | "dense" | "moe";
     inference_mode?: "auto" | "cosmic_turbo" | "cosmic_compress" | "cosmic_universe" | "standard" | "vllm";
+    custom_params_b?: number | null;
+    custom_is_moe?: boolean;
+    custom_active_b?: number | null;
   }) =>
     req<HardwareCalcPayload>("/api/calculator/estimate", {
       method: "POST",

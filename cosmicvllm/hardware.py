@@ -97,6 +97,24 @@ def query_cpu_model() -> str:
     return _CPU_MODEL_CACHE
 
 
+def _resolve_nvidia_smi() -> str | None:
+    found = shutil.which("nvidia-smi")
+    if found:
+        return found
+    if os.name == "nt":
+        for cand in (
+            r"C:\Windows\System32\nvidia-smi.exe",
+            r"C:\Program Files\NVIDIA Corporation\NVSMI\nvidia-smi.exe",
+        ):
+            if os.path.isfile(cand):
+                return cand
+    else:
+        for cand in ("/usr/bin/nvidia-smi", "/usr/local/bin/nvidia-smi"):
+            if os.path.isfile(cand):
+                return cand
+    return None
+
+
 def query_gpus() -> tuple[list[dict[str, Any]], str | None]:
     global _NVSMI_COOLDOWN_UNTIL, _NVSMI_DEGRADED
     now = time.time()
@@ -105,10 +123,20 @@ def query_gpus() -> tuple[list[dict[str, Any]], str | None]:
         return list(_LAST_GPU_CACHE["gpus"]), _LAST_GPU_CACHE["cuda_ver"]
     if now < _NVSMI_COOLDOWN_UNTIL:
         return list(_LAST_GPU_CACHE["gpus"]), _LAST_GPU_CACHE["cuda_ver"]
-    if not _NVSMI_LOCK.acquire(blocking=False):
-        # Never flicker back to empty GPU list when another poll thread holds the lock
+
+    # On warm cache, avoid piling up nvidia-smi calls; on COLD boot (ts == 0), wait up to 6.5s
+    # so concurrent /api/plugins & /api/hardware requests NEVER return an empty GPU/driver list!
+    is_cold = _LAST_GPU_CACHE["ts"] <= 0
+    acquired = _NVSMI_LOCK.acquire(timeout=6.5) if is_cold else _NVSMI_LOCK.acquire(blocking=False)
+    if not acquired:
         return list(_LAST_GPU_CACHE["gpus"]), _LAST_GPU_CACHE["cuda_ver"]
     try:
+        # Re-check cache after waiting on cold-boot lock
+        if _LAST_GPU_CACHE["ts"] > 0 and (time.time() - _LAST_GPU_CACHE["ts"]) < 1.5:
+            return list(_LAST_GPU_CACHE["gpus"]), _LAST_GPU_CACHE["cuda_ver"]
+        nvsmi = _resolve_nvidia_smi()
+        if not nvsmi:
+            return list(_LAST_GPU_CACHE["gpus"]), _LAST_GPU_CACHE["cuda_ver"]
         fields = [
             "index", "name", "driver_version", "pci.device_id",
             "memory.used", "memory.total", "memory.free",
@@ -117,7 +145,7 @@ def query_gpus() -> tuple[list[dict[str, Any]], str | None]:
         ]
         try:
             out = subprocess.check_output(
-                ["nvidia-smi", f"--query-gpu={','.join(fields)}", "--format=csv,noheader,nounits"],
+                [nvsmi, f"--query-gpu={','.join(fields)}", "--format=csv,noheader,nounits"],
                 encoding="utf-8", errors="replace", timeout=6,
                 creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
             )
@@ -128,12 +156,12 @@ def query_gpus() -> tuple[list[dict[str, Any]], str | None]:
             _NVSMI_COOLDOWN_UNTIL = time.time() + 30.0
             return list(_LAST_GPU_CACHE["gpus"]), _LAST_GPU_CACHE["cuda_ver"]
         except Exception:
-            return [], None
+            return list(_LAST_GPU_CACHE["gpus"]), _LAST_GPU_CACHE["cuda_ver"]
 
         cuda_ver: str | None = _LAST_GPU_CACHE["cuda_ver"]
         try:
             hdr = subprocess.check_output(
-                ["nvidia-smi"], encoding="utf-8", errors="replace", timeout=5,
+                [nvsmi], encoding="utf-8", errors="replace", timeout=5,
                 creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
             )
             m = re.search(r"CUDA\s+(?:UMD\s+)?Version:\s*([0-9.]+)", hdr)

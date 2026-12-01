@@ -663,6 +663,36 @@ export interface HardwareCalcModelRow {
   storage_note: string;
 }
 
+export interface CustomCalcModelResult {
+  params_b: number;
+  active_b: number;
+  is_moe: boolean;
+  size_gib: number;
+  native_max_ctx_k: number;
+  applied_ctx_k: number;
+  status: "ready" | "playable" | "slow" | "insufficient";
+  tier_label: string;
+  mode_label: string;
+  decode_tps: number;
+  prefill_tps: number;
+  max_concurrency: number;
+  requested_concurrency: number;
+  concurrent_per_user_tps: number;
+  total_concurrent_tps: number;
+  max_context_k: number;
+  kv_cache_gib: number;
+  vram_hit_pct: number;
+  load_seconds: number;
+  storage_note: string;
+  shortfall_gib: number;
+  verdict: string;
+  context_tiers: {
+    min: CalcContextTierEntry;
+    mid: CalcContextTierEntry;
+    max: CalcContextTierEntry;
+  };
+}
+
 export interface HardwareCalcPayload {
   inputs: {
     gpu_model: string;
@@ -684,10 +714,15 @@ export interface HardwareCalcPayload {
     gpu_supports_unlock: boolean;
     arch_filter?: "all" | "dense" | "moe";
     inference_mode?: "auto" | "cosmic_turbo" | "cosmic_compress" | "cosmic_universe" | "standard" | "vllm";
+    custom_params_b?: number | null;
+    custom_is_moe?: boolean;
+    custom_active_b?: number | null;
   };
   summary: {
     unified_pool_gib: number;
     max_deployable_b: number;
+    max_vram_only_b?: number;
+    max_pool_b?: number;
     peak_tps: number;
     peak_total_tps: number;
     vram_bw_gbs: number;
@@ -699,6 +734,7 @@ export interface HardwareCalcPayload {
     pcie_effect_note?: string;
     unlock_effect_note?: string;
   };
+  custom_model?: CustomCalcModelResult | null;
   models: HardwareCalcModelRow[];
   catalog: {
     gpus: { id: string; name: string; group: string; vram_gib: number; bw_gbs: number; gpu_unlock: boolean; note?: string }[];

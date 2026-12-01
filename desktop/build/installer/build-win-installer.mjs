@@ -83,7 +83,7 @@ execFileSync(sevenZip, ["a", "-t7z", "-mx=7", "-mmt=on", payload7z, "."], {
   stdio: "inherit",
 });
 
-// 4. Compile custom frameless Warm Alabaster NSIS bootstrapper -> CosmicVLLM-Windows-2.8.0-x64-Setup.exe
+// 4. Compile custom frameless Warm Alabaster NSIS bootstrapper -> CosmicVLLM-Windows-2.8.1-x64-Setup.exe
 console.log("  • [4/4] Compiling frameless Warm Alabaster Windows Setup.exe...");
 fs.rmSync(outExe, { force: true });
 const { bin: makensis, nsisDir } = findMakensis();

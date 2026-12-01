@@ -133,6 +133,9 @@ class HardwareCalcRequest(BaseModel):
     edition: str | None = None
     arch_filter: str = "all"
     inference_mode: str = "auto"
+    custom_params_b: float | None = None
+    custom_is_moe: bool = False
+    custom_active_b: float | None = None
 
 
 class ProfileUpdateRequest(BaseModel):
@@ -494,6 +497,40 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             "site_label": "中国站 · 牛来API" if site == "cn" else "国际站 · cosmicapi.cn",
         }
 
+    def _all_valid_api_keys() -> set[str]:
+        keys: set[str] = set()
+        primary = (store.config.api_key or "").strip()
+        if primary:
+            keys.add(primary)
+        for item in (store.config.api_keys or []):
+            if isinstance(item, dict):
+                k = str(item.get("key") or "").strip()
+                if k:
+                    keys.add(k)
+        return keys
+
+    def _has_valid_api_key(request: Request) -> bool:
+        valid_keys = _all_valid_api_keys()
+        if not valid_keys:
+            return False
+        auth = request.headers.get("authorization") or ""
+        bearer = auth[7:].strip() if auth.startswith("Bearer ") else ""
+        xkey = (request.headers.get("x-api-key") or "").strip()
+        return bool((bearer and bearer in valid_keys) or (xkey and xkey in valid_keys))
+
+    def _is_api_key_controllable_path(path: str, method: str) -> bool:
+        """Allow trusted programmatic Cosmic Bot / API callers holding this node's secret API key
+        to inspect hardware/library and remotely mount/switch/eject models without browser PIN cookies."""
+        if path.startswith("/api/runtime/") or path.startswith("/api/models/"):
+            return True
+        if path.startswith("/api/gateway/"):
+            return method == "GET"
+        if path in ("/api/library", "/api/hardware", "/api/engines", "/api/plugins"):
+            return method == "GET"
+        if path.startswith("/api/hardware/"):
+            return method == "GET"
+        return False
+
     @app.middleware("http")
     async def cosmic_account_login_gate(request: Request, call_next):
         if request.method == "OPTIONS":
@@ -518,29 +555,18 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
                         },
                     )
                 if (is_api or is_ft_ui) and _is_remote_request(request) and not _is_remote_unlocked(request):
-                    return JSONResponse(
-                        status_code=401,
-                        content={
-                            "detail": "REMOTE_UNLOCK_REQUIRED",
-                            "message": "远程控制台已锁定，请输入 4–6 位控制台数字密码或已绑定 Cosmic 账号密码解锁。",
-                        },
-                    )
+                    if not (is_api and _is_api_key_controllable_path(path, request.method.upper()) and _has_valid_api_key(request)):
+                        return JSONResponse(
+                            status_code=401,
+                            content={
+                                "detail": "REMOTE_UNLOCK_REQUIRED",
+                                "message": "远程控制台已锁定，请输入 4–6 位控制台数字密码或已绑定 Cosmic 账号密码解锁。",
+                            },
+                        )
         return await call_next(request)
 
     def _hw(force: bool = False) -> dict[str, Any]:
         return get_hardware_snapshot(extra_paths=store.config.model_dirs + [store.config.download_dir], force=force)
-
-    def _all_valid_api_keys() -> set[str]:
-        keys: set[str] = set()
-        primary = (store.config.api_key or "").strip()
-        if primary:
-            keys.add(primary)
-        for item in (store.config.api_keys or []):
-            if isinstance(item, dict):
-                k = str(item.get("key") or "").strip()
-                if k:
-                    keys.add(k)
-        return keys
 
     def _require_api_key(request: Request) -> None:
         valid_keys = _all_valid_api_keys()
@@ -553,10 +579,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
         # Allow authenticated remote dashboard users to chat from built-in Web UI
         if is_tunneled and _is_remote_unlocked(request):
             return
-        auth = request.headers.get("authorization") or ""
-        bearer = auth[7:].strip() if auth.startswith("Bearer ") else ""
-        xkey = (request.headers.get("x-api-key") or "").strip()
-        if (bearer and bearer in valid_keys) or (xkey and xkey in valid_keys):
+        if _has_valid_api_key(request):
             return
         raise HTTPException(status_code=401, detail="Invalid or missing CosmicVLLM API key")
 
@@ -1241,6 +1264,9 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             edition=ed,
             arch_filter=req.arch_filter,
             inference_mode=req.inference_mode,
+            custom_params_b=req.custom_params_b,
+            custom_is_moe=req.custom_is_moe,
+            custom_active_b=req.custom_active_b,
         )
 
     # ---------------- Local Model Library ----------------
@@ -1549,7 +1575,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
                 req = urllib.request.Request(
                     cand,
                     headers={
-                        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) CosmicVLLM/2.8.0",
+                        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) CosmicVLLM/2.8.1",
                         "Accept": "image/avif,image/webp,image/png,image/jpeg,image/svg+xml,*/*",
                         "Referer": "https://modelscope.cn/",
                     },
@@ -1792,9 +1818,15 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
         task_id = uuid.uuid4().hex[:8]
         msgs = body.get("messages") if isinstance(body.get("messages"), list) else []
         msg_count = len(msgs)
+        tools_blob = ""
+        if body.get("tools"):
+            try:
+                tools_blob = json.dumps(body["tools"], ensure_ascii=False)
+            except Exception:
+                tools_blob = ""
         est_prompt_tokens = estimate_text_tokens(
             "\n".join(str(m.get("content") or "") for m in msgs if isinstance(m, dict))
-        )
+        ) + (estimate_text_tokens(tools_blob) if tools_blob else 0)
         _task_start(task_id, source_label, "/v1/chat/completions", st["served_model_id"], eng_label, stream, msg_count)
         t0 = time.perf_counter()
 
@@ -1878,17 +1910,60 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             reported_tps = 0.0
             err_text = ""
             sse_buf = b""
+            sent_prefill_hint = False
+            is_cosmic_bot_caller = "Cosmic Bot" in source_label
             aiter = upstream_resp.aiter_bytes().__aiter__()
             # CRITICAL: Use non-cancelling asyncio.wait() instead of asyncio.wait_for()!
             # asyncio.wait_for() cancels __anext__() on timeout, permanently closing the httpx stream
             # during long >12s prompt prefills and causing "Stream ended before completion".
             next_task: asyncio.Task[bytes] | None = asyncio.ensure_future(aiter.__anext__())
             try:
+                # Immediately flush a valid initial OpenAI SSE role frame so reverse tunnel & HTTP proxies
+                # establish streaming headers right away instead of buffering silently during long prefill.
+                init_chunk = json.dumps(
+                    {
+                        "id": f"chatcmpl-{task_id}",
+                        "object": "chat.completion.chunk",
+                        "created": int(time.time()),
+                        "model": st["served_model_id"],
+                        "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}],
+                    },
+                    ensure_ascii=False,
+                )
+                yield f"data: {init_chunk}\n\n".encode("utf-8")
+
                 while next_task is not None:
-                    done, _ = await asyncio.wait({next_task}, timeout=12.0)
+                    done, _ = await asyncio.wait({next_task}, timeout=7.5)
                     if not done:
-                        # Emit standard SSE comment keepalive without cancelling upstream prefill!
-                        yield b": keepalive\n\n"
+                        elapsed_s = time.perf_counter() - t0
+                        # For Cosmic Bot long-context prefills (>14s, e.g. 30K–64K system+tools prompts),
+                        # emit a single live thinking status chunk before Cosmic Bot's 20s first-reply watchdog
+                        # so users see real prefill progress instead of a false "hasn't heard back yet" warning!
+                        if is_cosmic_bot_caller and first_t is None and not sent_prefill_hint and elapsed_s >= 14.0:
+                            sent_prefill_hint = True
+                            k_est = max(1, int(round(est_prompt_tokens / 1000.0)))
+                            hint_chunk = json.dumps(
+                                {
+                                    "id": f"chatcmpl-{task_id}",
+                                    "object": "chat.completion.chunk",
+                                    "created": int(time.time()),
+                                    "model": st["served_model_id"],
+                                    "choices": [
+                                        {
+                                            "index": 0,
+                                            "delta": {
+                                                "reasoning_content": f"正在本机算力节点预填充上下文（约 {k_est}K tokens），马上开始回复...\n"
+                                            },
+                                            "finish_reason": None,
+                                        }
+                                    ],
+                                },
+                                ensure_ascii=False,
+                            )
+                            yield f"data: {hint_chunk}\n\n".encode("utf-8")
+                        else:
+                            # Emit standard SSE comment keepalive without cancelling upstream prefill!
+                            yield b": keepalive\n\n"
                         continue
                     try:
                         chunk = next_task.result()

@@ -881,8 +881,24 @@ def _build_native_llama_cmd(
         cmd += ["-b", str(plan["batch_size"]), "-ub", str(plan["ubatch_size"])]
     if "-t" in caps:
         cmd += ["-t", str(plan["threads"])]
+    if "--threads-batch" in caps or "-tb" in caps:
+        logical_cpus = int(cpu_threads or os.cpu_count() or 8)
+        batch_threads = max(int(plan["threads"]), min(logical_cpus, max(4, logical_cpus - 1)))
+        cmd += ["-tb", str(batch_threads)]
+    if "--cache-reuse" in caps:
+        cmd += ["--cache-reuse", "256"]
     if "--metrics" in caps:
         cmd += ["--metrics"]
+
+    # Eliminate 20s+ Windows/Linux mmap page-fault stall when MoE experts are offloaded to CPU RAM
+    if plan["offload_mode"] in ("moe_tiered", "moe_all_cpu", "dense_split"):
+        model_sz = float(model.get("size_gib") or 0.0)
+        pool_gib = float(total_vram_gib or 0.0) + float(total_ram_gib or 0.0)
+        if model_sz > 0 and pool_gib >= model_sz + 3.0:
+            if "--load-mode" in caps or "-lm" in caps:
+                cmd += ["--load-mode", "none"]
+            elif "--no-mmap" in caps:
+                cmd += ["--no-mmap"]
 
     # Smart MoE expert offloading: NEVER mix --fit on with explicit -ncmoe / --cpu-moe!
     used_explicit_moe = False

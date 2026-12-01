@@ -130,6 +130,9 @@ def estimate_hardware_performance(
     edition: str = "windows",
     arch_filter: str = "all",  # "all" | "dense" | "moe"
     inference_mode: str = "auto",  # "auto" | "cosmic_turbo" | "cosmic_compress" | "cosmic_universe" | "standard" | "vllm"
+    custom_params_b: float | None = None,
+    custom_is_moe: bool = False,
+    custom_active_b: float | None = None,
 ) -> dict[str, Any]:
     gpu = GPU_PROFILES.get(gpu_model, GPU_PROFILES["rtx_3080_20g"])
     gcnt = max(1, min(int(gpu_count), 64))
@@ -493,6 +496,116 @@ def estimate_hardware_performance(
             },
         })
 
+    # Continuous hardware ceiling estimates (for any arbitrary custom B size)
+    bpp = float(q_info["bytes_per_param"])
+    max_vram_only_b = round(max(0.0, (usable_vram - 0.8) / max(bpp, 0.1)), 1)
+    max_pool_b = round(max(0.0, (unified_pool - 1.0) / max(bpp, 0.1)), 1)
+
+    custom_result: dict[str, Any] | None = None
+    if custom_params_b is not None:
+        try:
+            cpb = float(custom_params_b)
+        except Exception:
+            cpb = 0.0
+        if cpb > 0:
+            cpb = round(max(0.1, min(cpb, 5000.0)), 2)
+            c_moe = bool(custom_is_moe)
+            if c_moe:
+                if custom_active_b is not None and float(custom_active_b) > 0:
+                    cab = round(max(0.1, min(float(custom_active_b), cpb)), 2)
+                else:
+                    # Realistic default sparse activation ratio (~10% for <=100B, smoothly tapering for giant MoE)
+                    cab = round(max(0.4, min(cpb * 0.5, (cpb ** 0.72) * 0.42)), 1)
+                c_kv_mb = round(max(24.0, min(640.0, 32.0 * (cpb ** 0.36))), 1)
+                c_max_ctx = 256 if cpb >= 14 else 128
+                c_mid_ctx = 64 if cpb >= 14 else 32
+                c_spec_mult = 1.24
+            else:
+                cab = cpb
+                c_kv_mb = round(max(24.0, min(640.0, 48.0 * (cpb ** 0.42))), 1)
+                c_max_ctx = 128 if cpb >= 7 else 64
+                c_mid_ctx = 32
+                c_spec_mult = 1.0
+
+            c_spec = {
+                "id": "custom",
+                "name": f"自定义 {cpb:g}B {'MoE' if c_moe else '稠密'} 模型",
+                "example": f"{cpb:g}B · {'激活 ' + str(cab) + 'B MoE' if c_moe else '全参稠密 Dense'}",
+                "repo_id": "",
+                "params_b": cpb,
+                "active_b": cab,
+                "is_moe": c_moe,
+                "min_ctx_k": 8,
+                "mid_ctx_k": c_mid_ctx,
+                "max_ctx_k": c_max_ctx,
+                "kv_mb_per_1k_fp16": c_kv_mb,
+                "spec_mult": c_spec_mult,
+            }
+            c_size = round(cpb * bpp, 1)
+            c_fits_storage = (ssd_int + hdd_int) >= c_size * 1.05
+            c_on_ssd = usable_ssd >= c_size * 1.05
+            c_load_s = int(round(c_size / (ssd_load_bw if c_on_ssd else 0.16)))
+
+            ce_min = _eval_at_ctx(c_spec, 8)
+            ce_mid = _eval_at_ctx(c_spec, c_mid_ctx)
+            c_real_max_k = max(8, min(c_max_ctx, ce_min["max_context_k"] or c_max_ctx))
+            ce_max = _eval_at_ctx(c_spec, c_real_max_k)
+            c_cur = ce_min if ctx_tier == "min" else (ce_mid if ctx_tier == "mid" else (ce_max if ctx_tier == "max" else _eval_at_ctx(c_spec, custom_ctx_k)))
+
+            shortfall_gib = round(max(0.0, (c_size + c_cur["kv_cache_gib"]) - (usable_vram if mode_req == "vllm" else unified_pool)), 1)
+            if c_cur["status"] == "insufficient":
+                if mode_req == "vllm":
+                    verdict = (
+                        f"vLLM 官方模式要求权重+KV 完整装入显存（需 {round(c_size + c_cur['kv_cache_gib'], 1)} GiB > 可用显存 {round(usable_vram, 1)} GiB）。"
+                        f"当前显存纯装最高约 {max_vram_only_b:g}B；切换 Cosmic 模式可利用系统内存混跑最高约 {max_pool_b:g}B。"
+                    )
+                else:
+                    verdict = (
+                        f"内存与显存总量不足：{cpb:g}B ({q_key.upper()}) 需约 {round(c_size + c_cur['kv_cache_gib'], 1)} GiB，"
+                        f"超出当前统一算力池 {round(unified_pool, 1)} GiB（还差约 {shortfall_gib} GiB）。"
+                        f"当前硬件最高可部署约 {max_pool_b:g}B（全显存最高约 {max_vram_only_b:g}B）。"
+                    )
+            elif c_cur["vram_hit_pct"] >= 99.0:
+                verdict = (
+                    f"可全显存高速运行！{cpb:g}B ({q_key.upper()}) 仅占 {c_size} GiB 权重 + {c_cur['kv_cache_gib']} GiB KV，"
+                    f"单人独享约 {c_cur['decode_tps']} tok/s，最高支持 {c_cur['max_concurrency']} 路并发。"
+                )
+            else:
+                verdict = (
+                    f"可显存+内存联合越级运行（{c_cur['vram_hit_pct']:.0f}% 显存命中），单人独享约 {c_cur['decode_tps']} tok/s；"
+                    f"若想全显存满速运行该模型，建议显存 ≥ {math.ceil(c_size + c_cur['kv_cache_gib'] + 2.0)} GB。"
+                )
+
+            custom_result = {
+                "params_b": cpb,
+                "active_b": cab,
+                "is_moe": c_moe,
+                "size_gib": c_size,
+                "native_max_ctx_k": c_max_ctx,
+                "applied_ctx_k": c_cur["ctx_k"],
+                "status": c_cur["status"],
+                "tier_label": c_cur["tier_label"],
+                "mode_label": c_cur["mode_label"],
+                "decode_tps": c_cur["decode_tps"],
+                "prefill_tps": c_cur["prefill_tps"],
+                "max_concurrency": c_cur["max_concurrency"],
+                "requested_concurrency": req_conc,
+                "concurrent_per_user_tps": c_cur["concurrent_per_user_tps"],
+                "total_concurrent_tps": c_cur["total_concurrent_tps"],
+                "max_context_k": c_cur["max_context_k"],
+                "kv_cache_gib": c_cur["kv_cache_gib"],
+                "vram_hit_pct": c_cur["vram_hit_pct"],
+                "load_seconds": c_load_s,
+                "storage_note": f"PCIe {pcie_int}.0 NVMe 加载" if c_on_ssd else ("机械盘加载" if c_fits_storage else "硬盘空间不足"),
+                "shortfall_gib": shortfall_gib,
+                "verdict": verdict,
+                "context_tiers": {
+                    "min": {"ctx_k": ce_min["ctx_k"], "decode_tps": ce_min["decode_tps"], "status": ce_min["status"]},
+                    "mid": {"ctx_k": ce_mid["ctx_k"], "decode_tps": ce_mid["decode_tps"], "status": ce_mid["status"]},
+                    "max": {"ctx_k": ce_max["ctx_k"], "decode_tps": ce_max["decode_tps"], "status": ce_max["status"]},
+                },
+            }
+
     return {
         "inputs": {
             "gpu_model": gpu_model,
@@ -514,10 +627,15 @@ def estimate_hardware_performance(
             "gpu_supports_unlock": gpu_supports_unlock,
             "arch_filter": arch_f,
             "inference_mode": mode_req,
+            "custom_params_b": custom_result["params_b"] if custom_result else None,
+            "custom_is_moe": bool(custom_is_moe),
+            "custom_active_b": custom_result["active_b"] if custom_result else None,
         },
         "summary": {
             "unified_pool_gib": round(unified_pool, 1),
             "max_deployable_b": max_deployable_b,
+            "max_vram_only_b": max_vram_only_b,
+            "max_pool_b": max_pool_b,
             "peak_tps": round(peak_tps, 1),
             "peak_total_tps": round(peak_total_tps, 1),
             "vram_bw_gbs": round(vram_bw, 0),
@@ -539,6 +657,7 @@ def estimate_hardware_performance(
                 )
             ),
         },
+        "custom_model": custom_result,
         "models": rows,
         "catalog": {
             "gpus": [

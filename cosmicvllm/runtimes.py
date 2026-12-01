@@ -30,7 +30,7 @@ _SHARED_CORE_ENGINES = ("standard", "cosmic_turbo", "cosmic_compress")
 _SHARED_CORE_LOCK = threading.Lock()
 _SHARED_CORE_INFLIGHT = False
 
-USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) CosmicVLLM/2.8.0"
+USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) CosmicVLLM/2.8.1"
 TSINGHUA_PYPI = "https://pypi.tuna.tsinghua.edu.cn/simple"
 
 # Primary white-label CosmicAGI / 牛来API runtime CDN mirrors (zero external upstream exposure!)
@@ -91,7 +91,11 @@ def probe_llama_server_caps(bin_path: str | None) -> set[str]:
             "--override-tensor",
             "-ot",
             "--load-mode",
+            "-lm",
             "--no-mmap",
+            "--threads-batch",
+            "-tb",
+            "--cache-reuse",
             "--fit",
             "--fit-target",
             "--jinja",
