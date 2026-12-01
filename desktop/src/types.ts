@@ -535,6 +535,51 @@ export interface GateInfo {
   default_site?: "global" | "cn";
 }
 
+export interface LocalUsageModelStat {
+  model: string;
+  params_b: number;
+  tier_id: string;
+  tier_label: string;
+  usd_per_1m: number;
+  cny_per_1m: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  requests: number;
+  saved_cny: number;
+  last_used_at: number;
+}
+
+export interface ApiPriceTier {
+  id: string;
+  label: string;
+  max_b: number;
+  usd_per_1m: number;
+  cny_per_1m: number;
+  examples: string;
+}
+
+export interface LocalUsageSummary {
+  total_prompt_tokens: number;
+  total_completion_tokens: number;
+  total_tokens: number;
+  total_requests: number;
+  estimated_saved_cny: number;
+  estimated_saved_cny_precise: number;
+  estimated_saved_usd: number;
+  hardware_cost_cny: number;
+  hardware_cost_is_custom: boolean;
+  payback_pct: number;
+  remaining_cny: number;
+  effective_cny_per_1m: number;
+  remaining_tokens_million: number;
+  payback_total_tokens_million: number;
+  models: LocalUsageModelStat[];
+  price_tiers: ApiPriceTier[];
+  updated_at: number;
+  last_cloud_sync_at: number;
+}
+
 export interface CosmicProfilePayload {
   site: "global" | "cn";
   site_label: string;
@@ -552,10 +597,17 @@ export interface CosmicProfilePayload {
   local_avatar_url: string;
   auth_method: string;
   balance_live: boolean;
+  needs_reauth?: boolean;
   quota: number | null;
   used_quota: number | null;
   balance_amount: number | null;
   used_amount: number | null;
+  cloud_request_count?: number;
+  cloud_total_tokens?: number;
+  cloud_local_vllm_tokens?: number;
+  cloud_local_vllm_saved_cny?: number;
+  combined_total_tokens?: number;
+  local_usage?: LocalUsageSummary | null;
   subscription: {
     active: boolean;
     plan_name: string;
@@ -630,6 +682,8 @@ export interface HardwareCalcPayload {
     context_tier?: "min" | "mid" | "max" | "custom";
     linux_gpu_unlock: boolean;
     gpu_supports_unlock: boolean;
+    arch_filter?: "all" | "dense" | "moe";
+    inference_mode?: "auto" | "cosmic_turbo" | "cosmic_compress" | "cosmic_universe" | "standard" | "vllm";
   };
   summary: {
     unified_pool_gib: number;
@@ -640,12 +694,16 @@ export interface HardwareCalcPayload {
     ram_bw_gbs: number;
     ram_eff_gbs?: number;
     pcie_bw_gbs: number;
+    pcie_eff_gbs?: number;
+    mode_note?: string;
+    pcie_effect_note?: string;
     unlock_effect_note?: string;
   };
   models: HardwareCalcModelRow[];
   catalog: {
     gpus: { id: string; name: string; group: string; vram_gib: number; bw_gbs: number; gpu_unlock: boolean; note?: string }[];
     quants: { id: string; label: string }[];
+    modes?: { id: string; label: string; short: string; note: string }[];
   };
 }
 

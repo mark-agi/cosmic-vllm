@@ -74,6 +74,10 @@ export const CalculatorView: React.FC<Props> = ({ hardware, edition, onRefreshDo
   const [concurrencyStr, setConcurrencyStr] = useState("1");
   const [contextTier, setContextTier] = useState<"min" | "mid" | "max">("mid");
   const [quantLevel, setQuantLevel] = useState<"q4" | "q8" | "fp16">("q4");
+  const [archFilter, setArchFilter] = useState<"all" | "dense" | "moe">("all");
+  const [inferenceMode, setInferenceMode] = useState<
+    "auto" | "cosmic_turbo" | "cosmic_compress" | "cosmic_universe" | "standard" | "vllm"
+  >("auto");
   const [gpuUnlock, setGpuUnlock] = useState<boolean>(edition === "linux");
   const [onlyRunnable, setOnlyRunnable] = useState<boolean>(false);
 
@@ -133,6 +137,8 @@ export const CalculatorView: React.FC<Props> = ({ hardware, edition, onRefreshDo
           context_tier: contextTier,
           linux_gpu_unlock: gpuUnlock,
           edition,
+          arch_filter: archFilter,
+          inference_mode: inferenceMode,
         })
         .then((res) => {
           if (alive) setData(res);
@@ -146,7 +152,23 @@ export const CalculatorView: React.FC<Props> = ({ hardware, edition, onRefreshDo
       alive = false;
       window.clearTimeout(timer);
     };
-  }, [gpuModel, gpuCount, ramGb, pcieGen, ramType, ramChannels, ssdGb, hddGb, quantLevel, concurrency, contextTier, gpuUnlock, edition]);
+  }, [
+    gpuModel,
+    gpuCount,
+    ramGb,
+    pcieGen,
+    ramType,
+    ramChannels,
+    ssdGb,
+    hddGb,
+    quantLevel,
+    concurrency,
+    contextTier,
+    gpuUnlock,
+    edition,
+    archFilter,
+    inferenceMode,
+  ]);
 
   const handleQuickDownloadModel = async (rowId: string, repoId: string, modelLabel: string) => {
     if (!repoId) return;
@@ -432,11 +454,70 @@ export const CalculatorView: React.FC<Props> = ({ hardware, edition, onRefreshDo
               ))}
             </div>
           </div>
+
+          <div style={{ gridColumn: "span 2", minWidth: 260, display: "flex", flexDirection: "column", gap: 6 }}>
+            <label style={{ fontSize: 12, fontWeight: 700, color: "var(--ink-secondary)" }}>
+              模型架构对比（稠密 Dense vs 稀疏 MoE）
+            </label>
+            <div className="seg-pills" style={{ width: "100%" }}>
+              {(
+                [
+                  { id: "all", label: "全部对比 (Dense + MoE)" },
+                  { id: "dense", label: "仅看稠密 Dense" },
+                  { id: "moe", label: "仅看稀疏 MoE" },
+                ] as const
+              ).map((a) => (
+                <button
+                  key={a.id}
+                  type="button"
+                  style={{ flex: 1 }}
+                  className={`seg-btn ${archFilter === a.id ? "active" : ""}`}
+                  onClick={() => setArchFilter(a.id)}
+                >
+                  {a.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div style={{ gridColumn: "1 / -1", display: "flex", flexDirection: "column", gap: 6 }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+              <label style={{ fontSize: 12, fontWeight: 700, color: "var(--cyan-600)" }}>
+                推理引擎 / 加速模式（切换可实时对比吞吐、显存占用与最大并发）
+              </label>
+              {data?.summary?.mode_note && (
+                <span style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>{data.summary.mode_note}</span>
+              )}
+            </div>
+            <div className="seg-pills" style={{ width: "100%", flexWrap: "wrap" }}>
+              {(
+                [
+                  { id: "auto", label: "自动推荐" },
+                  { id: "cosmic_turbo", label: "Cosmic 极速狂飙" },
+                  { id: "cosmic_compress", label: "Cosmic 超级压缩 (KV省半)" },
+                  { id: "cosmic_universe", label: "压缩宇宙 (Linux大MoE)" },
+                  { id: "standard", label: "llama.cpp 普通" },
+                  { id: "vllm", label: "vLLM 官方 (高并发)" },
+                ] as const
+              ).map((m) => (
+                <button
+                  key={m.id}
+                  type="button"
+                  style={{ flex: "1 1 130px" }}
+                  className={`seg-btn ${inferenceMode === m.id ? "active" : ""}`}
+                  onClick={() => setInferenceMode(m.id)}
+                >
+                  {m.label}
+                </button>
+              ))}
+            </div>
+          </div>
         </div>
 
-        {(data?.inputs?.gpu_note || data?.summary?.unlock_effect_note) && (
+        {(data?.inputs?.gpu_note || data?.summary?.unlock_effect_note || data?.summary?.pcie_effect_note) && (
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap", paddingTop: 8, borderTop: "1px solid var(--line)" }}>
             {data?.inputs?.gpu_note && <span className="tag cyan">{data.inputs.gpu_note}</span>}
+            {data?.summary?.pcie_effect_note && <span className="tag">{data.summary.pcie_effect_note}</span>}
             {data?.summary?.unlock_effect_note && <span className="tag">{data.summary.unlock_effect_note}</span>}
           </div>
         )}

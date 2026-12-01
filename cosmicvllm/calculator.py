@@ -59,27 +59,45 @@ QUANT_MULTIPLIERS: dict[str, dict[str, Any]] = {
     "fp16": {"label": "FP16 原生无损 (16-bit)", "bytes_per_param": 2.04, "kv_bytes_per_tok_factor": 1.00},
 }
 
+# Inference engine modes exposed to the Calculator UI
+INFERENCE_MODES: dict[str, dict[str, Any]] = {
+    "auto": {"label": "自动推荐 (智能匹配)", "short": "自动推荐", "note": "根据模型大小与硬件自动挑选最优 Cosmic / vLLM 引擎"},
+    "cosmic_turbo": {"label": "Cosmic 极速狂飙", "short": "极速狂飙", "note": "FlashAttention-2 + 智能 MoE 专家显存驻留，优先拉满单路出字速度"},
+    "cosmic_compress": {"label": "Cosmic 超级压缩", "short": "超级压缩", "note": "TurboQuant KV 缓存压半，同样显存可开更大上下文与更高并发"},
+    "cosmic_universe": {"label": "压缩宇宙 (超大 MoE)", "short": "压缩宇宙", "note": "Linux 旗舰异构流式内核，超大 MoE 内存越级速度最高 +28%"},
+    "standard": {"label": "llama.cpp 普通模式", "short": "llama.cpp 普通", "note": "传统默认分层，无 Cosmic 专家热区驻留，超显存混跑时会有明显掉速"},
+    "vllm": {"label": "vLLM 官方引擎", "short": "vLLM 官方", "note": "PagedAttention 高并发吞吐极强，但要求权重与 KV 必须完整装入显存"},
+}
+
 # Strictly ascending model parameter catalog from 0.5B all the way to 3000B
+# Paired Dense + MoE coverage across parameter tiers for side-by-side comparison
 MODEL_SPECS: list[dict[str, Any]] = [
-    {"id": "m-0.5b", "name": "0.5B 轻量级模型", "example": "Qwen2.5-0.5B", "repo_id": "Qwen/Qwen2.5-0.5B-Instruct-GGUF", "params_b": 0.5, "active_b": 0.5, "is_moe": False, "min_ctx_k": 4, "mid_ctx_k": 16, "max_ctx_k": 32, "kv_mb_per_1k_fp16": 24, "spec_mult": 1.0},
-    {"id": "m-1.5b", "name": "1.5B 端侧模型", "example": "Qwen2.5-1.5B", "repo_id": "Qwen/Qwen2.5-1.5B-Instruct-GGUF", "params_b": 1.5, "active_b": 1.5, "is_moe": False, "min_ctx_k": 4, "mid_ctx_k": 16, "max_ctx_k": 32, "kv_mb_per_1k_fp16": 48, "spec_mult": 1.0},
+    {"id": "m-0.5b", "name": "0.5B 轻量级稠密模型", "example": "Qwen2.5-0.5B", "repo_id": "Qwen/Qwen2.5-0.5B-Instruct-GGUF", "params_b": 0.5, "active_b": 0.5, "is_moe": False, "min_ctx_k": 4, "mid_ctx_k": 16, "max_ctx_k": 32, "kv_mb_per_1k_fp16": 24, "spec_mult": 1.0},
+    {"id": "m-1.5b", "name": "1.5B 端侧稠密模型", "example": "Qwen2.5-1.5B", "repo_id": "Qwen/Qwen2.5-1.5B-Instruct-GGUF", "params_b": 1.5, "active_b": 1.5, "is_moe": False, "min_ctx_k": 4, "mid_ctx_k": 16, "max_ctx_k": 32, "kv_mb_per_1k_fp16": 48, "spec_mult": 1.0},
     {"id": "m-3b", "name": "3B 轻量稠密模型", "example": "Qwen2.5-3B / Llama-3.2-3B", "repo_id": "Qwen/Qwen2.5-3B-Instruct-GGUF", "params_b": 3.0, "active_b": 3.0, "is_moe": False, "min_ctx_k": 8, "mid_ctx_k": 32, "max_ctx_k": 64, "kv_mb_per_1k_fp16": 72, "spec_mult": 1.0},
-    {"id": "m-8b", "name": "8B 通用主力模型", "example": "Qwen3-8B / Llama-3.1-8B", "repo_id": "unsloth/Qwen3-8B-GGUF", "params_b": 8.0, "active_b": 8.0, "is_moe": False, "min_ctx_k": 8, "mid_ctx_k": 32, "max_ctx_k": 128, "kv_mb_per_1k_fp16": 128, "spec_mult": 1.0},
-    {"id": "m-14b", "name": "14B 高密推理模型", "example": "Qwen3-14B", "repo_id": "unsloth/Qwen3-14B-GGUF", "params_b": 14.0, "active_b": 14.0, "is_moe": False, "min_ctx_k": 8, "mid_ctx_k": 32, "max_ctx_k": 128, "kv_mb_per_1k_fp16": 160, "spec_mult": 1.0},
-    {"id": "m-27b", "name": "27B 稠密专业模型", "example": "Qwen3.8-27B / Gemma-27B", "repo_id": "unsloth/Qwen3.8-27B-GGUF", "params_b": 27.0, "active_b": 27.0, "is_moe": False, "min_ctx_k": 8, "mid_ctx_k": 64, "max_ctx_k": 256, "kv_mb_per_1k_fp16": 200, "spec_mult": 1.0},
+    {"id": "m-3b-moe", "name": "3B 微型稀疏 MoE", "example": "Qwen-MoE-3B-A0.8B 端侧稀疏", "repo_id": "", "params_b": 3.0, "active_b": 0.8, "is_moe": True, "min_ctx_k": 8, "mid_ctx_k": 32, "max_ctx_k": 64, "kv_mb_per_1k_fp16": 44, "spec_mult": 1.08},
+    {"id": "m-8b-moe", "name": "7B–8B 轻量化 MoE", "example": "OLMoE-1B-7B (激活 1.3B)", "repo_id": "", "params_b": 7.0, "active_b": 1.3, "is_moe": True, "min_ctx_k": 8, "mid_ctx_k": 32, "max_ctx_k": 64, "kv_mb_per_1k_fp16": 76, "spec_mult": 1.10},
+    {"id": "m-8b", "name": "8B 通用主力稠密模型", "example": "Qwen3-8B / Llama-3.1-8B", "repo_id": "unsloth/Qwen3-8B-GGUF", "params_b": 8.0, "active_b": 8.0, "is_moe": False, "min_ctx_k": 8, "mid_ctx_k": 32, "max_ctx_k": 128, "kv_mb_per_1k_fp16": 128, "spec_mult": 1.0},
+    {"id": "m-14b", "name": "14B 高密推理稠密模型", "example": "Qwen3-14B", "repo_id": "unsloth/Qwen3-14B-GGUF", "params_b": 14.0, "active_b": 14.0, "is_moe": False, "min_ctx_k": 8, "mid_ctx_k": 32, "max_ctx_k": 128, "kv_mb_per_1k_fp16": 160, "spec_mult": 1.0},
+    {"id": "m-16b-moe", "name": "16B 轻量稀疏 MoE", "example": "DeepSeek-V2-Lite 16B-A2.4B", "repo_id": "", "params_b": 16.0, "active_b": 2.4, "is_moe": True, "min_ctx_k": 8, "mid_ctx_k": 32, "max_ctx_k": 128, "kv_mb_per_1k_fp16": 88, "spec_mult": 1.15},
+    {"id": "m-27b", "name": "27B 稠密专业模型", "example": "Gemma-3-27B / Qwen3.8-27B", "repo_id": "unsloth/Qwen3.8-27B-GGUF", "params_b": 27.0, "active_b": 27.0, "is_moe": False, "min_ctx_k": 8, "mid_ctx_k": 64, "max_ctx_k": 256, "kv_mb_per_1k_fp16": 200, "spec_mult": 1.0},
     {"id": "m-32b", "name": "32B 旗舰稠密模型", "example": "Qwen3-32B / QwQ-32B", "repo_id": "unsloth/Qwen3-32B-GGUF", "params_b": 32.0, "active_b": 32.0, "is_moe": False, "min_ctx_k": 8, "mid_ctx_k": 32, "max_ctx_k": 128, "kv_mb_per_1k_fp16": 240, "spec_mult": 1.0},
-    {"id": "m-35b-moe", "name": "35B MoE 稀疏极速模型", "example": "Qwen3.6-35B-A3B", "repo_id": "unsloth/Qwen3.6-35B-A3B-GGUF", "params_b": 35.0, "active_b": 3.0, "is_moe": True, "min_ctx_k": 8, "mid_ctx_k": 64, "max_ctx_k": 256, "kv_mb_per_1k_fp16": 110, "spec_mult": 2.35},
+    {"id": "m-35b-moe", "name": "35B MoE 稀疏极速模型", "example": "Qwen3.6-35B-A3B / Qwen3-30B-A3B", "repo_id": "unsloth/Qwen3.6-35B-A3B-GGUF", "params_b": 35.0, "active_b": 3.0, "is_moe": True, "min_ctx_k": 8, "mid_ctx_k": 64, "max_ctx_k": 256, "kv_mb_per_1k_fp16": 110, "spec_mult": 1.32},
     {"id": "m-72b", "name": "72B 大型稠密模型", "example": "Qwen2.5-72B / Llama-3.3-70B", "repo_id": "Qwen/Qwen2.5-72B-Instruct-GGUF", "params_b": 72.0, "active_b": 72.0, "is_moe": False, "min_ctx_k": 8, "mid_ctx_k": 32, "max_ctx_k": 128, "kv_mb_per_1k_fp16": 320, "spec_mult": 1.0},
-    {"id": "m-125b-moe", "name": "125B MoE 百亿旗舰模型", "example": "Qwen3.8-Flash-Next 125B", "repo_id": "unsloth/Qwen3.8-Flash-Next-GGUF", "params_b": 125.0, "active_b": 4.2, "is_moe": True, "min_ctx_k": 8, "mid_ctx_k": 64, "max_ctx_k": 256, "kv_mb_per_1k_fp16": 160, "spec_mult": 2.1},
-    {"id": "m-235b-moe", "name": "235B MoE 大型稀疏模型", "example": "Qwen3-235B-A22B", "repo_id": "unsloth/Qwen3-235B-A22B-GGUF", "params_b": 235.0, "active_b": 22.0, "is_moe": True, "min_ctx_k": 8, "mid_ctx_k": 64, "max_ctx_k": 256, "kv_mb_per_1k_fp16": 260, "spec_mult": 1.4},
-    {"id": "m-405b", "name": "405B 超大稠密模型", "example": "Llama-3.1-405B", "repo_id": "bartowski/Meta-Llama-3.1-405B-Instruct-GGUF", "params_b": 405.0, "active_b": 405.0, "is_moe": False, "min_ctx_k": 8, "mid_ctx_k": 32, "max_ctx_k": 128, "kv_mb_per_1k_fp16": 504, "spec_mult": 1.0},
-    {"id": "m-500b-moe", "name": "500B MoE 超旗舰稀疏模型", "example": "DeepSeek-V4.1-Flash 500B", "repo_id": "unsloth/DeepSeek-R1-0528-GGUF", "params_b": 500.0, "active_b": 16.0, "is_moe": True, "min_ctx_k": 8, "mid_ctx_k": 64, "max_ctx_k": 256, "kv_mb_per_1k_fp16": 220, "spec_mult": 1.75},
-    {"id": "m-671b-moe", "name": "671B MoE 满血旗舰模型", "example": "DeepSeek-R1 / V3 671B", "repo_id": "unsloth/DeepSeek-R1-0528-GGUF", "params_b": 671.0, "active_b": 37.0, "is_moe": True, "min_ctx_k": 8, "mid_ctx_k": 32, "max_ctx_k": 128, "kv_mb_per_1k_fp16": 240, "spec_mult": 1.45},
-    {"id": "m-1000b-moe", "name": "1000B (1T) 万亿级稀疏模型", "example": "1T-A45B Frontier MoE", "repo_id": "", "params_b": 1000.0, "active_b": 45.0, "is_moe": True, "min_ctx_k": 8, "mid_ctx_k": 64, "max_ctx_k": 256, "kv_mb_per_1k_fp16": 320, "spec_mult": 1.35},
-    {"id": "m-1500b-moe", "name": "1500B (1.5T) 超巨型稀疏模型", "example": "1.5T-A60B MoE", "repo_id": "", "params_b": 1500.0, "active_b": 60.0, "is_moe": True, "min_ctx_k": 8, "mid_ctx_k": 64, "max_ctx_k": 256, "kv_mb_per_1k_fp16": 384, "spec_mult": 1.3},
-    {"id": "m-2000b-moe", "name": "2000B (2T) 集群稀疏模型", "example": "2T-A80B MoE", "repo_id": "", "params_b": 2000.0, "active_b": 80.0, "is_moe": True, "min_ctx_k": 8, "mid_ctx_k": 64, "max_ctx_k": 256, "kv_mb_per_1k_fp16": 448, "spec_mult": 1.25},
-    {"id": "m-2600b-moe", "name": "2600B (2.6T) 前沿超大模型", "example": "2.6T-A96B MoE", "repo_id": "", "params_b": 2600.0, "active_b": 96.0, "is_moe": True, "min_ctx_k": 8, "mid_ctx_k": 64, "max_ctx_k": 256, "kv_mb_per_1k_fp16": 512, "spec_mult": 1.2},
-    {"id": "m-3000b-moe", "name": "3000B (3T) 极限参数架构", "example": "3T-A110B MoE", "repo_id": "", "params_b": 3000.0, "active_b": 110.0, "is_moe": True, "min_ctx_k": 8, "mid_ctx_k": 64, "max_ctx_k": 256, "kv_mb_per_1k_fp16": 576, "spec_mult": 1.18},
+    {"id": "m-80b-moe", "name": "80B MoE 高效稀疏模型", "example": "Qwen3-Next-80B-A3B / Mixtral-8x7B 级", "repo_id": "", "params_b": 80.0, "active_b": 3.5, "is_moe": True, "min_ctx_k": 8, "mid_ctx_k": 64, "max_ctx_k": 256, "kv_mb_per_1k_fp16": 132, "spec_mult": 1.28},
+    {"id": "m-123b", "name": "123B 超大稠密模型", "example": "Mistral-Large-123B", "repo_id": "", "params_b": 123.0, "active_b": 123.0, "is_moe": False, "min_ctx_k": 8, "mid_ctx_k": 32, "max_ctx_k": 128, "kv_mb_per_1k_fp16": 384, "spec_mult": 1.0},
+    {"id": "m-125b-moe", "name": "125B MoE 百亿旗舰模型", "example": "Qwen3.8-Flash-Next 125B / GPT-OSS-120B", "repo_id": "unsloth/Qwen3.8-Flash-Next-GGUF", "params_b": 125.0, "active_b": 4.2, "is_moe": True, "min_ctx_k": 8, "mid_ctx_k": 64, "max_ctx_k": 256, "kv_mb_per_1k_fp16": 160, "spec_mult": 1.26},
+    {"id": "m-200b", "name": "200B 超大型稠密模型", "example": "200B Enterprise Dense", "repo_id": "", "params_b": 200.0, "active_b": 200.0, "is_moe": False, "min_ctx_k": 8, "mid_ctx_k": 32, "max_ctx_k": 128, "kv_mb_per_1k_fp16": 432, "spec_mult": 1.0},
+    {"id": "m-235b-moe", "name": "235B MoE 大型稀疏模型", "example": "Qwen3-235B-A22B", "repo_id": "unsloth/Qwen3-235B-A22B-GGUF", "params_b": 235.0, "active_b": 22.0, "is_moe": True, "min_ctx_k": 8, "mid_ctx_k": 64, "max_ctx_k": 256, "kv_mb_per_1k_fp16": 260, "spec_mult": 1.20},
+    {"id": "m-300b", "name": "300B 企业级超大稠密", "example": "300B Flagship Dense", "repo_id": "", "params_b": 300.0, "active_b": 300.0, "is_moe": False, "min_ctx_k": 8, "mid_ctx_k": 32, "max_ctx_k": 128, "kv_mb_per_1k_fp16": 472, "spec_mult": 1.0},
+    {"id": "m-405b", "name": "405B 顶级稠密模型", "example": "Llama-3.1-405B", "repo_id": "bartowski/Meta-Llama-3.1-405B-Instruct-GGUF", "params_b": 405.0, "active_b": 405.0, "is_moe": False, "min_ctx_k": 8, "mid_ctx_k": 32, "max_ctx_k": 128, "kv_mb_per_1k_fp16": 504, "spec_mult": 1.0},
+    {"id": "m-500b-moe", "name": "500B MoE 超旗舰稀疏模型", "example": "DeepSeek-V4.1-Flash 500B", "repo_id": "unsloth/DeepSeek-R1-0528-GGUF", "params_b": 500.0, "active_b": 16.0, "is_moe": True, "min_ctx_k": 8, "mid_ctx_k": 64, "max_ctx_k": 256, "kv_mb_per_1k_fp16": 220, "spec_mult": 1.28},
+    {"id": "m-671b-moe", "name": "671B MoE 满血旗舰模型", "example": "DeepSeek-R1 / V3 671B", "repo_id": "unsloth/DeepSeek-R1-0528-GGUF", "params_b": 671.0, "active_b": 37.0, "is_moe": True, "min_ctx_k": 8, "mid_ctx_k": 32, "max_ctx_k": 128, "kv_mb_per_1k_fp16": 240, "spec_mult": 1.25},
+    {"id": "m-1000b-moe", "name": "1000B (1T) 万亿级稀疏模型", "example": "1T-A45B Frontier MoE", "repo_id": "", "params_b": 1000.0, "active_b": 45.0, "is_moe": True, "min_ctx_k": 8, "mid_ctx_k": 64, "max_ctx_k": 256, "kv_mb_per_1k_fp16": 320, "spec_mult": 1.22},
+    {"id": "m-1500b-moe", "name": "1500B (1.5T) 超巨型稀疏模型", "example": "1.5T-A60B MoE", "repo_id": "", "params_b": 1500.0, "active_b": 60.0, "is_moe": True, "min_ctx_k": 8, "mid_ctx_k": 64, "max_ctx_k": 256, "kv_mb_per_1k_fp16": 384, "spec_mult": 1.20},
+    {"id": "m-2000b-moe", "name": "2000B (2T) 集群稀疏模型", "example": "2T-A80B MoE", "repo_id": "", "params_b": 2000.0, "active_b": 80.0, "is_moe": True, "min_ctx_k": 8, "mid_ctx_k": 64, "max_ctx_k": 256, "kv_mb_per_1k_fp16": 448, "spec_mult": 1.18},
+    {"id": "m-2600b-moe", "name": "2600B (2.6T) 前沿超大模型", "example": "2.6T-A96B MoE", "repo_id": "", "params_b": 2600.0, "active_b": 96.0, "is_moe": True, "min_ctx_k": 8, "mid_ctx_k": 64, "max_ctx_k": 256, "kv_mb_per_1k_fp16": 512, "spec_mult": 1.16},
+    {"id": "m-3000b-moe", "name": "3000B (3T) 极限参数架构", "example": "3T-A110B MoE", "repo_id": "", "params_b": 3000.0, "active_b": 110.0, "is_moe": True, "min_ctx_k": 8, "mid_ctx_k": 64, "max_ctx_k": 256, "kv_mb_per_1k_fp16": 576, "spec_mult": 1.15},
 ]
 
 
@@ -110,6 +128,8 @@ def estimate_hardware_performance(
     context_tier: str = "custom",  # "min" | "mid" | "max" | "custom"
     linux_gpu_unlock: bool = False,
     edition: str = "windows",
+    arch_filter: str = "all",  # "all" | "dense" | "moe"
+    inference_mode: str = "auto",  # "auto" | "cosmic_turbo" | "cosmic_compress" | "cosmic_universe" | "standard" | "vllm"
 ) -> dict[str, Any]:
     gpu = GPU_PROFILES.get(gpu_model, GPU_PROFILES["rtx_3080_20g"])
     gcnt = max(1, min(int(gpu_count), 64))
@@ -142,21 +162,47 @@ def estimate_hardware_performance(
     req_conc = max(1, min(int(concurrency), 256))
     ctx_tier = context_tier.lower() if str(context_tier).lower() in ("min", "mid", "max", "custom") else "custom"
     custom_ctx_k = max(2, min(int(context_k), 1000))
+    arch_f = str(arch_filter or "all").strip().lower()
+    if arch_f not in ("all", "dense", "moe"):
+        arch_f = "all"
+    mode_req = str(inference_mode or "auto").strip().lower()
+    if mode_req not in INFERENCE_MODES:
+        mode_req = "auto"
 
     ram_bw = _ram_bandwidth_gbs(ram_gen, ch_int)
-    ram_eff = max(6.0, round(ram_bw * 0.72, 1))
+    ram_eff_base = max(6.0, round(ram_bw * 0.72, 1))
     pcie_bw = _pcie_bandwidth_gbs(pcie_int)
-    pcie_eff = max(6.0, min(ram_eff, pcie_bw * 0.85))
+    # PCIe effective H2D/D2H bandwidth directly reflects PCIe 3.0 (9.8) vs 4.0 (20.1) vs 5.0 (39.4 GB/s)
+    pcie_eff = max(6.0, round(pcie_bw * 0.82, 1))
+    pcie_prefill_factor = {3: 0.78, 4: 0.90, 5: 1.00}.get(pcie_int, 0.90)
+    ssd_load_bw = {3: 2.6, 4: 4.8, 5: 7.5}.get(pcie_int, 4.8)
 
     total_vram = gpu["vram_gib"] * gcnt
     usable_vram = max(2.0, total_vram - min(2.0 * gcnt, total_vram * 0.14))
     usable_ram = max(4.0, ram_int - min(10.0, ram_int * 0.12))
     unified_pool = total_vram + usable_ram
-    vram_bw = gpu["bw_gbs"] * (1.0 + 0.80 * (gcnt - 1))
+
+    has_nvlink = any(k in gpu_model.lower() for k in ("sxm", "a100", "h100", "h200", "h800", "h20_", "b200"))
+    mgpu_scale = 0.88 if has_nvlink else {3: 0.70, 4: 0.79, 5: 0.86}.get(pcie_int, 0.79)
+    vram_bw = gpu["bw_gbs"] * (1.0 + mgpu_scale * (gcnt - 1))
     gpu_supports_unlock = bool(gpu.get("gpu_unlock"))
     effective_unlock = bool(linux_gpu_unlock and gpu_supports_unlock)
     prefill_boost = 1.38 if effective_unlock else 1.0
     usable_ssd = max(0.0, ssd_int - 60.0)
+
+    # Mode-specific KV compression and RAM streaming gains
+    if mode_req == "cosmic_compress":
+        kv_mode_mult = 0.52
+        ram_eff = ram_eff_base * 1.05
+    elif mode_req == "cosmic_universe":
+        kv_mode_mult = 0.80
+        ram_eff = ram_eff_base * 1.28
+    elif mode_req == "vllm":
+        kv_mode_mult = 1.05
+        ram_eff = ram_eff_base
+    else:
+        kv_mode_mult = 1.00
+        ram_eff = ram_eff_base
 
     def _eval_at_ctx(spec: dict[str, Any], target_ctx_k: int) -> dict[str, Any]:
         params_b = float(spec["params_b"])
@@ -166,8 +212,9 @@ def estimate_hardware_performance(
         active_gib = max(0.25, active_b * q_info["bytes_per_param"])
         ctx_k = max(2, min(int(target_ctx_k), int(spec["max_ctx_k"])))
 
-        kv_per_1k_gib = (spec["kv_mb_per_1k_fp16"] * q_info["kv_bytes_per_tok_factor"]) / 1024.0
+        kv_per_1k_gib = (spec["kv_mb_per_1k_fp16"] * q_info["kv_bytes_per_tok_factor"] * kv_mode_mult) / 1024.0
         kv_per_stream_gib = max(0.05, kv_per_1k_gib * ctx_k)
+        kv_read_gib = kv_per_stream_gib * 0.25  # Active average filled KV length per decode step
         kv_total_pool_budget = max(0.3, unified_pool - size_gib)
 
         status = "insufficient"
@@ -182,8 +229,27 @@ def estimate_hardware_performance(
         loadable_ctx_k = 0
         kv_active_total_gib = round(kv_per_stream_gib * req_conc, 2)
 
-        # Realistic FlashAttention-2 long-context overhead (sublinear attention overhead + KV bandwidth)
-        attn_pen = 0.000045 * max(0, ctx_k - 8) / (1.0 + 0.0025 * max(0, ctx_k - 8))
+        # Realistic FlashAttention-2 long-context overhead
+        attn_pen = 0.000022 * max(0, ctx_k - 8) / (1.0 + 0.0022 * max(0, ctx_k - 8))
+
+        # vLLM strictly requires weights + at least 1 stream KV to reside inside VRAM
+        if mode_req == "vllm" and (size_gib + kv_per_stream_gib > usable_vram):
+            return {
+                "ctx_k": ctx_k,
+                "size_gib": size_gib,
+                "status": "insufficient",
+                "tier_label": "需全装显存 (vLLM不支持内存混跑)",
+                "mode_label": "vLLM 官方引擎",
+                "decode_tps": 0.0,
+                "prefill_tps": 0.0,
+                "max_concurrency": 0,
+                "concurrent_per_user_tps": 0.0,
+                "total_concurrent_tps": 0.0,
+                "max_context_k": 0,
+                "kv_cache_gib": round(kv_per_stream_gib, 2),
+                "kv_active_total_gib": kv_active_total_gib,
+                "vram_hit_pct": 0.0,
+            }
 
         if size_gib + kv_per_stream_gib <= usable_vram:
             vram_free_after_weights = max(0.2, usable_vram - size_gib)
@@ -191,50 +257,90 @@ def estimate_hardware_performance(
             spill_streams = max(0, min(req_conc, 256) - vram_conc_cap)
 
             vram_hit_pct = 100.0
-            eff_gpu_bw = vram_bw * (0.74 if not is_moe else 0.62)
+            # Calibrated GDDR6X/GDDR7/HBM effective MMQ bandwidth (RTX 5080 8B Q4 ≈ 155–175 tok/s)
+            eff_gpu_bw = vram_bw * (0.84 if not is_moe else 0.72)
+            t_kernel = 0.00055 if not is_moe else 0.00080
             t_weights = active_gib / max(eff_gpu_bw, 20.0)
-            t_kv = (kv_per_stream_gib * 0.55) / max(vram_bw * 0.65, 20.0) + attn_pen
-            single_tps = (1.0 / max(t_weights + t_kv, 0.0008)) * spec["spec_mult"]
+            t_kv = kv_read_gib / max(vram_bw * 0.75, 20.0) + attn_pen
+            single_tps = (1.0 / max(t_weights + t_kv + t_kernel, 0.0012)) * spec["spec_mult"]
 
-            prefill_tps = (gpu["tflops"] * gcnt * 11.6 * (1.0 if not is_moe else 1.45)) / max(active_gib / 15.0, 0.35)
-            prefill_tps *= prefill_boost / (1.0 + 0.0018 * max(0, ctx_k - 16))
+            # Apply selected engine mode characteristics on full-VRAM execution
+            if mode_req == "cosmic_compress":
+                single_tps *= 0.92
+                mode_label = "Cosmic 超级压缩 (KV 省半)"
+            elif mode_req == "cosmic_universe":
+                single_tps *= 0.96
+                mode_label = "压缩宇宙" if edition == "linux" else "压缩宇宙 (需 Linux 旗舰版)"
+            elif mode_req == "standard":
+                single_tps *= 0.93
+                mode_label = "llama.cpp 普通模式"
+            elif mode_req == "vllm":
+                single_tps *= 0.96
+                mode_label = "vLLM 官方 (高并发)"
+            elif mode_req == "cosmic_turbo":
+                mode_label = "Cosmic 极速狂飙"
+            else:
+                mode_label = "vLLM 官方" if req_conc >= 4 else "Cosmic 极速狂飙"
 
-            kv_budget = vram_free_after_weights + usable_ram * 0.25
+            prefill_tps = (gpu["tflops"] * gcnt * 12.2 * (1.0 if not is_moe else 1.40)) / max(active_gib / 15.0, 0.35)
+            if mode_req == "vllm":
+                prefill_tps *= 1.12
+            elif mode_req == "standard":
+                prefill_tps *= 0.94
+            prefill_tps *= prefill_boost / (1.0 + 0.0016 * max(0, ctx_k - 16))
+
+            kv_budget = vram_free_after_weights if mode_req == "vllm" else (vram_free_after_weights + usable_ram * 0.25)
             max_conc = max(1, min(256, int(math.floor(kv_budget / kv_per_stream_gib))))
             loadable_ctx_k = min(spec["max_ctx_k"], max(4, int(kv_budget / max(kv_per_1k_gib, 0.005))))
             status = "ready"
-            if spill_streams > 0 and req_conc > vram_conc_cap:
+            if spill_streams > 0 and req_conc > vram_conc_cap and mode_req != "vllm":
                 tier_label = f"全显存 ({vram_conc_cap}路驻留·超并发KV溢出RAM)"
             else:
                 tier_label = "全显存高速驻留"
-            mode_label = "Cosmic 极速狂飙" if is_moe else ("vLLM 官方" if req_conc >= 4 else "普通模式")
         elif is_moe and (size_gib + min(kv_per_stream_gib, kv_total_pool_budget)) <= unified_pool and size_gib <= unified_pool:
             desired_kv_vram = kv_per_stream_gib * min(req_conc, 6)
             vram_kv_alloc = min(desired_kv_vram, max(0.8, usable_vram - 2.5) * 0.45)
             vram_for_experts = max(0.5, usable_vram - min(2.5, usable_vram * 0.16) - vram_kv_alloc)
             cov = min(1.0, vram_for_experts / max(size_gib, 1.0))
-            hit = min(0.96, 0.06 + 0.88 * (cov ** 0.72))
+            hit = min(0.96, 0.08 + 0.86 * (cov ** 0.72))
+            if mode_req == "standard":
+                # Naive llama.cpp split without Cosmic MoE expert pinning hits far less hot VRAM
+                hit *= 0.62
+            elif mode_req == "cosmic_turbo":
+                hit = min(0.97, hit * 1.06)
             vram_hit_pct = round(hit * 100.0, 1)
 
             gpu_bytes = active_gib * hit
             miss_bytes = active_gib * (1.0 - hit)
-            t_gpu = gpu_bytes / max(vram_bw * 0.52, 10.0)
+            t_gpu = gpu_bytes / max(vram_bw * 0.62, 10.0)
             t_miss = miss_bytes / ram_eff
-            t_pcie = (active_gib * 0.045 * (1.0 - hit) + 0.015) / pcie_eff
-            kv_bw = (vram_bw * 0.35) if vram_kv_alloc >= kv_per_stream_gib else ram_eff
-            t_kv = (kv_per_stream_gib * 0.35) / max(kv_bw, 6.0) + attn_pen * 1.15
-            t_overhead = 0.0085
+            # PCIe Gen 3/4/5 governs hidden-state & routed-expert activation transfer across CPU<->GPU
+            t_pcie = (active_gib * 0.10 * (1.0 - hit) + 0.042) / pcie_eff
+            kv_bw = (vram_bw * 0.42) if vram_kv_alloc >= kv_per_stream_gib else ram_eff
+            t_kv = (kv_read_gib * 0.85) / max(kv_bw, 6.0) + attn_pen * 1.15
+            t_overhead = 0.0065 if mode_req != "standard" else 0.0115
             raw_tps = 1.0 / max(t_gpu + t_miss + t_pcie + t_kv + t_overhead, 0.002)
 
-            eff_spec = 1.0 + (spec["spec_mult"] - 1.0) * (0.20 + 0.72 * (hit ** 1.1))
+            eff_spec = 1.0 + (spec["spec_mult"] - 1.0) * (0.25 + 0.70 * (hit ** 1.05))
             single_tps = raw_tps * eff_spec
-            if edition == "linux" and params_b >= 500 and ram_int >= 256:
-                single_tps *= 1.24
-                mode_label = "压缩宇宙模式"
+            if mode_req == "cosmic_universe":
+                mode_label = "压缩宇宙模式" if edition == "linux" else "压缩宇宙 (需 Linux 旗舰版)"
+            elif mode_req == "cosmic_compress":
+                single_tps *= 0.95
+                mode_label = "Cosmic 超级压缩 (KV 省半)"
+            elif mode_req == "cosmic_turbo":
+                mode_label = "Cosmic 极速狂飙"
+            elif mode_req == "standard":
+                single_tps *= 0.72
+                mode_label = "llama.cpp 普通 (无 MoE 锁显存)"
             else:
-                mode_label = "Cosmic 超级压缩" if size_gib > usable_vram * 1.6 else "Cosmic 极速狂飙"
+                if edition == "linux" and params_b >= 500 and ram_int >= 256:
+                    single_tps *= 1.24
+                    mode_label = "压缩宇宙模式"
+                else:
+                    mode_label = "Cosmic 超级压缩" if size_gib > usable_vram * 1.6 else "Cosmic 极速狂飙"
 
-            prefill_tps = (gpu["tflops"] * gcnt * 7.6) * (0.38 + 0.62 * hit) * prefill_boost / (1.0 + 0.002 * max(0, ctx_k - 16))
+            prefill_tps = (gpu["tflops"] * gcnt * 7.8) * (0.38 + 0.62 * hit) * pcie_prefill_factor * prefill_boost / (1.0 + 0.0018 * max(0, ctx_k - 16))
             max_conc = max(1, min(64, int(math.floor(kv_total_pool_budget / kv_per_stream_gib))))
             loadable_ctx_k = min(spec["max_ctx_k"], max(4, int(kv_total_pool_budget / max(kv_per_1k_gib, 0.005))))
             status = "ready" if single_tps >= 12 else ("playable" if single_tps >= 4 else "slow")
@@ -243,12 +349,26 @@ def estimate_hardware_performance(
             max_weight_vram = max(0.5, usable_vram - min(kv_per_stream_gib * 0.5, usable_vram * 0.35))
             gpu_frac = min(1.0, max_weight_vram / max(size_gib, 1.0)) if size_gib <= usable_vram else min(0.95, usable_vram / max(size_gib, 1.0))
             vram_hit_pct = round(gpu_frac * 100.0, 1)
-            t_gpu = (active_gib * gpu_frac) / max(vram_bw * 0.72, 10.0)
+            t_gpu = (active_gib * gpu_frac) / max(vram_bw * 0.76, 10.0)
             t_cpu = (active_gib * (1.0 - gpu_frac)) / ram_eff
-            kv_bw = (vram_bw * 0.45) if (size_gib + kv_per_stream_gib * 0.5 <= usable_vram) else ram_eff
-            t_kv = (kv_per_stream_gib * 0.45) / max(kv_bw, 6.0) + attn_pen * 1.25
-            single_tps = 1.0 / max(t_gpu + t_cpu + t_kv, 0.002)
-            prefill_tps = gpu["tflops"] * gcnt * (4.8 if size_gib <= usable_vram else 3.5 * gpu_frac) * prefill_boost / (1.0 + 0.0025 * max(0, ctx_k - 16))
+            t_pcie = (active_gib * 0.16 * (1.0 - gpu_frac) + (0.025 if gpu_frac < 0.99 else 0.0)) / pcie_eff
+            kv_bw = (vram_bw * 0.48) if (size_gib + kv_per_stream_gib * 0.5 <= usable_vram) else ram_eff
+            t_kv = (kv_read_gib * 0.95) / max(kv_bw, 6.0) + attn_pen * 1.25
+            single_tps = 1.0 / max(t_gpu + t_cpu + t_pcie + t_kv, 0.002)
+            if mode_req == "cosmic_compress":
+                single_tps *= 0.94
+                mode_label = "Cosmic 超级压缩 (KV 省半)"
+            elif mode_req == "cosmic_turbo":
+                single_tps *= 1.03
+                mode_label = "Cosmic 极速狂飙"
+            elif mode_req == "cosmic_universe":
+                mode_label = "压缩宇宙模式" if edition == "linux" else "压缩宇宙 (需 Linux 旗舰版)"
+            elif mode_req == "standard":
+                single_tps *= 0.88
+                mode_label = "llama.cpp 普通模式"
+            else:
+                mode_label = "Cosmic 超级压缩" if size_gib > usable_vram else "Cosmic 极速狂飙"
+            prefill_tps = gpu["tflops"] * gcnt * (5.2 if size_gib <= usable_vram else 3.8 * gpu_frac) * pcie_prefill_factor * prefill_boost / (1.0 + 0.0022 * max(0, ctx_k - 16))
             max_conc = max(1, min(32, int(math.floor(kv_total_pool_budget / kv_per_stream_gib))))
             loadable_ctx_k = min(spec["max_ctx_k"], max(2, int(kv_total_pool_budget / max(kv_per_1k_gib, 0.005))))
             status = "ready" if (size_gib <= usable_vram and single_tps >= 12) else ("playable" if single_tps >= 4 else "slow")
@@ -256,14 +376,21 @@ def estimate_hardware_performance(
                 tier_label = "全权重显存 · 长文本KV溢出RAM"
             else:
                 tier_label = f"稠密内存混跑 ({vram_hit_pct:.0f}% 显存)"
-            mode_label = "普通模式"
 
         if status != "insufficient":
             eff_c = min(req_conc, max_conc)
             ram_bound = vram_hit_pct < 99.0 or (size_gib + kv_per_stream_gib * eff_c > usable_vram)
-            step_eff = 0.36 if ram_bound else 0.72
+            if mode_req == "vllm" and not ram_bound:
+                step_eff = 0.88
+                max_gain = 28.0
+            elif mode_req == "standard":
+                step_eff = 0.28 if ram_bound else 0.58
+                max_gain = 12.0
+            else:
+                step_eff = 0.38 if ram_bound else 0.74
+                max_gain = 16.0
             batch_efficiency = 1.0 + (eff_c - 1) * step_eff
-            batch_gain = min(batch_efficiency, 1.0 + 16.0 * (1.0 - math.exp(-(eff_c - 1) / 14.0)))
+            batch_gain = min(batch_efficiency, 1.0 + max_gain * (1.0 - math.exp(-(eff_c - 1) / 14.0)))
             total_conc_tps = single_tps * batch_gain
             conc_per_user_tps = total_conc_tps / max(eff_c, 1)
 
@@ -290,14 +417,19 @@ def estimate_hardware_performance(
     peak_total_tps = 0.0
 
     for spec in MODEL_SPECS:
+        is_moe = bool(spec["is_moe"])
+        if arch_f == "dense" and is_moe:
+            continue
+        if arch_f == "moe" and not is_moe:
+            continue
+
         params_b = float(spec["params_b"])
         active_b = float(spec["active_b"])
-        is_moe = bool(spec["is_moe"])
         size_gib = round(params_b * q_info["bytes_per_param"], 1)
 
         fits_storage = (ssd_int + hdd_int) >= size_gib * 1.05
         on_ssd = usable_ssd >= size_gib * 1.05
-        load_bw = 3.2 if on_ssd else 0.16
+        load_bw = ssd_load_bw if on_ssd else 0.16
         load_seconds = int(round(size_gib / load_bw))
 
         min_k = int(spec.get("min_ctx_k", 8))
@@ -353,7 +485,7 @@ def estimate_hardware_performance(
             "vram_hit_pct": cur["vram_hit_pct"],
             "unlock_applied": effective_unlock,
             "load_seconds": load_seconds,
-            "storage_note": "NVMe 固态加载" if on_ssd else ("机械盘加载" if fits_storage else "硬盘空间不足"),
+            "storage_note": f"PCIe {pcie_int}.0 NVMe 加载" if on_ssd else ("机械盘加载" if fits_storage else "硬盘空间不足"),
             "context_tiers": {
                 "min": {"ctx_k": e_min["ctx_k"], "decode_tps": e_min["decode_tps"], "status": e_min["status"]},
                 "mid": {"ctx_k": e_mid["ctx_k"], "decode_tps": e_mid["decode_tps"], "status": e_mid["status"]},
@@ -380,6 +512,8 @@ def estimate_hardware_performance(
             "context_tier": ctx_tier,
             "linux_gpu_unlock": effective_unlock,
             "gpu_supports_unlock": gpu_supports_unlock,
+            "arch_filter": arch_f,
+            "inference_mode": mode_req,
         },
         "summary": {
             "unified_pool_gib": round(unified_pool, 1),
@@ -388,8 +522,13 @@ def estimate_hardware_performance(
             "peak_total_tps": round(peak_total_tps, 1),
             "vram_bw_gbs": round(vram_bw, 0),
             "ram_bw_gbs": ram_bw,
-            "ram_eff_gbs": ram_eff,
+            "ram_eff_gbs": round(ram_eff, 1),
             "pcie_bw_gbs": pcie_bw,
+            "pcie_eff_gbs": pcie_eff,
+            "mode_note": INFERENCE_MODES[mode_req]["note"],
+            "pcie_effect_note": (
+                f"PCIe {pcie_int}.0 实效 {pcie_eff} GB/s · 影响超大模型显存↔内存专家搬运、多卡互联缩放及 NVMe 加载耗时"
+            ),
             "unlock_effect_note": (
                 "已激活 Tensor Core +38% Prefill 解封（影响「首字速度」列；单路生成仍受显存带宽决定）"
                 if effective_unlock
@@ -415,5 +554,6 @@ def estimate_hardware_performance(
                 for k, v in GPU_PROFILES.items()
             ],
             "quants": [{"id": k, "label": v["label"]} for k, v in QUANT_MULTIPLIERS.items()],
+            "modes": [{"id": k, "label": v["label"], "short": v["short"], "note": v["note"]} for k, v in INFERENCE_MODES.items()],
         },
     }

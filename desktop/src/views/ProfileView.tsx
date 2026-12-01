@@ -46,9 +46,16 @@ export const ProfileView: React.FC<Props> = ({ isRemote, theme, onToggleTheme, o
   // Avatar upload state
   const [avatarBusy, setAvatarBusy] = useState(false);
 
-  // Region switch state
+  // Region switch & re-auth state
   const [switchingSite, setSwitchingSite] = useState<"cn" | "global" | null>(null);
   const [awaitingSiteSwitch, setAwaitingSiteSwitch] = useState<"cn" | "global" | null>(null);
+  const [reauthBusy, setReauthBusy] = useState(false);
+
+  // Hardware payback ROI cost edit state
+  const [editingRigCost, setEditingRigCost] = useState(false);
+  const [rigCostDraft, setRigCostDraft] = useState("");
+  const [savingRigCost, setSavingRigCost] = useState(false);
+  const [showPriceTiers, setShowPriceTiers] = useState(false);
 
   const loadProfile = useCallback(async () => {
     setLoading(true);
@@ -57,6 +64,9 @@ export const ProfileView: React.FC<Props> = ({ isRemote, theme, onToggleTheme, o
       const p = await api.accountProfile();
       setProfile(p);
       setNameDraft(p.display_name || p.username || "");
+      if (p.local_usage?.hardware_cost_cny) {
+        setRigCostDraft(String(Math.round(p.local_usage.hardware_cost_cny)));
+      }
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -175,6 +185,63 @@ export const ProfileView: React.FC<Props> = ({ isRemote, theme, onToggleTheme, o
     } finally {
       setSwitchingSite(null);
     }
+  };
+
+  const handleReauthSync = async () => {
+    if (!profile) return;
+    setReauthBusy(true);
+    setToast(null);
+    try {
+      const res = await api.accountOAuthStart(profile.site);
+      window.open(res.auth_url, "_blank", "noopener,noreferrer");
+      setToast({
+        ok: true,
+        msg: "已打开 Cosmic 官方授权页，完成确认后将自动刷新云端余额并建立长期保活会话。",
+      });
+      const poll = window.setInterval(() => {
+        api
+          .accountProfile()
+          .then((p) => {
+            if (p.balance_live) {
+              window.clearInterval(poll);
+              setProfile(p);
+              setToast({ ok: true, msg: "云端余额与累计消费已实时同步！" });
+              onRefreshAll();
+            }
+          })
+          .catch(() => {});
+      }, 2200);
+      window.setTimeout(() => window.clearInterval(poll), 90000);
+    } catch (err) {
+      setToast({ ok: false, msg: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setReauthBusy(false);
+    }
+  };
+
+  const handleSaveRigCost = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const val = Number(rigCostDraft);
+    if (!Number.isFinite(val) || val < 0) return;
+    setSavingRigCost(true);
+    try {
+      const res = await api.updateRoiSettings(val);
+      setProfile((prev) => (prev ? { ...prev, local_usage: res.local_usage } : prev));
+      setEditingRigCost(false);
+      setToast({ ok: true, msg: `已更新本机投入成本为 ¥${Math.round(res.local_usage.hardware_cost_cny).toLocaleString()}，回本进度已实时重算。` });
+    } catch (err) {
+      setToast({ ok: false, msg: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setSavingRigCost(false);
+    }
+  };
+
+  const fmtTok = (n: number | null | undefined) => {
+    const v = Number(n || 0);
+    if (v >= 1_000_000_000) return `${(v / 1_000_000_000).toFixed(2)}B`;
+    if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(2)}M`;
+    if (v >= 10_000) return `${(v / 1_000).toFixed(1)}K`;
+    return v.toLocaleString();
   };
 
   const resolvedAvatarSrc = (() => {
@@ -442,13 +509,26 @@ export const ProfileView: React.FC<Props> = ({ isRemote, theme, onToggleTheme, o
           )}
 
           {profile?.sync_note && (
-            <div style={{ fontSize: 12, color: "var(--ink-muted)", lineHeight: 1.5 }}>{profile.sync_note}</div>
+            <div style={{ fontSize: 12, color: profile.needs_reauth ? "var(--warn)" : "var(--ink-muted)", lineHeight: 1.55 }}>
+              {profile.sync_note}
+            </div>
           )}
 
           <div style={{ marginTop: "auto", display: "flex", gap: 8, flexWrap: "wrap" }}>
+            {profile?.needs_reauth && (
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={reauthBusy}
+                onClick={() => void handleReauthSync()}
+              >
+                <IconRefresh size={14} />
+                {reauthBusy ? "正在打开授权…" : "重新授权同步云端余额"}
+              </button>
+            )}
             <button
               type="button"
-              className="btn btn-primary"
+              className={profile?.needs_reauth ? "btn" : "btn btn-primary"}
               onClick={() => {
                 if (profile?.wallet_url) window.open(profile.wallet_url, "_blank", "noopener,noreferrer");
               }}
@@ -469,6 +549,222 @@ export const ProfileView: React.FC<Props> = ({ isRemote, theme, onToggleTheme, o
           </div>
         </section>
       </div>
+
+      {/* Local vLLM Token Metering, Equivalent Cloud API Savings & Hardware Payback ROI */}
+      {profile?.local_usage && (() => {
+        const lu = profile.local_usage;
+        const cloudTok = profile.cloud_total_tokens || 0;
+        const combinedTok = profile.combined_total_tokens || (cloudTok + lu.total_tokens);
+        return (
+          <section className="glass-card prof-anim" style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 12, flexWrap: "wrap" }}>
+              <div>
+                <div style={{ fontWeight: 600, fontSize: 15.5, display: "flex", alignItems: "center", gap: 7, color: "var(--ink)" }}>
+                  <IconBolt size={16} />
+                  本机推理消耗、API 省钱与回本看板
+                </div>
+                <div style={{ fontSize: 12, color: "var(--ink-muted)", marginTop: 3 }}>
+                  实时记录本机所有免费推理的 Tokens，按模型参数量级折算海外公有云 API 等价费用，并自动同步至 Cosmic API 账号
+                </div>
+              </div>
+              <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                <span className={`tag ${lu.last_cloud_sync_at > 0 ? "ok" : "cyan"}`}>
+                  {lu.last_cloud_sync_at > 0 ? "已同步至云端总账" : "本地实时记账"}
+                </span>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => setShowPriceTiers((v) => !v)}
+                >
+                  {showPriceTiers ? "收起各档参考价" : "查看各量级参考价"}
+                </button>
+              </div>
+            </div>
+
+            {/* 4 Core ROI KPIs */}
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))", gap: 12 }}>
+              <div className="kpi-tile" style={{ padding: "14px 16px" }}>
+                <div className="kpi-label">本机 vLLM 累计推理</div>
+                <div style={{ fontFamily: "var(--font-mono)", fontWeight: 600, fontSize: 23, color: "var(--ink)", marginTop: 4 }}>
+                  {fmtTok(lu.total_tokens)} <span style={{ fontSize: 12, fontWeight: 500, color: "var(--ink-muted)" }}>tokens</span>
+                </div>
+                <div className="kpi-sub">
+                  输入 {fmtTok(lu.total_prompt_tokens)} · 输出 {fmtTok(lu.total_completion_tokens)} · {lu.total_requests} 次
+                </div>
+              </div>
+
+              <div className="kpi-tile" style={{ padding: "14px 16px", borderColor: "rgba(201, 100, 66, 0.30)", background: "var(--accent-soft)" }}>
+                <div className="kpi-label" style={{ color: "var(--accent)" }}>折合 API 累计省下</div>
+                <div style={{ fontFamily: "var(--font-mono)", fontWeight: 700, fontSize: 23, color: "var(--accent)", marginTop: 4 }}>
+                  ¥{lu.estimated_saved_cny.toFixed(2)}
+                </div>
+                <div className="kpi-sub">
+                  约 ${lu.estimated_saved_usd.toFixed(2)} · 均价约 ¥{lu.effective_cny_per_1m}/百万 tok
+                </div>
+              </div>
+
+              <div className="kpi-tile" style={{ padding: "14px 16px" }}>
+                <div className="kpi-label">全账户累计总 Tokens</div>
+                <div style={{ fontFamily: "var(--font-mono)", fontWeight: 600, fontSize: 23, color: "var(--ok)", marginTop: 4 }}>
+                  {fmtTok(combinedTok)}
+                </div>
+                <div className="kpi-sub">
+                  云端 API {fmtTok(cloudTok)} + 本地 {fmtTok(lu.total_tokens)}
+                </div>
+              </div>
+
+              <div className="kpi-tile" style={{ padding: "14px 16px" }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
+                  <span className="kpi-label">本机硬件回本进度</span>
+                  {!editingRigCost && (
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      style={{ height: 22, padding: "0 8px", fontSize: 11 }}
+                      onClick={() => {
+                        setRigCostDraft(String(Math.round(lu.hardware_cost_cny)));
+                        setEditingRigCost(true);
+                      }}
+                    >
+                      改成本
+                    </button>
+                  )}
+                </div>
+                {editingRigCost ? (
+                  <form onSubmit={handleSaveRigCost} style={{ display: "flex", gap: 6, marginTop: 6 }}>
+                    <input
+                      className="input"
+                      type="number"
+                      min={0}
+                      step={500}
+                      value={rigCostDraft}
+                      onChange={(e) => setRigCostDraft(e.target.value)}
+                      style={{ height: 30, fontSize: 12.5, width: 100 }}
+                      placeholder="整机 ¥"
+                    />
+                    <button type="submit" className="btn btn-primary btn-sm" style={{ height: 30 }} disabled={savingRigCost}>
+                      存
+                    </button>
+                    <button type="button" className="btn btn-sm" style={{ height: 30 }} onClick={() => setEditingRigCost(false)}>
+                      取消
+                    </button>
+                  </form>
+                ) : (
+                  <>
+                    <div style={{ fontFamily: "var(--font-mono)", fontWeight: 600, fontSize: 23, color: "var(--ink)", marginTop: 4 }}>
+                      {lu.payback_pct.toFixed(1)}%
+                    </div>
+                    <div className="kpi-sub">
+                      估价 ¥{Math.round(lu.hardware_cost_cny).toLocaleString()} · 距回本还需约 {lu.remaining_tokens_million}M tok
+                    </div>
+                  </>
+                )}
+              </div>
+            </div>
+
+            {/* Hardware Payback Progress Bar */}
+            <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+              <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12, color: "var(--ink-secondary)" }}>
+                <span>
+                  按当前常用模型档位（约 ¥{lu.effective_cny_per_1m} / 百万 tokens），整机 ¥{Math.round(lu.hardware_cost_cny).toLocaleString()} 累计跑满约 <strong style={{ color: "var(--ink)" }}>{lu.payback_total_tokens_million}M tokens</strong> 即可回本
+                </span>
+                <span style={{ fontFamily: "var(--font-mono)", fontWeight: 600, color: "var(--accent)" }}>
+                  ¥{lu.estimated_saved_cny.toFixed(2)} / ¥{Math.round(lu.hardware_cost_cny).toLocaleString()}
+                </span>
+              </div>
+              <div className="progress-track" style={{ height: 6 }}>
+                <div className="progress-fill" style={{ width: `${Math.max(lu.total_tokens > 0 ? 1.5 : 0, Math.min(100, lu.payback_pct))}%` }} />
+              </div>
+            </div>
+
+            {/* Collapsible Public API Equivalent Price Tiers Reference */}
+            {showPriceTiers && lu.price_tiers?.length > 0 && (
+              <div
+                style={{
+                  padding: "12px 14px",
+                  borderRadius: 12,
+                  background: "var(--surface-subtle)",
+                  border: "1px solid var(--line)",
+                  display: "grid",
+                  gridTemplateColumns: "repeat(auto-fit, minmax(170px, 1fr))",
+                  gap: 8,
+                }}
+              >
+                {lu.price_tiers.map((tier) => (
+                  <div
+                    key={tier.id}
+                    style={{
+                      padding: "8px 10px",
+                      borderRadius: 9,
+                      background: "var(--surface-panel)",
+                      border: "1px solid var(--line)",
+                    }}
+                  >
+                    <div style={{ fontSize: 12, fontWeight: 600, color: "var(--ink)" }}>{tier.label}</div>
+                    <div style={{ fontFamily: "var(--font-mono)", fontSize: 13.5, fontWeight: 600, color: "var(--accent)", marginTop: 2 }}>
+                      ¥{tier.cny_per_1m} / 1M <span style={{ fontSize: 11, color: "var(--ink-muted)", fontWeight: 400 }}>(${tier.usd_per_1m})</span>
+                    </div>
+                    <div style={{ fontSize: 11, color: "var(--ink-muted)", marginTop: 2 }}>{tier.examples}</div>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {/* Per-Model Breakdown Table */}
+            {lu.models.length > 0 ? (
+              <div className="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>本机推理模型</th>
+                      <th>参数档位</th>
+                      <th>云端参考单价</th>
+                      <th>累计 Tokens</th>
+                      <th>调用次数</th>
+                      <th>折合省下</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {lu.models.slice(0, 12).map((m) => (
+                      <tr key={m.model}>
+                        <td style={{ fontWeight: 600, color: "var(--ink)", fontFamily: "var(--font-mono)", fontSize: 12.5 }}>
+                          {m.model}
+                        </td>
+                        <td>
+                          <span className="tag">{m.params_b}B · {m.tier_label}</span>
+                        </td>
+                        <td style={{ fontFamily: "var(--font-mono)", fontSize: 12, color: "var(--ink-secondary)" }}>
+                          ¥{m.cny_per_1m}/1M
+                        </td>
+                        <td style={{ fontFamily: "var(--font-mono)", fontWeight: 600 }}>
+                          {m.total_tokens.toLocaleString()}
+                        </td>
+                        <td style={{ fontFamily: "var(--font-mono)" }}>{m.requests}</td>
+                        <td style={{ fontFamily: "var(--font-mono)", fontWeight: 600, color: "var(--accent)" }}>
+                          ¥{m.saved_cny.toFixed(3)}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            ) : (
+              <div
+                style={{
+                  padding: "14px 16px",
+                  borderRadius: 10,
+                  background: "var(--surface-subtle)",
+                  border: "1px dashed var(--line-strong)",
+                  fontSize: 12.5,
+                  color: "var(--ink-muted)",
+                }}
+              >
+                本机尚无推理记录；在「对话」工作台或通过 API 网关发起任意一次本地模型调用后，系统将自动按模型参数档位计入累计 Tokens 与折合省钱账单。
+              </div>
+            )}
+          </section>
+        );
+      })()}
 
       {/* Appearance & Theme Preferences */}
       <section className="glass-card prof-anim" style={{ display: "flex", flexDirection: "column", gap: 12 }}>

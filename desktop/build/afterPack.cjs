@@ -50,7 +50,7 @@ module.exports = async function afterPack(context) {
   const viList = ResEdit.Resource.VersionInfo.fromEntries(res.entries);
   if (viList.length > 0) {
     const vi = viList[0];
-    const verStr = String(context.packager.appInfo.version || "2.7.0");
+    const verStr = String(context.packager.appInfo.version || "2.8.0");
     const parts = verStr.split(".").map((n) => parseInt(n, 10) || 0);
     vi.setFileVersion(parts[0] || 2, parts[1] || 7, parts[2] || 0, 0, targetLang);
     vi.setProductVersion(parts[0] || 2, parts[1] || 7, parts[2] || 0, 0, targetLang);

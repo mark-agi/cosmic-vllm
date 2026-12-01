@@ -640,22 +640,25 @@ def estimate_plan_speed(
 
     offload_mode = str(plan.get("offload_mode") or "full_gpu")
     if offload_mode == "full_gpu" and gpu_bw > 0:
-        t_ms = (active_gib / gpu_bw) * 1000.0 * 1.95
+        if is_moe:
+            t_ms = (active_gib / gpu_bw) * 1000.0 * 1.38 + 0.85
+        else:
+            t_ms = (active_gib / gpu_bw) * 1000.0 * 1.24 + 0.55
         note = f"全权重驻留显存 · 跑满 {gpu_name or 'GPU'} 带宽"
     elif offload_mode == "moe_tiered" and gpu_bw > 0:
         ncmoe = int(plan.get("n_cpu_moe") or 0)
         cpu_frac = min(1.0, max(0.0, ncmoe / block_count)) * 0.85
         gpu_frac = 1.0 - cpu_frac
-        t_ms = (active_gib * gpu_frac / gpu_bw) * 1000.0 * 2.0 + (active_gib * cpu_frac / cpu_bw) * 1000.0 * 1.15
+        t_ms = (active_gib * gpu_frac / gpu_bw) * 1000.0 * 1.45 + (active_gib * cpu_frac / cpu_bw) * 1000.0 * 1.15
         note = f"{block_count - ncmoe}/{block_count} 层专家锁显存 · 仅 {ncmoe} 层走内存"
     elif offload_mode == "moe_all_cpu" and gpu_bw > 0:
-        t_ms = (active_gib * 0.16 / gpu_bw) * 1000.0 * 2.0 + (active_gib * 0.84 / cpu_bw) * 1000.0 * 1.12
+        t_ms = (active_gib * 0.16 / gpu_bw) * 1000.0 * 1.45 + (active_gib * 0.84 / cpu_bw) * 1000.0 * 1.12
         note = "全 Attention/KV 锁显存 · 路由专家全走大内存越级"
     elif offload_mode == "dense_split" and gpu_bw > 0:
         ngl = int(plan.get("n_gpu_layers") or 0)
         gpu_frac = min(1.0, max(0.0, ngl / block_count))
         cpu_frac = 1.0 - gpu_frac
-        t_ms = (active_gib * gpu_frac / gpu_bw) * 1000.0 * 2.0 + (active_gib * cpu_frac / (cpu_bw * 0.82)) * 1000.0 * 1.25
+        t_ms = (active_gib * gpu_frac / gpu_bw) * 1000.0 * 1.45 + (active_gib * cpu_frac / (cpu_bw * 0.82)) * 1000.0 * 1.25
         note = f"稠密分层 {ngl}/{block_count} 层在显卡 · 其余层走内存"
     else:
         t_ms = (active_gib / max(18.0, cpu_bw * 0.78)) * 1000.0 * 1.3
@@ -667,7 +670,7 @@ def estimate_plan_speed(
         t_ms *= 2.45
         note = "传统默认无精细 MoE 分层 · 超显存易溢至共享显存掉速"
 
-    mid = max(1.5, min(280.0, 1000.0 / max(2.5, t_ms)))
+    mid = max(1.5, min(480.0, 1000.0 / max(1.8, t_ms)))
     lo = max(1.0, round(mid * 0.84, 1))
     hi = max(lo + 1.0, round(mid * 1.16, 1))
     range_str = f"~{int(round(lo))}–{int(round(hi))} tok/s" if mid >= 10 else f"~{lo:.1f}–{hi:.1f} tok/s"

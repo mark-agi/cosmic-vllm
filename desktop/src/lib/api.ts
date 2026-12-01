@@ -253,6 +253,14 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ site }),
     }),
+  updateRoiSettings: (hardware_cost_cny: number) =>
+    req<{ ok: boolean; hardware_cost_cny: number; local_usage: import("../types").LocalUsageSummary }>(
+      "/api/account/roi-settings",
+      {
+        method: "PUT",
+        body: JSON.stringify({ hardware_cost_cny }),
+      },
+    ),
   // Hardware Tokens Calculator
   estimateHardware: (payload: {
     gpu_model: string;
@@ -269,6 +277,8 @@ export const api = {
     context_tier?: "min" | "mid" | "max" | "custom";
     linux_gpu_unlock: boolean;
     edition?: "windows" | "linux";
+    arch_filter?: "all" | "dense" | "moe";
+    inference_mode?: "auto" | "cosmic_turbo" | "cosmic_compress" | "cosmic_universe" | "standard" | "vllm";
   }) =>
     req<HardwareCalcPayload>("/api/calculator/estimate", {
       method: "POST",

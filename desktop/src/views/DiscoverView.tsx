@@ -7,7 +7,6 @@ import {
   IconBolt,
   IconDownload,
   IconFolder,
-  IconGitHub,
   IconHuggingFace,
   IconModelScope,
   IconRefresh,
@@ -23,7 +22,7 @@ interface Props {
   onRefreshDownloads: () => void;
 }
 
-type HubSource = "modelscope" | "github" | "huggingface";
+type HubSource = "modelscope" | "huggingface";
 
 const QUICK_QUERIES = ["Qwen3", "DeepSeek", "Llama", "GGUF", "MoE", "Gemma"];
 
@@ -188,22 +187,22 @@ export const DiscoverView: React.FC<Props> = ({ downloads, onRefreshDownloads })
   };
 
   const sourceLabel = (s: HubSource) =>
-    s === "modelscope" ? "ModelScope 魔搭" : s === "github" ? "GitHub 开源仓库" : "HuggingFace";
+    s === "modelscope" ? "ModelScope 魔搭" : "HuggingFace";
 
   return (
     <div ref={rootRef} className="page-scroll scroll-area">
       <div className="page-header">
         <div>
-          <p className="page-eyebrow">TRIPLE SOURCE MODEL HUB</p>
+          <p className="page-eyebrow">MODEL HUB</p>
           <h1 className="page-title">模型广场</h1>
           <p className="page-sub">
-            直连 ModelScope 魔搭、GitHub 与 HuggingFace，一键下载并自动入库
+            直连 ModelScope 魔搭与 HuggingFace，一键下载模型权重并自动入库
           </p>
         </div>
 
         {/* Source Switcher with authentic official SVG brand icons */}
         <div className="seg-pills" role="tablist" aria-label="模型下载源切换">
-          {(["modelscope", "github", "huggingface"] as HubSource[]).map((src) => (
+          {(["modelscope", "huggingface"] as HubSource[]).map((src) => (
             <button
               key={src}
               type="button"
@@ -220,11 +219,6 @@ export const DiscoverView: React.FC<Props> = ({ downloads, onRefreshDownloads })
                 <>
                   <IconModelScope size={18} />
                   <span>ModelScope 魔搭</span>
-                </>
-              ) : src === "github" ? (
-                <>
-                  <IconGitHub size={17} />
-                  <span>GitHub</span>
                 </>
               ) : (
                 <>
@@ -467,10 +461,6 @@ export const DiscoverView: React.FC<Props> = ({ downloads, onRefreshDownloads })
                         <>
                           <IconModelScope size={12} /> 魔搭
                         </>
-                      ) : item.source === "github" ? (
-                        <>
-                          <IconGitHub size={12} /> GitHub
-                        </>
                       ) : (
                         <>
                           <IconHuggingFace size={12} /> HF
@@ -507,7 +497,7 @@ export const DiscoverView: React.FC<Props> = ({ downloads, onRefreshDownloads })
                       className="btn btn-primary"
                       style={{ flex: 1 }}
                       disabled={quickBusyId === item.repo_id}
-                      onClick={() => quickInstallModel(item.source, item.repo_id, "", item.avatar_url || "")}
+                      onClick={() => quickInstallModel(item.source === "huggingface" ? "huggingface" : "modelscope", item.repo_id, "", item.avatar_url || "")}
                     >
                       <IconBolt size={14} />
                       {quickBusyId === item.repo_id ? "匹配最佳量化中..." : "一键下载安装"}
@@ -516,7 +506,7 @@ export const DiscoverView: React.FC<Props> = ({ downloads, onRefreshDownloads })
                       type="button"
                       className="btn"
                       title="手动选择其他量化文件"
-                      onClick={() => openRepoFiles(item.source, item.repo_id, item.name, item.avatar_url || "")}
+                      onClick={() => openRepoFiles(item.source === "huggingface" ? "huggingface" : "modelscope", item.repo_id, item.name, item.avatar_url || "")}
                     >
                       <IconFolder size={14} />
                       选版本
@@ -578,7 +568,7 @@ export const DiscoverView: React.FC<Props> = ({ downloads, onRefreshDownloads })
                       className="btn btn-primary"
                       style={{ flex: 1 }}
                       disabled={quickBusyId === targetRepo}
-                      onClick={() => quickInstallModel(f.source, targetRepo, f.recommended_file, f.avatar_url || "")}
+                      onClick={() => quickInstallModel(f.source === "huggingface" ? "huggingface" : "modelscope", targetRepo, f.recommended_file, f.avatar_url || "")}
                     >
                       <IconBolt size={14} />
                       {quickBusyId === targetRepo ? "自动加入下载..." : "一键下载安装"}
@@ -587,7 +577,7 @@ export const DiscoverView: React.FC<Props> = ({ downloads, onRefreshDownloads })
                       type="button"
                       className="btn"
                       title="浏览全部量化版本"
-                      onClick={() => openRepoFiles(f.source, targetRepo, f.title, f.avatar_url || "")}
+                      onClick={() => openRepoFiles(f.source === "huggingface" ? "huggingface" : "modelscope", targetRepo, f.title, f.avatar_url || "")}
                     >
                       <IconFolder size={14} />
                       选量化

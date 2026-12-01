@@ -13,7 +13,7 @@ from dataclasses import dataclass, asdict
 from pathlib import Path
 from typing import Any
 
-USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) CosmicVLLM/2.7.0"
+USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) CosmicVLLM/2.8.0"
 CHUNK_SIZE = 16 * 1024 * 1024  # 16 MiB per range slice
 READ_SLICE = 256 * 1024        # 256 KiB live-progress read slices (never stuck at 0 KB!)
 WORKERS = 6
@@ -28,7 +28,14 @@ _DIRECT_DOMAINS = (
     "cosmicagi.online",
     "tsinghua.edu.cn",
 )
-_DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+class _Redirect308Handler(urllib.request.HTTPRedirectHandler):
+    """Support HTTP 308 Permanent Redirect (e.g. hf-mirror.com) in stdlib urllib."""
+
+    http_error_308 = urllib.request.HTTPRedirectHandler.http_error_307
+
+
+_DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _Redirect308Handler())
+_SYS_OPENER = urllib.request.build_opener(_Redirect308Handler())
 
 
 def _prefers_direct(url: str) -> bool:
@@ -52,11 +59,11 @@ def open_url_resilient(req: urllib.request.Request, timeout: int = 25):
             return _DIRECT_OPENER.open(req, timeout=timeout)
         except Exception as direct_err:
             try:
-                return urllib.request.urlopen(req, timeout=timeout)
+                return _SYS_OPENER.open(req, timeout=timeout)
             except Exception:
                 raise direct_err
     try:
-        return urllib.request.urlopen(req, timeout=timeout)
+        return _SYS_OPENER.open(req, timeout=timeout)
     except Exception as sys_err:
         # If system proxy died (e.g., VPN just closed), retry direct automatically!
         try:

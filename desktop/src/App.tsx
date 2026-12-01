@@ -317,12 +317,12 @@ export const App: React.FC = () => {
             type="button"
             className="sidebar-brand-btn"
             onClick={() => setTab("chat")}
-            title={`Cosmic vLLM v2.7.0 · ${edition === "linux" ? "Linux" : "Windows"}`}
+            title={`Cosmic vLLM v2.8.0 · ${edition === "linux" ? "Linux" : "Windows"}`}
           >
             <CosmicLogo size={28} />
             <span className="sidebar-wordmark">Cosmic vLLM</span>
           </button>
-          <span className="brand-version">2.7</span>
+          <span className="brand-version">2.8</span>
         </div>
 
         <button
@@ -608,6 +608,7 @@ export const App: React.FC = () => {
                 plugins={plugins}
                 runtime={runtime}
                 edition={edition}
+                onOpenFinetune={() => setTab("finetune")}
                 onRefresh={() => {
                   refreshStatic();
                   refreshLive();

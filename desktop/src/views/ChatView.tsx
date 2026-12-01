@@ -361,7 +361,7 @@ export const ChatView: React.FC<Props> = ({ runtime, edition, apiKey, onOpenLoad
                 >
                   {runtime?.status === "ready" && runtime.model
                     ? `与 ${runtime.model.name} 对话`
-                    : "本地推理，静谧而迅捷"}
+                    : "本地推理，静谧而迅速"}
                 </h1>
                 <p style={{ margin: 0, color: "var(--ink-muted)", fontSize: 13.5, lineHeight: 1.6 }}>
                   {edition === "linux"

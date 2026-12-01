@@ -5,9 +5,9 @@ import { api } from "../lib/api";
 import type {
   AddonItem,
   AddonTask,
-  BenchmarkResult,
   DriverCheckResult,
   EngineInfo,
+  FinetuneStatus,
   HardwareSnapshot,
   HardwareSpeedMatrix,
   PluginsPayload,
@@ -15,11 +15,14 @@ import type {
 } from "../types";
 import {
   IconAlertTriangle,
+  IconArrowUpRight,
   IconBolt,
   IconCheck,
   IconCpu,
   IconDownload,
+  IconFinetune,
   IconLock,
+  IconPlay,
   IconRefresh,
   IconSearch,
   IconSettings,
@@ -34,6 +37,7 @@ interface Props {
   runtime?: RuntimeStatus | null;
   edition: "windows" | "linux";
   onRefresh: () => void;
+  onOpenFinetune?: () => void;
 }
 
 function handleCardPointerMove(e: React.MouseEvent<HTMLElement>) {
@@ -42,7 +46,7 @@ function handleCardPointerMove(e: React.MouseEvent<HTMLElement>) {
   e.currentTarget.style.setProperty("--my", `${e.clientY - rect.top}px`);
 }
 
-export const PluginsView: React.FC<Props> = ({ hardware, engines, plugins, runtime, edition, onRefresh }) => {
+export const PluginsView: React.FC<Props> = ({ hardware, engines, plugins, runtime, edition, onRefresh, onOpenFinetune }) => {
   const rootRef = useRef<HTMLDivElement | null>(null);
   const [installingAddonId, setInstallingAddonId] = useState<string | null>(null);
   const [installingEngineId, setInstallingEngineId] = useState<string | null>(null);
@@ -51,9 +55,8 @@ export const PluginsView: React.FC<Props> = ({ hardware, engines, plugins, runti
   const [activeTask, setActiveTask] = useState<AddonTask | null>(null);
   const [toast, setToast] = useState<{ ok: boolean; message: string } | null>(null);
   const [speedMatrix, setSpeedMatrix] = useState<HardwareSpeedMatrix | null>(null);
-  const [benchBusy, setBenchBusy] = useState(false);
-  const [benchResult, setBenchResult] = useState<BenchmarkResult | null>(null);
-  const [benchErr, setBenchErr] = useState("");
+  const [finetuneSt, setFinetuneSt] = useState<FinetuneStatus | null>(null);
+  const [finetuneBusy, setFinetuneBusy] = useState(false);
   const [sudoPromptAddon, setSudoPromptAddon] = useState<AddonItem | null>(null);
   const [sudoPassword, setSudoPassword] = useState("");
   const [sudoBusy, setSudoBusy] = useState(false);
@@ -84,16 +87,33 @@ export const PluginsView: React.FC<Props> = ({ hardware, engines, plugins, runti
       .catch(() => {});
   }, [hardware?.total_vram_gib, runtime?.model?.id, runtime?.context_length]);
 
-  const handleRunBenchmark = async () => {
-    setBenchBusy(true);
-    setBenchErr("");
+  useEffect(() => {
+    api
+      .finetuneStatus()
+      .then((st) => setFinetuneSt(st))
+      .catch(() => {});
+  }, [edition, runtime?.status]);
+
+  const handleOpenOrStartFinetune = async () => {
+    if (!finetuneSt?.installed) {
+      onOpenFinetune?.();
+      return;
+    }
+    if (finetuneSt.running) {
+      onOpenFinetune?.();
+      return;
+    }
+    setFinetuneBusy(true);
+    setToast(null);
     try {
-      const res = await api.runtimeBenchmark();
-      setBenchResult(res);
+      const st = await api.finetuneStart(finetuneSt.port || 7860);
+      setFinetuneSt(st);
+      onOpenFinetune?.();
     } catch (e) {
-      setBenchErr(e instanceof Error ? e.message : String(e));
+      setToast({ ok: false, message: `启动微调界面失败：${e instanceof Error ? e.message : String(e)}` });
+      onOpenFinetune?.();
     } finally {
-      setBenchBusy(false);
+      setFinetuneBusy(false);
     }
   };
 
@@ -204,7 +224,7 @@ export const PluginsView: React.FC<Props> = ({ hardware, engines, plugins, runti
         <div>
           <p className="page-eyebrow">ENGINES & HARDWARE</p>
           <h1 className="page-title">引擎与硬件</h1>
-          <p className="page-sub">本机硬件概览、五大推理引擎与实测速度对比</p>
+          <p className="page-sub">本机硬件概览、五大推理引擎、模型微调与速度预估</p>
         </div>
 
         <div style={{ display: "flex", gap: 8 }}>
@@ -412,17 +432,17 @@ export const PluginsView: React.FC<Props> = ({ hardware, engines, plugins, runti
         </div>
       </section>
 
-      {/* SECTION 2: 5 Inference Engines with Interactive Hover Motion & Cursor Spotlight */}
+      {/* SECTION 2: 5 Inference Engines + Fine-Tuning Card (255px min width, zero ellipsis truncation!) */}
       <section style={{ display: "flex", flexDirection: "column", gap: 12 }}>
         <div className="section-heading">
           <div>
-            <h2 className="section-title">五大推理引擎</h2>
-            <p className="section-desc">共享官方核心，悬停预览并支持一键部署</p>
+            <h2 className="section-title">五大推理引擎与模型微调</h2>
+            <p className="section-desc">完整展示全部引擎名称，支持一键部署推理内核与直接启动 LLaMA-Factory 微调工坊</p>
           </div>
           <span className="tag">官方高速源</span>
         </div>
 
-        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(195px, 1fr))", gap: 12 }}>
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(255px, 1fr))", gap: 12 }}>
           {engines.map((eng) => {
             const inst = eng.install_state;
             const isInstalling = inst?.status === "installing" || installingEngineId === eng.id;
@@ -441,15 +461,13 @@ export const PluginsView: React.FC<Props> = ({ hardware, engines, plugins, runti
                   borderColor: isRequiredMissing ? "rgba(181, 63, 55, 0.35)" : undefined,
                 }}
               >
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 8, flexWrap: "wrap" }}>
                   <span
                     style={{
-                      fontWeight: 600,
-                      fontSize: 13.5,
+                      fontWeight: 650,
+                      fontSize: 14,
                       color: "var(--ink)",
-                      whiteSpace: "nowrap",
-                      overflow: "hidden",
-                      textOverflow: "ellipsis",
+                      lineHeight: 1.35,
                     }}
                     title={eng.name}
                   >
@@ -526,6 +544,66 @@ export const PluginsView: React.FC<Props> = ({ hardware, engines, plugins, runti
               </div>
             );
           })}
+
+          {/* Embedded LLaMA-Factory Fine-Tuning Card right beside the 5 inference engines */}
+          <div
+            onMouseMove={handleCardPointerMove}
+            className="glass-card interactive-tile hw-card-anim"
+            style={{
+              display: "flex",
+              flexDirection: "column",
+              gap: 10,
+              cursor: "default",
+              borderColor: finetuneSt?.running ? "rgba(63, 115, 84, 0.34)" : undefined,
+            }}
+          >
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 8, flexWrap: "wrap" }}>
+              <span
+                style={{
+                  fontWeight: 650,
+                  fontSize: 14,
+                  color: "var(--ink)",
+                  lineHeight: 1.35,
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 6,
+                }}
+              >
+                <IconFinetune size={15} />
+                LLaMA-Factory 模型微调
+              </span>
+              <span className={`tag ${finetuneSt?.running ? "ok" : finetuneSt?.installed ? "cyan" : ""}`} style={{ flexShrink: 0 }}>
+                {finetuneSt?.running ? `运行中 :${finetuneSt.port}` : finetuneSt?.installed ? "已安装" : "可选工坊"}
+              </span>
+            </div>
+
+            <div style={{ fontSize: 12, color: "var(--ink-secondary)", lineHeight: 1.55 }}>
+              内置可视化微调工作台，支持 LoRA / QLoRA / 全参训练与本地数据集微调，启动后直接在软件内打开。
+            </div>
+
+            <div style={{ display: "flex", gap: 5, flexWrap: "wrap" }}>
+              <span className="tag" style={{ height: 20, fontSize: 10.5 }}>LoRA</span>
+              <span className="tag" style={{ height: 20, fontSize: 10.5 }}>QLoRA</span>
+              <span className="tag cyan" style={{ height: 20, fontSize: 10.5 }}>内置 WebUI</span>
+            </div>
+
+            <button
+              type="button"
+              className={`btn btn-sm ${finetuneSt?.running ? "" : "btn-primary"}`}
+              style={{ marginTop: "auto" }}
+              disabled={finetuneBusy}
+              onClick={handleOpenOrStartFinetune}
+            >
+              {finetuneSt?.running ? <IconArrowUpRight size={13} /> : <IconPlay size={13} />}
+              {finetuneBusy
+                ? "正在启动微调界面…"
+                : finetuneSt?.running
+                  ? "进入微调界面"
+                  : finetuneSt?.installed
+                    ? "启动微调 UI"
+                    : "部署并打开微调"}
+            </button>
+          </div>
         </div>
       </section>
 
@@ -555,52 +633,18 @@ export const PluginsView: React.FC<Props> = ({ hardware, engines, plugins, runti
         </div>
       )}
 
-      {/* SECTION 3: Per-Machine Speed Matrix & Benchmark */}
+      {/* SECTION 3: Per-Machine Hardware-Calibrated Speed Estimation */}
       {speedMatrix && (
         <section style={{ display: "flex", flexDirection: "column", gap: 12 }}>
           <div className="section-heading">
             <div>
-              <h2 className="section-title">本机速度预估与实测</h2>
+              <h2 className="section-title">本机速度预估</h2>
               <p className="section-desc">
-                {speedMatrix.gpu_name} · {speedMatrix.model_name}（{Math.round(speedMatrix.context_length / 1024)}K 上下文）
+                基于本机实时探测硬件（{speedMatrix.gpu_name} · {Math.round(speedMatrix.total_vram_gib)}G 显存 / {Math.round(speedMatrix.total_ram_gib)}G 内存）动态计算 · {speedMatrix.model_name}（{Math.round(speedMatrix.context_length / 1024)}K 上下文）
               </p>
             </div>
-            <button
-              type="button"
-              className="btn btn-primary btn-sm"
-              disabled={benchBusy || runtime?.status !== "ready"}
-              onClick={handleRunBenchmark}
-            >
-              <IconBolt size={13} />
-              {benchBusy ? "实测中…" : runtime?.status === "ready" ? "一键本机测速" : "加载模型后可测速"}
-            </button>
+            <span className="tag cyan">每台设备自动适配</span>
           </div>
-
-          {benchErr && <div className="tag danger" style={{ alignSelf: "flex-start" }}>{benchErr}</div>}
-
-          {benchResult && (
-            <div
-              className="glass-card"
-              style={{
-                padding: "12px 16px",
-                borderColor: "rgba(63, 115, 84, 0.32)",
-                background: "var(--ok-soft)",
-                display: "flex",
-                justifyContent: "space-between",
-                alignItems: "center",
-                flexWrap: "wrap",
-                gap: 10,
-              }}
-            >
-              <span style={{ fontSize: 12.5, fontWeight: 600, color: "var(--ok)" }}>
-                真机实测：{benchResult.engine_label} · {benchResult.model}
-              </span>
-              <div style={{ display: "flex", gap: 8 }}>
-                <span className="tag ok" style={{ fontFamily: "var(--font-mono)", fontWeight: 700 }}>{benchResult.tps} tok/s</span>
-                <span className="tag" style={{ fontFamily: "var(--font-mono)" }}>首字 {Math.round(benchResult.ttft_ms)} ms</span>
-              </div>
-            </div>
-          )}
 
           <div className="glass-table-wrap">
             <table className="glass-table">

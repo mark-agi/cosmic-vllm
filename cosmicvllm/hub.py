@@ -9,7 +9,7 @@ from typing import Any
 from .downloads import open_url_resilient
 from .hardware import evaluate_model_fit
 
-USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) CosmicVLLM/2.7.0"
+USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) CosmicVLLM/2.8.0"
 
 # Official verified organization/model avatars hosted on ModelScope's fast global/China CDN
 OFFICIAL_ORG_AVATARS: dict[str, str] = {
@@ -75,18 +75,18 @@ def parse_quant(name: str) -> str:
 
 def infer_model_vendor(text: str) -> str:
     low = (text or "").lower()
-    if any(k in low for k in ("qwen", "qwq", "qvq", "tongyi")):
-        return "qwen"
     if "deepseek" in low:
         return "deepseek"
-    if any(k in low for k in ("llama", "meta-llama")):
-        return "llama"
+    if any(k in low for k in ("qwen", "qwq", "qvq", "tongyi")):
+        return "qwen"
+    if any(k in low for k in ("glm", "chatglm", "zhipu", "zai-org")):
+        return "glm"
     if any(k in low for k in ("gemma", "google/")):
         return "gemma"
+    if any(k in low for k in ("llama", "meta-llama")):
+        return "llama"
     if any(k in low for k in ("mistral", "mixtral", "devstral")):
         return "mistral"
-    if any(k in low for k in ("glm", "chatglm", "zhipu")):
-        return "glm"
     if "minimax" in low:
         return "minimax"
     return "generic"
@@ -466,7 +466,20 @@ def list_github_files(repo_id: str, hw: dict[str, Any]) -> dict[str, Any]:
     return {"source": "github", "repo_id": repo_id, "files": files, "total_files": len(files)}
 
 
-def search_huggingface(query: str, page: int = 1, page_size: int = 20, mirror: str = "https://hf-mirror.com") -> dict[str, Any]:
+_HF_HOST_CACHE: str = ""
+
+
+def _hf_candidate_bases(preferred: str = "") -> list[str]:
+    out: list[str] = []
+    for base in (_HF_HOST_CACHE, "https://huggingface.co", preferred, "https://hf-mirror.com"):
+        clean = (base or "").strip().rstrip("/")
+        if clean and clean not in out:
+            out.append(clean)
+    return out
+
+
+def search_huggingface(query: str, page: int = 1, page_size: int = 20, mirror: str = "https://huggingface.co") -> dict[str, Any]:
+    global _HF_HOST_CACHE
     q = query.strip() or "GGUF"
     limit = min(max(page_size, 1), 36)
     params = urllib.parse.urlencode({
@@ -474,16 +487,34 @@ def search_huggingface(query: str, page: int = 1, page_size: int = 20, mirror: s
         "sort": "downloads",
         "direction": "-1",
         "limit": limit,
-        "expand[]": "authorData",
     })
-    url = f"{mirror.rstrip('/')}/api/models?{params}"
-    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    with open_url_resilient(req, timeout=15) as resp:
-        raw_models = json.loads(resp.read().decode("utf-8", errors="replace"))
+
+    raw_models: list[dict[str, Any]] | None = None
+    active_base = "https://huggingface.co"
+    last_err: Exception | None = None
+    for base in _hf_candidate_bases(mirror):
+        url = f"{base}/api/models?{params}"
+        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
+        try:
+            with open_url_resilient(req, timeout=12) as resp:
+                parsed = json.loads(resp.read().decode("utf-8", errors="replace"))
+            if isinstance(parsed, list):
+                raw_models = parsed
+                active_base = base
+                _HF_HOST_CACHE = base
+                break
+        except Exception as e:
+            last_err = e
+            continue
+
+    if raw_models is None:
+        raise RuntimeError(f"HuggingFace 检索暂不可用（huggingface.co 与镜像均连接失败：{last_err}）")
 
     items: list[dict[str, Any]] = []
     for m in raw_models:
         repo_id = m.get("id") or m.get("modelId") or ""
+        if not repo_id:
+            continue
         parts = repo_id.split("/", 1)
         owner = parts[0] if len(parts) == 2 else ""
         name = parts[1] if len(parts) == 2 else repo_id
@@ -491,7 +522,6 @@ def search_huggingface(query: str, page: int = 1, page_size: int = 20, mirror: s
         is_moe = guess_is_moe(repo_id, tags)
         vendor = infer_model_vendor(repo_id)
         raw_hf_av = m.get("avatarUrl") or (m.get("authorData", {}).get("avatarUrl") if isinstance(m.get("authorData"), dict) else "")
-        # Prefer ModelScope-hosted official vendor avatars in China/global when HF CDN is unreachable or missing
         avatar_url = resolve_official_avatar(repo_id, vendor, raw_hf_av if (raw_hf_av and "huggingface.co" not in str(raw_hf_av)) else "")
         if not avatar_url and raw_hf_av:
             avatar_url = _normalize_avatar_url(raw_hf_av)
@@ -512,17 +542,40 @@ def search_huggingface(query: str, page: int = 1, page_size: int = 20, mirror: s
             "source": "huggingface",
             "is_moe": is_moe,
             "is_gguf": "gguf" in repo_id.lower() or any("gguf" in t.lower() for t in tags),
-            "web_url": f"{mirror.rstrip('/')}/{repo_id}",
+            "web_url": f"{active_base}/{repo_id}",
         })
-    return {"source": "huggingface", "query": q, "page": page, "total": len(items), "items": items}
+    return {
+        "source": "huggingface",
+        "query": q,
+        "page": page,
+        "total": len(items),
+        "items": items,
+        "host": active_base,
+    }
 
 
-def list_huggingface_files(repo_id: str, hw: dict[str, Any], mirror: str = "https://hf-mirror.com") -> dict[str, Any]:
-    base = mirror.rstrip("/")
-    url = f"{base}/api/models/{repo_id}/tree/main?recursive=true"
-    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    with urllib.request.urlopen(req, timeout=20) as resp:
-        raw_files = json.loads(resp.read().decode("utf-8", errors="replace"))
+def list_huggingface_files(repo_id: str, hw: dict[str, Any], mirror: str = "https://huggingface.co") -> dict[str, Any]:
+    global _HF_HOST_CACHE
+    raw_files: list[dict[str, Any]] | None = None
+    active_base = "https://huggingface.co"
+    last_err: Exception | None = None
+    for base in _hf_candidate_bases(mirror):
+        url = f"{base}/api/models/{repo_id}/tree/main?recursive=true"
+        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
+        try:
+            with open_url_resilient(req, timeout=16) as resp:
+                parsed = json.loads(resp.read().decode("utf-8", errors="replace"))
+            if isinstance(parsed, list):
+                raw_files = parsed
+                active_base = base
+                _HF_HOST_CACHE = base
+                break
+        except Exception as e:
+            last_err = e
+            continue
+
+    if raw_files is None:
+        raise RuntimeError(f"无法获取 HuggingFace 仓库文件列表 ({repo_id})：{last_err}")
 
     is_moe = guess_is_moe(repo_id)
     files: list[dict[str, Any]] = []
@@ -537,7 +590,7 @@ def list_huggingface_files(repo_id: str, hw: dict[str, Any], mirror: str = "http
             continue
         size = int(f.get("size") or (f.get("lfs") or {}).get("size") or 0)
         sha = (f.get("lfs") or {}).get("oid") or ""
-        dl_url = f"{base}/{repo_id}/resolve/main/{urllib.parse.quote(path, safe='/')}"
+        dl_url = f"{active_base}/{repo_id}/resolve/main/{urllib.parse.quote(path, safe='/')}"
         files.append({
             "path": path,
             "name": path.split("/")[-1],

@@ -225,7 +225,7 @@ class CosmicVLLMV2Tests(unittest.TestCase):
 
         self.assertEqual(len(r["catalog"]["gpus"]), 44)
         params = [m["params_b"] for m in r["models"]]
-        self.assertEqual(len(params), 19)
+        self.assertEqual(len(params), 26)
         self.assertEqual(params[0], 0.5)
         self.assertEqual(params[-1], 3000.0)
         self.assertEqual(params, sorted(params))
@@ -1008,6 +1008,73 @@ class CosmicVLLMV2Tests(unittest.TestCase):
         jm = r_mat.json()
         self.assertIn("modes", jm)
         self.assertIn("cosmic_turbo", jm["modes"])
+
+    def test_v280_usage_roi_hf_redirect_calc_arch_mode_and_pcie(self):
+        from cosmicvllm.usage import UsageLedger, infer_params_b
+
+        # 1. Local token metering & API cost-savings ROI ledger
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = UsageLedger(Path(tmp) / "usage_ledger.json")
+            self.assertEqual(infer_params_b("Qwen3.6-35B-A3B-MXFP4"), 35.0)
+            self.assertEqual(infer_params_b("DeepSeek-R1-671B-Q4_K_M"), 671.0)
+            ledger.record_inference(model_name="Qwen3.6-35B-A3B-MXFP4", prompt_tokens=1_000_000, completion_tokens=1_000_000)
+            summary = ledger.get_summary({"gpus": [{"name": "NVIDIA GeForce RTX 5080"}], "ram": {"total_gib": 32.0}})
+            self.assertEqual(summary["total_tokens"], 2_000_000)
+            self.assertEqual(summary["total_requests"], 1)
+            self.assertGreater(summary["estimated_saved_cny"], 0.0)
+            self.assertEqual(summary["hardware_cost_cny"], 15000.0)
+
+            ledger.set_hardware_cost_cny(18000.0)
+            summary2 = ledger.get_summary()
+            self.assertEqual(summary2["hardware_cost_cny"], 18000.0)
+            self.assertTrue(summary2["hardware_cost_is_custom"])
+
+        # 2. ROI settings endpoint & profile payload expose local_usage
+        r_roi = self.client.put("/api/account/roi-settings", json={"hardware_cost_cny": 12000})
+        self.assertEqual(r_roi.status_code, 200)
+        self.assertEqual(r_roi.json()["hardware_cost_cny"], 12000.0)
+
+        with mock.patch("cosmicvllm.tunnel.open_url_resilient", side_effect=RuntimeError("offline")):
+            prof = self.client.get("/api/account/profile").json()
+            self.assertIn("local_usage", prof)
+            self.assertEqual(prof["local_usage"]["hardware_cost_cny"], 12000.0)
+
+        # 3. Calculator Dense vs MoE filter, Inference Modes, PCIe 3 vs 5 delta & RTX 5080 full-VRAM calibration
+        r_dense = self.client.post("/api/calculator/estimate", json={"gpu_model": "rtx_5080_16g", "arch_filter": "dense"}).json()
+        r_moe = self.client.post("/api/calculator/estimate", json={"gpu_model": "rtx_5080_16g", "arch_filter": "moe"}).json()
+        self.assertTrue(all(not m["is_moe"] for m in r_dense["models"]))
+        self.assertTrue(all(m["is_moe"] for m in r_moe["models"]))
+        self.assertGreaterEqual(len(r_dense["models"]), 10)
+        self.assertGreaterEqual(len(r_moe["models"]), 12)
+
+        r_p3 = self.client.post("/api/calculator/estimate", json={
+            "gpu_model": "rtx_5080_16g", "gpu_count": 1, "ram_gb": 64, "pcie_gen": 3, "ram_type": "ddr5", "ram_channels": 2, "context_tier": "mid",
+        }).json()
+        r_p5 = self.client.post("/api/calculator/estimate", json={
+            "gpu_model": "rtx_5080_16g", "gpu_count": 1, "ram_gb": 64, "pcie_gen": 5, "ram_type": "ddr5", "ram_channels": 2, "context_tier": "mid",
+        }).json()
+        m35_p3 = next(m for m in r_p3["models"] if m["id"] == "m-35b-moe")
+        m35_p5 = next(m for m in r_p5["models"] if m["id"] == "m-35b-moe")
+        self.assertGreater(m35_p5["decode_tps"], m35_p3["decode_tps"])
+        self.assertLess(m35_p5["load_seconds"], m35_p3["load_seconds"])
+
+        # RTX 5080 full-VRAM 8B Q4 realistic >130 tok/s
+        m8_5080 = next(m for m in r_p5["models"] if m["id"] == "m-8b")
+        self.assertGreater(m8_5080["decode_tps"], 130.0)
+
+        # vLLM mode requires full VRAM (35B MoE > 16G -> insufficient, 8B 4-user concurrency > Turbo)
+        r_vllm = self.client.post("/api/calculator/estimate", json={
+            "gpu_model": "rtx_5080_16g", "ram_gb": 64, "concurrency": 4, "context_tier": "mid", "inference_mode": "vllm",
+        }).json()
+        r_comp = self.client.post("/api/calculator/estimate", json={
+            "gpu_model": "rtx_5080_16g", "ram_gb": 64, "concurrency": 4, "context_tier": "mid", "inference_mode": "cosmic_compress",
+        }).json()
+        m35_vllm = next(m for m in r_vllm["models"] if m["id"] == "m-35b-moe")
+        self.assertEqual(m35_vllm["status"], "insufficient")
+        m8_vllm = next(m for m in r_vllm["models"] if m["id"] == "m-8b")
+        m8_comp = next(m for m in r_comp["models"] if m["id"] == "m-8b")
+        self.assertGreater(m8_comp["max_concurrency"], m8_vllm["max_concurrency"])
+        self.assertGreater(m8_vllm["total_concurrent_tps"], m8_comp["total_concurrent_tps"])
 
 
 if __name__ == "__main__":

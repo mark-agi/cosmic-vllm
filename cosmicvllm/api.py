@@ -66,10 +66,12 @@ from .tunnel import (
     login_cosmicapi_with_password,
     login_cosmicapi_with_token,
     start_cosmicapi_oauth,
+    sync_local_vllm_usage_to_cloud,
     unbind_cloud_compute_channel,
     update_cosmic_display_name,
     upload_cosmic_avatar,
 )
+from .usage import UsageLedger, estimate_text_tokens
 
 
 class LoadRequest(BaseModel):
@@ -129,6 +131,8 @@ class HardwareCalcRequest(BaseModel):
     context_tier: str = "custom"
     linux_gpu_unlock: bool = False
     edition: str | None = None
+    arch_filter: str = "all"
+    inference_mode: str = "auto"
 
 
 class ProfileUpdateRequest(BaseModel):
@@ -205,6 +209,10 @@ class CloudBindRequest(BaseModel):
     channel_name: str = ""
 
 
+class RoiSettingsUpdateRequest(BaseModel):
+    hardware_cost_cny: float = 0.0
+
+
 def create_app(data_dir: Path | None = None) -> FastAPI:
     app = FastAPI(title="CosmicVLLM", version=__version__)
     app.add_middleware(
@@ -236,9 +244,65 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
     downloads = DownloadManager(store.data_dir)
     tunnel = CosmicTunnelManager(lambda: store.config, store.update, on_registered=_auto_sync_cloud_channel)
     finetune = LlamaFactoryManager(store.data_dir)
+    usage_ledger = UsageLedger(store.data_dir / "usage_ledger.json")
+    _usage_sync_lock = threading.Lock()
+    _last_usage_sync_ts = 0.0
     gateway_logs: collections.deque[dict[str, Any]] = collections.deque(maxlen=120)
     _tasks_lock = threading.Lock()
     active_tasks: dict[str, dict[str, Any]] = {}
+
+    def _persist_account_if_mutated(acc_copy: dict[str, Any]) -> None:
+        if acc_copy.pop("_token_refreshed", False) or acc_copy.get("cached_quota") is not None:
+            cur = dict(store.config.cosmic_account or {})
+            if not cur.get("logged_in"):
+                return
+            for k in (
+                "access_token",
+                "session_cookie",
+                "session_id",
+                "cached_quota",
+                "cached_used_quota",
+                "cached_request_count",
+                "cached_cloud_total_tokens",
+                "cached_cloud_local_vllm_tokens",
+                "cached_cloud_local_vllm_saved_cny",
+                "cached_combined_total_tokens",
+            ):
+                if acc_copy.get(k) is not None:
+                    cur[k] = acc_copy[k]
+            store.update({"cosmic_account": cur})
+
+    def _push_local_usage_to_cloud(force: bool = False) -> dict[str, Any] | None:
+        nonlocal _last_usage_sync_ts
+        acc = dict(store.config.cosmic_account or {})
+        if not acc.get("logged_in"):
+            return None
+        now = time.time()
+        with _usage_sync_lock:
+            if not force and (now - _last_usage_sync_ts) < 25.0:
+                return None
+            _last_usage_sync_ts = now
+        try:
+            hw = get_hardware_snapshot()
+            gpus = hw.get("gpus") or []
+            gpu_sum = f"{len(gpus)}× {gpus[0].get('name', 'GPU')}" if gpus else "CPU"
+            summary = usage_ledger.get_summary(hw)
+            cloud_data = sync_local_vllm_usage_to_cloud(
+                acc,
+                device_id=store.config.device_id,
+                machine_name=os.environ.get("COMPUTERNAME") or os.uname().nodename if hasattr(os, "uname") else "Cosmic vLLM",
+                gpu_summary=gpu_sum,
+                usage_summary=summary,
+            )
+            _persist_account_if_mutated(acc)
+            if cloud_data is not None:
+                usage_ledger.mark_cloud_synced()
+            return cloud_data
+        except Exception:
+            return None
+
+    def _push_local_usage_async(force: bool = False) -> None:
+        threading.Thread(target=_push_local_usage_to_cloud, args=(force,), daemon=True).start()
 
     # Pooled loopback httpx client (avoids per-request Windows SSL cert store allocation & C-heap RSS creep)
     _loop_http: dict[int, httpx.AsyncClient] = {}
@@ -304,11 +368,21 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
                 gen_s = max(0.05, now - (t["first_token_at"] or t["started_at"]))
                 t["tps"] = round(t["tokens"] / gen_s, 1)
 
-    def _task_finish(task_id: str, status_code: int, latency_ms: float, ttft_ms: float | None = None, tokens: int = 0, tps: float = 0.0, error: str = "") -> None:
+    def _task_finish(
+        task_id: str,
+        status_code: int,
+        latency_ms: float,
+        ttft_ms: float | None = None,
+        tokens: int = 0,
+        prompt_tokens: int = 0,
+        tps: float = 0.0,
+        error: str = "",
+    ) -> None:
         with _tasks_lock:
             t = active_tasks.pop(task_id, None)
         if t:
             final_tokens = tokens or int(t.get("tokens") or 0)
+            final_prompt = max(0, int(prompt_tokens or 0))
             final_ttft = ttft_ms if ttft_ms is not None else t.get("ttft_ms")
             if not tps and final_tokens > 0 and latency_ms > 50:
                 gen_ms = max(50.0, latency_ms - float(final_ttft or 0.0))
@@ -323,11 +397,26 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
                 "status": status_code,
                 "latency_ms": round(latency_ms, 1),
                 "ttft_ms": round(float(final_ttft), 1) if final_ttft is not None else None,
+                "prompt_tokens": final_prompt,
                 "completion_tokens": final_tokens,
                 "tps": round(float(tps), 1) if tps else 0.0,
                 "stream": bool(t.get("stream")),
                 "error": (error or "")[:240],
             })
+            if status_code < 400 and (final_tokens > 0 or final_prompt > 0):
+                try:
+                    st_now = supervisor.status()
+                    m_info = st_now.get("model") if isinstance(st_now.get("model"), dict) else {}
+                    usage_ledger.record_inference(
+                        model_name=str(t.get("model") or st_now.get("served_model_id") or "local-model"),
+                        prompt_tokens=final_prompt,
+                        completion_tokens=final_tokens,
+                        params_b=float(m_info.get("params_b") or 0.0),
+                        size_gib=float(m_info.get("size_gib") or 0.0),
+                    )
+                    _push_local_usage_async(force=False)
+                except Exception:
+                    pass
 
     if store.config.tunnel_enabled:
         try:
@@ -900,22 +989,17 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
                 _sync_cloud_channel(acc, t_st)
             except Exception:
                 pass
-            site_badge = "🇨🇳 中国站 · 牛来API" if acc.get("site") == "cn" else "🌐 国际站 · cosmicapi.cn"
+            site_badge = "中国站 · 牛来API" if acc.get("site") == "cn" else "国际站 · cosmicapi.cn"
             display_nm = str(acc.get("display_name") or acc.get("username") or "Cosmic 用户")
             return HTMLResponse(
-                f"""<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>CosmicVLLM 授权成功</title>
-                <body style="margin:0;min-height:100dvh;display:grid;place-items:center;background:radial-gradient(circle at 30% 20%,#0f1d38 0%,#060b16 68%);font:15px/1.6 system-ui,-apple-system,sans-serif;color:#f1f5f9">
-                <div style="padding:34px 40px;max-width:440px;border-radius:22px;background:rgba(13,22,40,.92);border:1px solid rgba(56,189,248,.32);box-shadow:0 28px 80px rgba(0,0,0,.55);text-align:center">
-                <svg width="56" height="56" viewBox="0 0 64 64" style="margin:0 auto 14px;display:block" fill="none">
-                  <rect width="64" height="64" rx="16" fill="#0B1325" stroke="rgba(56,189,248,0.45)" stroke-width="1.5"/>
-                  <rect x="13" y="16" width="38" height="7" rx="3.5" fill="#38BDF8"/>
-                  <rect x="17" y="28.5" width="30" height="7" rx="3.5" fill="#60A5FA"/>
-                  <rect x="21" y="41" width="22" height="7" rx="3.5" fill="#A855F7"/>
-                </svg>
-                <div style="display:inline-block;padding:3px 10px;border-radius:999px;background:rgba(16,185,129,.16);border:1px solid rgba(16,185,129,.35);color:#34d399;font-size:12px;font-weight:700;margin-bottom:10px">✓ CosmicVLLM 授权登录成功</div>
-                <h2 style="margin:0 0 8px;font-size:20px;color:#f8fafc">欢迎回来，{display_nm}</h2>
-                <p style="margin:0 0 12px;font-size:13px;color:#94a3b8">当前已登录 <strong style="color:#38bdf8">{site_badge}</strong>，本机 GPU 算力通道已自动绑定。</p>
-                <p style="margin:0;font-size:12px;color:#64748b">此页面将在 2 秒后自动关闭，请切回 CosmicVLLM 客户端继续使用。</p>
+                f"""<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>Cosmic vLLM 授权成功</title>
+                <body style="margin:0;min-height:100dvh;display:grid;place-items:center;background:#FAF9F5;font:15px/1.6 -apple-system,BlinkMacSystemFont,'PingFang SC','Microsoft YaHei UI',sans-serif;color:#191815">
+                <div style="padding:36px 42px;max-width:420px;border-radius:18px;background:#FFFFFF;border:1px solid #E6E2D8;box-shadow:0 18px 48px rgba(25,24,21,.08);text-align:center">
+                <div style="width:52px;height:52px;margin:0 auto 16px;border-radius:14px;background:#EBF3EE;border:1px solid #C5DFCE;display:grid;place-items:center;color:#3F7354;font-size:24px;font-weight:700">✓</div>
+                <div style="display:inline-block;padding:3px 10px;border-radius:999px;background:#EBF3EE;border:1px solid #C5DFCE;color:#3F7354;font-size:12px;font-weight:600;margin-bottom:10px">Cosmic vLLM 授权成功</div>
+                <h2 style="margin:0 0 8px;font-size:21px;color:#191815;font-weight:600">欢迎回来，{display_nm}</h2>
+                <p style="margin:0 0 12px;font-size:13px;color:#5C5951">当前已连接 <strong style="color:#C96442">{site_badge}</strong>，云端余额与算力通道已自动同步。</p>
+                <p style="margin:0;font-size:12px;color:#8A867C">此页面将在 2 秒后自动关闭，请切回 Cosmic vLLM 客户端。</p>
                 <script>setTimeout(()=>window.close(), 1800);</script></div></body></html>"""
             )
         except Exception as e:
@@ -1001,7 +1085,14 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
         acc = dict(store.config.cosmic_account or {})
         if not acc.get("logged_in"):
             raise HTTPException(status_code=401, detail="COSMIC_AUTH_REQUIRED")
+        hw = get_hardware_snapshot()
+        local_usage = usage_ledger.get_summary(hw)
+        # Push local vLLM token ledger first so /api/user/self reflects latest combined totals
+        cloud_vllm_sync = _push_local_usage_to_cloud(force=True)
+        # Re-read acc in case _push_local_usage_to_cloud refreshed tokens
+        acc = dict(store.config.cosmic_account or {})
         prof = fetch_cosmic_profile(acc)
+        _persist_account_if_mutated(acc)
         av_bin, _ = _local_avatar_paths()
         if av_bin.is_file():
             ts = int(acc.get("local_avatar_ts") or av_bin.stat().st_mtime)
@@ -1012,20 +1103,40 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             prof["local_avatar_url"] = ""
         # Persist refreshed profile metadata cleanly
         changed = False
+        cur_acc = dict(store.config.cosmic_account or {})
         for k in ("display_name", "email", "phone", "group"):
-            if prof.get(k) and prof[k] != acc.get(k):
-                acc[k] = prof[k]
+            if prof.get(k) and prof[k] != cur_acc.get(k):
+                cur_acc[k] = prof[k]
                 changed = True
         if changed:
-            store.update({"cosmic_account": acc})
+            store.update({"cosmic_account": cur_acc})
         t_st = tunnel.status()
-        prof["channel_bound"] = bool(acc.get("channel_bound"))
-        prof["channel"] = acc.get("channel")
+        prof["channel_bound"] = bool(cur_acc.get("channel_bound"))
+        prof["channel"] = cur_acc.get("channel")
         prof["tunnel_connected"] = bool(t_st.get("connected"))
         prof["tunnel_dashboard_url"] = t_st.get("dashboard_url") or ""
         prof["device_id"] = store.config.device_id
         prof["sites"] = COSMIC_API_SITES
+        prof["local_usage"] = usage_ledger.get_summary(hw)
+        prof["cloud_vllm_summary"] = cloud_vllm_sync
+        # Compute accurate combined total even if cloud endpoint hasn't deployed yet
+        cloud_tok = int(prof.get("cloud_total_tokens") or 0)
+        local_all_tok = max(int(prof.get("cloud_local_vllm_tokens") or 0), int(local_usage.get("total_tokens") or 0))
+        prof["combined_total_tokens"] = max(int(prof.get("combined_total_tokens") or 0), cloud_tok + local_all_tok)
         return prof
+
+    @app.get("/api/account/usage")
+    def api_account_usage(request: Request):
+        _require_remote_unlocked_if_remote(request)
+        hw = get_hardware_snapshot()
+        return usage_ledger.get_summary(hw)
+
+    @app.put("/api/account/roi-settings")
+    def api_update_roi_settings(req: RoiSettingsUpdateRequest, request: Request):
+        _require_remote_unlocked_if_remote(request)
+        saved = usage_ledger.set_hardware_cost_cny(req.hardware_cost_cny)
+        hw = get_hardware_snapshot()
+        return {"ok": True, "hardware_cost_cny": saved, "local_usage": usage_ledger.get_summary(hw)}
 
     @app.put("/api/account/profile")
     def api_update_account_profile(req: ProfileUpdateRequest, request: Request):
@@ -1128,6 +1239,8 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             context_tier=req.context_tier,
             linux_gpu_unlock=req.linux_gpu_unlock,
             edition=ed,
+            arch_filter=req.arch_filter,
+            inference_mode=req.inference_mode,
         )
 
     # ---------------- Local Model Library ----------------
@@ -1180,20 +1293,33 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
     def api_runtime_logs(tail: int = 120):
         return {"lines": supervisor.logs(tail=tail)}
 
+    def _match_library_model(items: list[dict[str, Any]], model_id: str) -> dict[str, Any] | None:
+        key = (model_id or "").strip()
+        if not key:
+            return None
+        low = key.lower()
+        return (
+            next((m for m in items if m["id"] == key), None)
+            or next((m for m in items if str(m.get("name") or "").strip() == key), None)
+            or next((m for m in items if str(m.get("name") or "").strip().lower() == low), None)
+            or next((m for m in items if low in str(m.get("name") or "").lower() or low in str(m.get("id") or "").lower()), None)
+        )
+
     @app.post("/api/runtime/plan")
     def api_runtime_plan(req: PlanPreviewRequest):
         hw = _hw()
         items = scan_library(store.config.model_dirs, hw, downloads.list_tasks())
-        target = next((m for m in items if m["id"] == req.model_id), None)
+        target = _match_library_model(items, req.model_id)
         if not target:
             raise HTTPException(status_code=404, detail=f"Model {req.model_id} not found in library")
+        effective_ctx = None if (req.context_length is not None and req.context_length <= 0) else req.context_length
         return preview_load_plan(
             model=target,
             cfg=store.config,
             hw=hw,
             mode=req.mode,
             engine_override=req.engine,
-            context_length=req.context_length,
+            context_length=effective_ctx,
             kv_cache=req.kv_cache,
             engine_config=req.engine_config,
         )
@@ -1202,7 +1328,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
     def api_runtime_load(req: LoadRequest):
         hw = _hw(force=True)
         items = scan_library(store.config.model_dirs, hw, downloads.list_tasks())
-        target = next((m for m in items if m["id"] == req.model_id), None)
+        target = _match_library_model(items, req.model_id)
         if not target:
             raise HTTPException(status_code=404, detail=f"Model {req.model_id} not found in library")
         target = dict(target)
@@ -1213,12 +1339,13 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
         target["host_free_ram_gib"] = float(ram.get("available_gib") or 0.0)
         target["host_total_ram_gib"] = float(ram.get("total_gib") or 0.0)
         target["host_cpu_threads"] = int(hw.get("cpu_threads") or os.cpu_count() or 8)
+        effective_ctx = int(target.get("max_context") or 131072) if (req.context_length is not None and req.context_length <= 0) else req.context_length
         try:
             res = supervisor.load(
                 model=target,
                 mode=req.mode,
                 engine_override=req.engine,
-                context_length=req.context_length,
+                context_length=effective_ctx,
                 kv_cache=req.kv_cache,
                 speculative=req.speculative,
                 engine_config=req.engine_config,
@@ -1422,7 +1549,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
                 req = urllib.request.Request(
                     cand,
                     headers={
-                        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) CosmicVLLM/2.7.0",
+                        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) CosmicVLLM/2.8.0",
                         "Accept": "image/avif,image/webp,image/png,image/jpeg,image/svg+xml,*/*",
                         "Referer": "https://modelscope.cn/",
                     },
@@ -1663,7 +1790,11 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
         eng_label = engine_display_name(st["engine_id"])
         source_label = _detect_call_source(request)
         task_id = uuid.uuid4().hex[:8]
-        msg_count = len(body.get("messages") or []) if isinstance(body.get("messages"), list) else 0
+        msgs = body.get("messages") if isinstance(body.get("messages"), list) else []
+        msg_count = len(msgs)
+        est_prompt_tokens = estimate_text_tokens(
+            "\n".join(str(m.get("content") or "") for m in msgs if isinstance(m, dict))
+        )
         _task_start(task_id, source_label, "/v1/chat/completions", st["served_model_id"], eng_label, stream, msg_count)
         t0 = time.perf_counter()
 
@@ -1698,11 +1829,14 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             if r.status_code >= 400 and isinstance(resp_json, dict):
                 err_obj = resp_json.get("error")
                 err_msg = err_obj.get("message", str(err_obj)) if isinstance(err_obj, dict) else str(err_obj or f"HTTP {r.status_code}")
+            p_tok = int(usage.get("prompt_tokens") or tim.get("prompt_n") or est_prompt_tokens or 0)
+            c_tok = int(usage.get("completion_tokens") or tim.get("predicted_n") or 0)
             _task_finish(
                 task_id,
                 r.status_code,
                 dt_ms,
-                tokens=int(usage.get("completion_tokens") or 0),
+                tokens=c_tok,
+                prompt_tokens=p_tok,
                 tps=float(tim.get("predicted_per_second") or 0.0),
                 error=err_msg,
             )
@@ -1740,6 +1874,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             first_t = None
             status_code = upstream_resp.status_code
             tok_count = 0
+            prompt_tok_count = est_prompt_tokens
             reported_tps = 0.0
             err_text = ""
             sse_buf = b""
@@ -1763,7 +1898,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
                     next_task = asyncio.ensure_future(aiter.__anext__())
                     if not chunk:
                         continue
-                    # Accurately track TTFT, completion tokens, and llama.cpp timings without altering wire bytes
+                    # Accurately track TTFT, prompt/completion tokens, and llama.cpp timings without altering wire bytes
                     sse_buf += chunk
                     while b"\n" in sse_buf:
                         line, sse_buf = sse_buf.split(b"\n", 1)
@@ -1778,11 +1913,19 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
                         except Exception:
                             continue
                         tim = ev.get("timings")
-                        if isinstance(tim, dict) and tim.get("predicted_per_second"):
-                            reported_tps = float(tim["predicted_per_second"])
+                        if isinstance(tim, dict):
+                            if tim.get("predicted_per_second"):
+                                reported_tps = float(tim["predicted_per_second"])
+                            if tim.get("prompt_n"):
+                                prompt_tok_count = int(tim["prompt_n"])
+                            if tim.get("predicted_n"):
+                                tok_count = max(tok_count, int(tim["predicted_n"]))
                         usage = ev.get("usage")
-                        if isinstance(usage, dict) and usage.get("completion_tokens"):
-                            tok_count = max(tok_count, int(usage["completion_tokens"]))
+                        if isinstance(usage, dict):
+                            if usage.get("prompt_tokens"):
+                                prompt_tok_count = int(usage["prompt_tokens"])
+                            if usage.get("completion_tokens"):
+                                tok_count = max(tok_count, int(usage["completion_tokens"]))
                         choices = ev.get("choices") or []
                         if choices and isinstance(choices[0], dict):
                             delta = choices[0].get("delta") or {}
@@ -1818,7 +1961,16 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
                     pass
                 dt_ms = round((time.perf_counter() - t0) * 1000, 1)
                 ttft_ms = round((first_t - t0) * 1000, 1) if first_t else None
-                _task_finish(task_id, status_code, dt_ms, ttft_ms=ttft_ms, tokens=tok_count, tps=reported_tps, error=err_text)
+                _task_finish(
+                    task_id,
+                    status_code,
+                    dt_ms,
+                    ttft_ms=ttft_ms,
+                    tokens=tok_count,
+                    prompt_tokens=prompt_tok_count,
+                    tps=reported_tps,
+                    error=err_text,
+                )
 
         return StreamingResponse(
             event_stream(),
@@ -1839,6 +1991,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
         task_id = uuid.uuid4().hex[:8]
         want_stream = bool(body.get("stream"))
         msg_count = len(body.get("messages") or []) if isinstance(body.get("messages"), list) else 0
+        est_prompt_tokens = estimate_text_tokens(body.get("system") or "") + estimate_text_tokens(body.get("messages") or [])
         _task_start(task_id, source_label, "/v1/messages", st["served_model_id"], eng_label, want_stream, msg_count)
         t0 = time.perf_counter()
 
@@ -1862,6 +2015,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
                 async def passthrough():
                     first_t = None
                     toks = 0
+                    prompt_toks = est_prompt_tokens
                     st_code = upstream_resp.status_code
                     err_t = ""
                     try:
@@ -1883,7 +2037,15 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
                             await upstream_resp.aclose()
                         except Exception:
                             pass
-                        _task_finish(task_id, st_code, (time.perf_counter() - t0) * 1000, ttft_ms=((first_t - t0) * 1000 if first_t else None), tokens=toks, error=err_t)
+                        _task_finish(
+                            task_id,
+                            st_code,
+                            (time.perf_counter() - t0) * 1000,
+                            ttft_ms=((first_t - t0) * 1000 if first_t else None),
+                            tokens=toks,
+                            prompt_tokens=prompt_toks,
+                            error=err_t,
+                        )
 
                 return StreamingResponse(passthrough(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
             try:
@@ -1896,7 +2058,10 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
                 resp_json = r.json()
             except Exception:
                 resp_json = {"error": {"type": "backend_error", "message": (r.text or "")[:300]}}
-            _task_finish(task_id, r.status_code, dt_ms, error="" if r.status_code < 400 else str(resp_json)[:200])
+            u_obj = (resp_json.get("usage") or {}) if isinstance(resp_json, dict) else {}
+            in_toks = int(u_obj.get("input_tokens") or est_prompt_tokens)
+            out_toks = int(u_obj.get("output_tokens") or 0)
+            _task_finish(task_id, r.status_code, dt_ms, tokens=out_toks, prompt_tokens=in_toks, error="" if r.status_code < 400 else str(resp_json)[:200])
             return JSONResponse(status_code=r.status_code, content=resp_json)
 
         oai_msgs: list[dict[str, Any]] = []
@@ -1936,7 +2101,13 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
         text = (((oai.get("choices") or [{}])[0].get("message") or {}).get("content")) or ""
         usage = oai.get("usage") or {}
         dt_ms = round((time.perf_counter() - t0) * 1000, 1)
-        _task_finish(task_id, 200, dt_ms, tokens=int(usage.get("completion_tokens") or 0))
+        _task_finish(
+            task_id,
+            200,
+            dt_ms,
+            tokens=int(usage.get("completion_tokens") or estimate_text_tokens(text)),
+            prompt_tokens=int(usage.get("prompt_tokens") or est_prompt_tokens),
+        )
         return {
             "id": f"msg_{uuid.uuid4().hex[:16]}",
             "type": "message",
