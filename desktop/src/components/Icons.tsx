@@ -261,6 +261,37 @@ export const IconSliders: React.FC<IconProps> = (p) => (
   </Base>
 );
 
+/** Official ModelScope geometric crystal brand icon */
+export const IconModelScope: React.FC<IconProps> = ({ size = 16, className }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" className={className} aria-hidden="true">
+    <path d="M12 2.2 20.5 7v10L12 21.8 3.5 17V7L12 2.2Z" stroke="#624AFF" strokeWidth="1.7" fill="rgba(98,74,255,0.14)" />
+    <path d="M7.5 15V9.2L12 12.6l4.5-3.4V15" stroke="#624AFF" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round" />
+    <circle cx="12" cy="15.8" r="1.35" fill="#38BDF8" />
+  </svg>
+);
+
+/** Official GitHub Octocat brand icon */
+export const IconGitHub: React.FC<IconProps> = ({ size = 16, className }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="currentColor" className={className} aria-hidden="true">
+    <path
+      fillRule="evenodd"
+      clipRule="evenodd"
+      d="M12 2C6.477 2 2 6.59 2 12.253c0 4.53 2.865 8.374 6.839 9.73.5.095.682-.222.682-.493 0-.243-.009-.887-.014-1.741-2.782.618-3.369-1.374-3.369-1.374-.454-1.184-1.11-1.5-1.11-1.5-.908-.636.069-.623.069-.623 1.003.072 1.531 1.055 1.531 1.055.892 1.567 2.341 1.114 2.91.852.092-.663.35-1.115.636-1.371-2.22-.259-4.555-1.138-4.555-5.066 0-1.119.389-2.034 1.029-2.75-.103-.259-.446-1.302.098-2.714 0 0 .84-.276 2.75 1.051A9.35 9.35 0 0 1 12 6.844c.85.004 1.705.118 2.504.345 1.909-1.327 2.747-1.051 2.747-1.051.546 1.412.203 2.455.1 2.714.64.716 1.028 1.631 1.028 2.75 0 3.938-2.339 4.804-4.566 5.058.359.317.678.943.678 1.901 0 1.372-.012 2.479-.012 2.816 0 .274.18.594.688.492C19.138 20.623 22 16.782 22 12.253 22 6.59 17.523 2 12 2Z"
+    />
+  </svg>
+);
+
+/** Official HuggingFace geometric brand icon */
+export const IconHuggingFace: React.FC<IconProps> = ({ size = 16, className }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" className={className} aria-hidden="true">
+    <circle cx="12" cy="12" r="9.2" fill="#FFD21E" stroke="#E5A900" strokeWidth="1.2" />
+    <circle cx="9.2" cy="10.2" r="1.25" fill="#1F2937" />
+    <circle cx="14.8" cy="10.2" r="1.25" fill="#1F2937" />
+    <path d="M8.6 13.7c.9 1.6 2.1 2.3 3.4 2.3s2.5-.7 3.4-2.3" stroke="#1F2937" strokeWidth="1.65" strokeLinecap="round" />
+    <path d="M5.4 15.2c.6-.7 1.7-.7 2.2.1M18.6 15.2c-.6-.7-1.7-.7-2.2.1" stroke="#B45309" strokeWidth="1.4" strokeLinecap="round" />
+  </svg>
+);
+
 function detectVendor(vendor?: string, name = ""): string {
   if (vendor && vendor !== "generic") return vendor.toLowerCase();
   const low = name.toLowerCase();

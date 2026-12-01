@@ -8,7 +8,7 @@ import struct
 from typing import Any
 
 from .hardware import evaluate_model_fit
-from .hub import guess_is_moe, infer_model_vendor, parse_quant
+from .hub import guess_is_moe, infer_model_vendor, parse_quant, resolve_official_avatar
 
 SHARD_RE = re.compile(r"^(.+)-(\d{5})-of-(\d{5})\.gguf$", re.IGNORECASE)
 PARAM_RE = re.compile(r"(\d+(?:\.\d+)?)\s*[Bb](?:[-_ ]?A(\d+(?:\.\d+)?)[Bb])?", re.IGNORECASE)
@@ -224,11 +224,41 @@ def _parse_params(name: str) -> str:
     return f"{m.group(1)}B"
 
 
-def _infer_max_context(name: str, gguf_meta: dict[str, Any] | None = None) -> int:
+def _read_safetensors_max_context(dirpath: str) -> int:
+    cfg_path = os.path.join(dirpath, "config.json")
+    if not os.path.isfile(cfg_path):
+        return 0
+    try:
+        with open(cfg_path, "r", encoding="utf-8-sig") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            return 0
+        for key in ("max_position_embeddings", "max_sequence_length", "seq_length", "n_positions", "model_max_length"):
+            val = data.get(key)
+            if isinstance(val, (int, float)) and int(val) >= 2048:
+                return int(val)
+        text_cfg = data.get("text_config")
+        if isinstance(text_cfg, dict):
+            for key in ("max_position_embeddings", "max_sequence_length", "seq_length"):
+                val = text_cfg.get(key)
+                if isinstance(val, (int, float)) and int(val) >= 2048:
+                    return int(val)
+    except Exception:
+        pass
+    return 0
+
+
+def _infer_max_context(name: str, gguf_meta: dict[str, Any] | None = None, safetensors_ctx: int = 0) -> int:
     if gguf_meta and int(gguf_meta.get("native_context_length") or 0) >= 2048:
         return int(gguf_meta["native_context_length"])
+    if safetensors_ctx >= 2048:
+        return int(safetensors_ctx)
     low = name.lower()
-    if any(k in low for k in ["qwen3.8", "qwen3.6", "qwen3.5", "flash-next", "1m"]):
+    if "10m" in low or "llama-4-scout" in low:
+        return 10_485_760
+    if "1m" in low or "1000k" in low:
+        return 1_048_576
+    if any(k in low for k in ["qwen3.8", "qwen3.6", "qwen3.5", "flash-next"]):
         return 262144
     if any(k in low for k in ["qwen3", "qwen2.5", "deepseek", "llama-3", "llama3", "gemma-4", "gemma4", "glm-4", "glm-5", "minimax", "kimi"]):
         return 131072
@@ -277,10 +307,13 @@ def scan_library(
                     is_moe = guess_is_moe(folder_name)
                     fit = evaluate_model_fit(total_bytes, is_moe, folder_name + ".safetensors", hw)
                     avatar_url, repo_id = _lookup_avatar_and_repo(dirpath, folder_name, folder_meta, downloads_index)
+                    vendor = infer_model_vendor(folder_name + " " + repo_id)
+                    avatar_url = resolve_official_avatar(repo_id or folder_name, vendor, avatar_url)
+                    st_ctx = _read_safetensors_max_context(dirpath)
                     models.append({
                         "id": _model_id(dirpath),
                         "name": folder_name,
-                        "vendor": infer_model_vendor(folder_name + " " + repo_id),
+                        "vendor": vendor,
                         "avatar_url": avatar_url,
                         "repo_id": repo_id,
                         "path": dirpath,
@@ -288,7 +321,7 @@ def scan_library(
                         "quant": parse_quant(folder_name),
                         "params": _parse_params(folder_name),
                         "is_moe": is_moe,
-                        "max_context": _infer_max_context(folder_name),
+                        "max_context": _infer_max_context(folder_name, safetensors_ctx=st_ctx),
                         "size_bytes": total_bytes,
                         "size_gib": round(total_bytes / (1024 ** 3), 2),
                         "shards": sum(1 for f in filenames if f.endswith(".safetensors")),
@@ -333,10 +366,12 @@ def scan_library(
                 engines = ["cosmic_turbo", "cosmic_compress", "cosmic_universe", "standard"] if os.name != "nt" else ["cosmic_turbo", "cosmic_compress", "standard"]
                 fit = evaluate_model_fit(total_bytes, is_moe, prefix, hw)
                 avatar_url, repo_id = _lookup_avatar_and_repo(dirpath, os.path.basename(first_path), folder_meta, downloads_index)
+                vendor = infer_model_vendor(prefix + " " + dirpath + " " + repo_id)
+                avatar_url = resolve_official_avatar(repo_id or prefix, vendor, avatar_url)
                 models.append({
                     "id": _model_id(first_path),
                     "name": prefix,
-                    "vendor": infer_model_vendor(prefix + " " + dirpath + " " + repo_id),
+                    "vendor": vendor,
                     "avatar_url": avatar_url,
                     "repo_id": repo_id,
                     "path": first_path,
@@ -375,10 +410,12 @@ def scan_library(
                 engines = ["cosmic_turbo", "cosmic_compress", "cosmic_universe", "standard"] if os.name != "nt" else ["cosmic_turbo", "cosmic_compress", "standard"]
                 fit = evaluate_model_fit(size_bytes, is_moe, stem, hw)
                 avatar_url, repo_id = _lookup_avatar_and_repo(dirpath, fn, folder_meta, downloads_index)
+                vendor = infer_model_vendor(stem + " " + dirpath + " " + repo_id)
+                avatar_url = resolve_official_avatar(repo_id or stem, vendor, avatar_url)
                 models.append({
                     "id": _model_id(full),
                     "name": stem,
-                    "vendor": infer_model_vendor(stem + " " + dirpath + " " + repo_id),
+                    "vendor": vendor,
                     "avatar_url": avatar_url,
                     "repo_id": repo_id,
                     "path": full,

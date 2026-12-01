@@ -1,6 +1,6 @@
 {
   "name": "cosmicvllm-desktop",
-  "version": "2.5.0",
+  "version": "2.6.0",
   "description": "CosmicVLLM - Liquid Glass Multi-Engine Local LLM Workstation",
   "main": "dist/electron/main.js",
   "scripts": {

@@ -960,6 +960,55 @@ class CosmicVLLMV2Tests(unittest.TestCase):
         self.assertEqual(rdel.status_code, 200)
         self.assertEqual(len(rdel.json()["keys"]), 0)
 
+    def test_v260_max_context_official_avatars_and_speed_matrix(self):
+        from cosmicvllm.engines.adapters import _resolve_effective_ctx, estimate_mode_speeds
+        from cosmicvllm.hub import get_featured_models, resolve_official_avatar
+
+        # 1. Dynamic "拉满上下文" (context_length=0) supports 1M+ models without 256K cap
+        eff_1m, is_max_1m = _resolve_effective_ctx({"max_context": 1_048_576}, 0)
+        self.assertEqual(eff_1m, 1_048_576)
+        self.assertTrue(is_max_1m)
+
+        eff_256k, is_max_256k = _resolve_effective_ctx({"max_context": 262144}, 0)
+        self.assertEqual(eff_256k, 262144)
+        self.assertTrue(is_max_256k)
+
+        # 2. Official avatars on all featured models + ModelScope typo auto-repair
+        feat = get_featured_models({"total_vram_gib": 16.0, "ram": {"total_gib": 24.0}})
+        self.assertTrue(all(f.get("avatar_url", "").startswith("https://resources.modelscope.cn/") for f in feat))
+        repaired = resolve_official_avatar("unsloth/Qwen3.6", "qwen", "https://resouces.modelscope.cn/avatar/test.png")
+        self.assertEqual(repaired, "https://resources.modelscope.cn/avatar/test.png")
+
+        # 3. Hardware-aware per-mode speed estimation on RTX 5080 16GB vs 35B MoE
+        hw_5080 = {
+            "gpus": [{"name": "NVIDIA GeForce RTX 5080", "vram_total_mib": 16303.0, "vram_free_mib": 14600.0}],
+            "total_vram_gib": 15.92,
+            "ram": {"total_gib": 23.12, "available_gib": 16.0},
+            "cpu_threads": 16,
+        }
+        model_35b = {
+            "name": "Qwen3.6-35B-A3B-MXFP4_MOE",
+            "size_gib": 20.22,
+            "is_moe": True,
+            "is_hybrid_ssm": True,
+            "block_count": 40,
+            "expert_count": 256,
+            "expert_used_count": 8,
+            "kv_heads": 2,
+            "max_context": 262144,
+        }
+        est = estimate_mode_speeds(model_35b, hw_5080, context_length=65536)
+        self.assertIn("cosmic_turbo", est)
+        self.assertIn("standard", est)
+        self.assertGreater(est["cosmic_turbo"]["estimated_tps_mid"], est["standard"]["estimated_tps_mid"])
+
+        # 4. /api/hardware/speed-matrix endpoint works cleanly
+        r_mat = self.client.get("/api/hardware/speed-matrix?context_length=32768")
+        self.assertEqual(r_mat.status_code, 200)
+        jm = r_mat.json()
+        self.assertIn("modes", jm)
+        self.assertIn("cosmic_turbo", jm["modes"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

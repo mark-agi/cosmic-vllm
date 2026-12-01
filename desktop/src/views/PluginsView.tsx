@@ -2,18 +2,29 @@ import React, { useEffect, useRef, useState } from "react";
 import gsap from "gsap";
 import { useGSAP } from "@gsap/react";
 import { api } from "../lib/api";
-import type { AddonItem, AddonTask, DriverCheckResult, EngineInfo, HardwareSnapshot, PluginsPayload } from "../types";
+import type {
+  AddonItem,
+  AddonTask,
+  BenchmarkResult,
+  DriverCheckResult,
+  EngineInfo,
+  HardwareSnapshot,
+  HardwareSpeedMatrix,
+  PluginsPayload,
+  RuntimeStatus,
+} from "../types";
 import { IconBolt, IconDownload, IconLock, IconRefresh, IconShield, IconX } from "../components/Icons";
 
 interface Props {
   hardware: HardwareSnapshot | null;
   engines: EngineInfo[];
   plugins: PluginsPayload | null;
+  runtime?: RuntimeStatus | null;
   edition: "windows" | "linux";
   onRefresh: () => void;
 }
 
-export const PluginsView: React.FC<Props> = ({ hardware, engines, plugins, edition, onRefresh }) => {
+export const PluginsView: React.FC<Props> = ({ hardware, engines, plugins, runtime, edition, onRefresh }) => {
   const rootRef = useRef<HTMLDivElement | null>(null);
   const [installingAddonId, setInstallingAddonId] = useState<string | null>(null);
   const [installingEngineId, setInstallingEngineId] = useState<string | null>(null);
@@ -21,6 +32,10 @@ export const PluginsView: React.FC<Props> = ({ hardware, engines, plugins, editi
   const [driverReport, setDriverReport] = useState<DriverCheckResult | null>(null);
   const [activeTask, setActiveTask] = useState<AddonTask | null>(null);
   const [toast, setToast] = useState<{ ok: boolean; message: string } | null>(null);
+  const [speedMatrix, setSpeedMatrix] = useState<HardwareSpeedMatrix | null>(null);
+  const [benchBusy, setBenchBusy] = useState(false);
+  const [benchResult, setBenchResult] = useState<BenchmarkResult | null>(null);
+  const [benchErr, setBenchErr] = useState("");
 
   // Privilege escalation password modal (when system sudo needs password)
   const [sudoPromptAddon, setSudoPromptAddon] = useState<AddonItem | null>(null);
@@ -43,6 +58,29 @@ export const PluginsView: React.FC<Props> = ({ hardware, engines, plugins, editi
     },
     { scope: rootRef, dependencies: [edition] },
   );
+
+  // Fetch hardware-calibrated per-mode speed estimates for THIS detected GPU
+  useEffect(() => {
+    const activeCtx = runtime?.context_length || 32768;
+    const activeMid = runtime?.model?.id || "";
+    api
+      .hardwareSpeedMatrix(activeMid, activeCtx)
+      .then((res) => setSpeedMatrix(res))
+      .catch(() => {});
+  }, [hardware?.total_vram_gib, runtime?.model?.id, runtime?.context_length]);
+
+  const handleRunBenchmark = async () => {
+    setBenchBusy(true);
+    setBenchErr("");
+    try {
+      const res = await api.runtimeBenchmark();
+      setBenchResult(res);
+    } catch (e) {
+      setBenchErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBenchBusy(false);
+    }
+  };
 
   // Poll active background addon task logs
   useEffect(() => {
@@ -667,6 +705,129 @@ export const PluginsView: React.FC<Props> = ({ hardware, engines, plugins, editi
           })}
         </div>
       </section>
+
+      {/* This-Machine Hardware-Calibrated Mode Speed Matrix + 1-Click Live Benchmark */}
+      {speedMatrix && (
+        <section className="glass-card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 10 }}>
+            <div>
+              <p className="page-eyebrow" style={{ marginBottom: 4 }}>
+                THIS MACHINE · {speedMatrix.gpu_name.toUpperCase()} ({speedMatrix.total_vram_gib.toFixed(0)}G VRAM · {speedMatrix.total_ram_gib.toFixed(0)}G RAM)
+              </p>
+              <h2 style={{ margin: 0, fontSize: 16, fontWeight: 800 }}>
+                本机硬件各模式预估速度对照与一键实测
+              </h2>
+              <div style={{ fontSize: 12, color: "var(--ink-muted)", marginTop: 3 }}>
+                基于本机真实识别的显卡带宽与显存/内存余量，针对「{speedMatrix.model_name}」（{speedMatrix.model_size_gib.toFixed(1)} GB · {Math.round(speedMatrix.context_length / 1024)}K 上下文）实时推算
+              </div>
+            </div>
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              disabled={benchBusy || runtime?.status !== "ready"}
+              onClick={handleRunBenchmark}
+              title={runtime?.status === "ready" ? "对当前已加载模型运行真实流式生成测速" : "请先加载任意模型后即可一键本机实测"}
+            >
+              <IconBolt size={13} />
+              {benchBusy
+                ? "正在本机实测中…"
+                : runtime?.status === "ready"
+                  ? "一键本机实测测速"
+                  : "加载模型后可本机实测"}
+            </button>
+          </div>
+
+          {benchErr && (
+            <div className="tag danger" style={{ alignSelf: "flex-start" }}>
+              {benchErr}
+            </div>
+          )}
+
+          {benchResult && (
+            <div
+              className="glass-card-subtle"
+              style={{
+                padding: "11px 14px",
+                borderColor: "rgba(16,185,129,0.38)",
+                background: "rgba(16,185,129,0.08)",
+                display: "flex",
+                justifyContent: "space-between",
+                alignItems: "center",
+                flexWrap: "wrap",
+                gap: 10,
+              }}
+            >
+              <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+                <span style={{ fontSize: 12, fontWeight: 700, color: "var(--ok)" }}>
+                  本机真机实测结果 · {benchResult.gpu_name} · {benchResult.engine_label}
+                </span>
+                <span style={{ fontSize: 12, color: "var(--ink-secondary)" }}>
+                  模型：{benchResult.model} · {Math.round(benchResult.context_length / 1024)}K 上下文 · 生成 {benchResult.completion_tokens} tokens（总耗时 {benchResult.elapsed_s}s）
+                </span>
+              </div>
+              <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+                <span className="tag ok" style={{ fontFamily: "var(--font-mono)", fontSize: 14, fontWeight: 800, height: 30 }}>
+                  {benchResult.tps} tok/s
+                </span>
+                <span className="tag" style={{ fontFamily: "var(--font-mono)" }}>
+                  首字 {Math.round(benchResult.ttft_ms)} ms
+                </span>
+              </div>
+            </div>
+          )}
+
+          <div style={{ overflowX: "auto" }}>
+            <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12.5 }}>
+              <thead>
+                <tr style={{ borderBottom: "1px solid var(--line)", textAlign: "left", color: "var(--ink-muted)" }}>
+                  <th style={{ padding: "8px 10px" }}>引擎 / 加速模式</th>
+                  <th style={{ padding: "8px 10px" }}>本机预估速度</th>
+                  <th style={{ padding: "8px 10px" }}>预计显存 / 内存</th>
+                  <th style={{ padding: "8px 10px" }}>本机速度说明与分层备注</th>
+                </tr>
+              </thead>
+              <tbody>
+                {Object.values(speedMatrix.modes).map((m) => {
+                  const isActiveMode = benchResult && benchResult.engine_id === m.engine_id;
+                  const isCosmic = m.engine_id.startsWith("cosmic_");
+                  return (
+                    <tr
+                      key={m.engine_id}
+                      style={{
+                        borderBottom: "1px solid var(--line)",
+                        background: isCosmic ? "rgba(56,189,248,0.04)" : undefined,
+                      }}
+                    >
+                      <td style={{ padding: "8px 10px", fontWeight: 700, color: "var(--ink)" }}>
+                        {m.engine_label}
+                        {isActiveMode && (
+                          <span className="tag ok" style={{ marginLeft: 6, height: 19, fontSize: 10 }}>
+                            刚实测 {benchResult.tps} tok/s
+                          </span>
+                        )}
+                      </td>
+                      <td
+                        style={{
+                          padding: "8px 10px",
+                          fontFamily: "var(--font-mono)",
+                          fontWeight: 750,
+                          color: isCosmic ? "var(--ok)" : "var(--ink-secondary)",
+                        }}
+                      >
+                        {m.estimated_tps_range}
+                      </td>
+                      <td style={{ padding: "8px 10px", fontFamily: "var(--font-mono)", color: "var(--ink-secondary)" }}>
+                        {m.vram_est_gib.toFixed(1)}G 显存 · {m.ram_est_gib.toFixed(1)}G 内存
+                      </td>
+                      <td style={{ padding: "8px 10px", color: "var(--ink-secondary)" }}>{m.speed_note}</td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
 
       {/* Real Measured Benchmark Card: Cosmic Smart MoE Auto-Offload vs Mainstream Defaults */}
       <section className="glass-card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>

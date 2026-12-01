@@ -1,6 +1,7 @@
 import type {
   AddonItem,
   AddonTask,
+  BenchmarkResult,
   CloudChannel,
   CosmicAccountStatus,
   CosmicProfilePayload,
@@ -17,6 +18,7 @@ import type {
   GatewayLogEntry,
   HardwareCalcPayload,
   HardwareSnapshot,
+  HardwareSpeedMatrix,
   HubFileItem,
   HubModelItem,
   LoadPlanPreview,
@@ -129,6 +131,12 @@ export const api = {
     engine_config?: EngineCustomConfig;
   }) => req<RuntimeStatus>("/api/runtime/load", { method: "POST", body: JSON.stringify(payload) }),
   ejectModel: () => req<RuntimeStatus>("/api/runtime/eject", { method: "POST" }),
+  runtimeBenchmark: () => req<BenchmarkResult>("/api/runtime/benchmark", { method: "POST" }),
+  hardwareSpeedMatrix: (modelId = "", contextLength = 32768) => {
+    const qs = new URLSearchParams({ context_length: String(contextLength) });
+    if (modelId) qs.set("model_id", modelId);
+    return req<HardwareSpeedMatrix>(`/api/hardware/speed-matrix?${qs.toString()}`);
+  },
   config: () => req<Record<string, unknown>>("/api/config"),
   patchConfig: (patch: Record<string, unknown>) =>
     req<Record<string, unknown>>("/api/config", { method: "PATCH", body: JSON.stringify(patch) }),
@@ -269,7 +277,7 @@ export const api = {
   // Triple Hub: ModelScope + GitHub + HuggingFace
   hubFeatured: () => req<{ items: FeaturedModel[] }>("/api/hub/featured"),
   hubSearch: (source: "modelscope" | "github" | "huggingface", q: string, page = 1) =>
-    req<{ source: string; query: string; total: number; items: HubModelItem[] }>(
+    req<{ source: string; query: string; total: number; items: HubModelItem[]; notice?: string }>(
       `/api/hub/search?source=${source}&q=${encodeURIComponent(q)}&page=${page}&page_size=18`,
     ),
   hubQuickDownload: (source: "modelscope" | "github" | "huggingface", repo_id: string, preferred_file = "", avatar_url = "") =>

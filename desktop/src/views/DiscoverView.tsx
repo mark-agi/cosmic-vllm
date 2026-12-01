@@ -3,7 +3,19 @@ import gsap from "gsap";
 import { useGSAP } from "@gsap/react";
 import { api, fmtBytes, fmtCount, hubAvatarProxyUrl } from "../lib/api";
 import type { DownloadTask, FeaturedModel, HubFileItem, HubModelItem } from "../types";
-import { IconBolt, IconDownload, IconFolder, IconRefresh, IconSearch, IconTrash, IconX, ModelBrandIcon } from "../components/Icons";
+import {
+  IconBolt,
+  IconDownload,
+  IconFolder,
+  IconGitHub,
+  IconHuggingFace,
+  IconModelScope,
+  IconRefresh,
+  IconSearch,
+  IconTrash,
+  IconX,
+  ModelBrandIcon,
+} from "../components/Icons";
 
 interface Props {
   downloads: DownloadTask[];
@@ -47,6 +59,7 @@ export const DiscoverView: React.FC<Props> = ({ downloads, onRefreshDownloads })
   const [results, setResults] = useState<HubModelItem[]>([]);
   const [searching, setSearching] = useState(false);
   const [searchErr, setSearchErr] = useState("");
+  const [searchNotice, setSearchNotice] = useState("");
   const [quickToast, setQuickToast] = useState<{ ok: boolean; msg: string } | null>(null);
   const [quickBusyId, setQuickBusyId] = useState<string | null>(null);
   const [hasSearched, setHasSearched] = useState(false);
@@ -120,10 +133,12 @@ export const DiscoverView: React.FC<Props> = ({ downloads, onRefreshDownloads })
     }
     setSearching(true);
     setSearchErr("");
+    setSearchNotice("");
     setHasSearched(true);
     try {
       const res = await api.hubSearch(targetSrc, targetQ, 1);
       setResults(res.items);
+      if (res.notice) setSearchNotice(res.notice);
     } catch (e) {
       setSearchErr(e instanceof Error ? e.message : String(e));
       setResults([]);
@@ -204,7 +219,7 @@ export const DiscoverView: React.FC<Props> = ({ downloads, onRefreshDownloads })
           </p>
         </div>
 
-        {/* Source Switcher */}
+        {/* Source Switcher with crisp official SVG brand icons */}
         <div className="seg-pills" role="tablist" aria-label="模型下载源切换">
           {(["modelscope", "github", "huggingface"] as HubSource[]).map((src) => (
             <button
@@ -213,12 +228,28 @@ export const DiscoverView: React.FC<Props> = ({ downloads, onRefreshDownloads })
               role="tab"
               aria-selected={source === src}
               className={`seg-btn ${source === src ? "active" : ""}`}
+              style={{ display: "inline-flex", alignItems: "center", gap: 6 }}
               onClick={() => {
                 setSource(src);
                 if (query.trim()) doSearch(query, src);
               }}
             >
-              {src === "modelscope" ? "🇨🇳 ModelScope 魔搭" : src === "github" ? "🐙 GitHub" : "🤗 HuggingFace"}
+              {src === "modelscope" ? (
+                <>
+                  <IconModelScope size={15} />
+                  <span>ModelScope 魔搭</span>
+                </>
+              ) : src === "github" ? (
+                <>
+                  <IconGitHub size={15} />
+                  <span>GitHub</span>
+                </>
+              ) : (
+                <>
+                  <IconHuggingFace size={15} />
+                  <span>HuggingFace</span>
+                </>
+              )}
             </button>
           ))}
         </div>
@@ -294,6 +325,7 @@ export const DiscoverView: React.FC<Props> = ({ downloads, onRefreshDownloads })
           ))}
         </div>
         {searchErr && <div className="tag danger" style={{ alignSelf: "flex-start" }}>{searchErr}</div>}
+        {searchNotice && <div className="tag warn" style={{ alignSelf: "flex-start", height: "auto", padding: "6px 10px" }}>{searchNotice}</div>}
         {quickToast && (
           <div
             style={{
@@ -447,7 +479,21 @@ export const DiscoverView: React.FC<Props> = ({ downloads, onRefreshDownloads })
                         </div>
                       </div>
                     </div>
-                    <span className="tag cyan">{item.source === "modelscope" ? "魔搭" : item.source === "github" ? "GitHub" : "HF"}</span>
+                    <span className="tag cyan" style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                      {item.source === "modelscope" ? (
+                        <>
+                          <IconModelScope size={12} /> 魔搭
+                        </>
+                      ) : item.source === "github" ? (
+                        <>
+                          <IconGitHub size={12} /> GitHub
+                        </>
+                      ) : (
+                        <>
+                          <IconHuggingFace size={12} /> HF
+                        </>
+                      )}
+                    </span>
                   </div>
 
                   <p

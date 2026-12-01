@@ -30,7 +30,14 @@ from . import __version__
 from .calculator import estimate_hardware_performance
 from .config import ConfigStore
 from .downloads import DownloadManager, open_url_resilient
-from .engines.adapters import detect_all_engines, engine_display_name, get_performance_modes, preview_load_plan, resolve_edition
+from .engines.adapters import (
+    detect_all_engines,
+    engine_display_name,
+    estimate_mode_speeds,
+    get_performance_modes,
+    preview_load_plan,
+    resolve_edition,
+)
 from .finetune import LlamaFactoryManager
 from .hardware import get_hardware_snapshot
 from .hub import (
@@ -395,7 +402,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             "display_name": str(acc.get("display_name") or acc.get("username") or "Cosmic 用户"),
             "masked_identifier": _mask_identifier(raw_ident),
             "site": site,
-            "site_label": "🇨🇳 中国站 · 牛来API" if site == "cn" else "🌐 国际站 · cosmicapi.cn",
+            "site_label": "中国站 · 牛来API" if site == "cn" else "国际站 · cosmicapi.cn",
         }
 
     @app.middleware("http")
@@ -1230,11 +1237,134 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
     def api_runtime_eject():
         return supervisor.eject()
 
+    @app.get("/api/hardware/speed-matrix")
+    def api_hardware_speed_matrix(model_id: str = "", context_length: int = 32768):
+        """Hardware-aware speed estimation table tailored to THIS machine's detected GPU & RAM."""
+        hw = _hw()
+        items = scan_library(store.config.model_dirs, hw, downloads.list_tasks())
+        st = supervisor.status()
+        target = None
+        if model_id:
+            target = next((m for m in items if m["id"] == model_id), None)
+        if not target and st.get("model"):
+            target = st["model"]
+        if not target and items:
+            target = items[0]
+        if not target:
+            # Reference 35B MoE model so hardware page always shows concrete per-mode speed expectations
+            target = {
+                "id": "reference-qwen36-35b",
+                "name": "Qwen3.6-35B-A3B (参考 35B MoE · 20.2 GB)",
+                "size_gib": 20.22,
+                "is_moe": True,
+                "is_hybrid_ssm": True,
+                "block_count": 40,
+                "expert_count": 256,
+                "expert_used_count": 8,
+                "kv_heads": 2,
+                "max_context": 262144,
+            }
+        gpus = hw.get("gpus") or []
+        gpu_name = str(gpus[0].get("name") or "CPU") if gpus else "CPU"
+        modes = estimate_mode_speeds(target, hw, context_length=context_length)
+        return {
+            "gpu_name": gpu_name,
+            "gpu_count": len(gpus),
+            "total_vram_gib": hw.get("total_vram_gib") or 0.0,
+            "total_ram_gib": (hw.get("ram") or {}).get("total_gib") or 0.0,
+            "model_name": target.get("name") or "Reference 35B MoE",
+            "model_size_gib": target.get("size_gib") or 20.22,
+            "context_length": context_length,
+            "modes": modes,
+        }
+
+    @app.post("/api/runtime/benchmark")
+    async def api_runtime_benchmark():
+        """Run a fast real 48-token streaming benchmark against the currently loaded model on THIS GPU."""
+        st = supervisor.status()
+        if st["status"] != "ready" or not st.get("backend_url"):
+            raise HTTPException(status_code=400, detail="当前尚未加载模型，请先加载一个模型再运行本机实测测速。")
+        hw = _hw(force=True)
+        gpus = hw.get("gpus") or []
+        gpu_name = str(gpus[0].get("name") or "CPU") if gpus else "CPU"
+        url = f"{st['backend_url']}/v1/chat/completions"
+        payload = {
+            "model": st["served_model_id"],
+            "messages": [{"role": "user", "content": "请用简洁的中文列举 GPU 本地推理提速的 5 个关键技术点，每点不超过 15 字。"}],
+            "max_tokens": 64,
+            "temperature": 0.2,
+            "stream": True,
+        }
+        client = _get_local_http()
+        t0 = time.perf_counter()
+        first_t: float | None = None
+        toks = 0
+        reported_tps = 0.0
+        buf = b""
+        try:
+            async with client.stream("POST", url, json=payload) as r:
+                if r.status_code >= 400:
+                    err_body = (await r.aread()).decode("utf-8", errors="replace")[:300]
+                    raise HTTPException(status_code=502, detail=f"实测测速失败 (HTTP {r.status_code}): {err_body}")
+                async for chunk in r.aiter_bytes():
+                    if not chunk:
+                        continue
+                    buf += chunk
+                    while b"\n" in buf:
+                        line, buf = buf.split(b"\n", 1)
+                        line = line.strip()
+                        if not line.startswith(b"data:"):
+                            continue
+                        raw = line[5:].strip()
+                        if not raw or raw == b"[DONE]":
+                            continue
+                        try:
+                            ev = json.loads(raw.decode("utf-8", errors="replace"))
+                        except Exception:
+                            continue
+                        tim = ev.get("timings")
+                        if isinstance(tim, dict) and tim.get("predicted_per_second"):
+                            reported_tps = float(tim["predicted_per_second"])
+                        usage = ev.get("usage")
+                        if isinstance(usage, dict) and usage.get("completion_tokens"):
+                            toks = max(toks, int(usage["completion_tokens"]))
+                        choices = ev.get("choices") or []
+                        if choices and isinstance(choices[0], dict):
+                            delta = choices[0].get("delta") or {}
+                            if delta.get("content") or delta.get("reasoning_content"):
+                                if first_t is None:
+                                    first_t = time.perf_counter()
+                                toks += 1
+        except HTTPException:
+            raise
+        except Exception as e:
+            raise HTTPException(status_code=502, detail=f"实测测速连接异常: {e}")
+
+        t_end = time.perf_counter()
+        elapsed_s = max(0.05, t_end - t0)
+        gen_s = max(0.05, (t_end - first_t) if first_t else elapsed_s)
+        tps = round(reported_tps if reported_tps > 0 else (toks / gen_s), 1)
+        ttft_ms = round(((first_t - t0) * 1000.0) if first_t else (elapsed_s * 1000.0), 1)
+        return {
+            "ok": True,
+            "gpu_name": gpu_name,
+            "model": st["served_model_id"],
+            "engine_id": st["engine_id"],
+            "engine_label": st.get("engine_label") or engine_display_name(st["engine_id"]),
+            "context_length": st.get("context_length") or 32768,
+            "tps": tps,
+            "ttft_ms": ttft_ms,
+            "completion_tokens": toks,
+            "elapsed_s": round(elapsed_s, 2),
+            "measured_at": time.time(),
+        }
+
     # ---------------- Triple Hub: ModelScope + GitHub + HuggingFace ----------------
 
     _AVATAR_ALLOWED_SUFFIXES = (
         "modelscope.cn",
         "alicdn.com",
+        "aliyuncs.com",
         "githubusercontent.com",
         "github.com",
         "huggingface.co",
@@ -1255,18 +1385,20 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
         if not any(host == suf or host.endswith("." + suf) for suf in _AVATAR_ALLOWED_SUFFIXES):
             raise HTTPException(status_code=403, detail="Avatar host not allowed")
 
+        # Try corrected resources.modelscope.cn FIRST (ModelScope API sometimes emits typo 'resouces.')
+        if "resouces.modelscope.cn" in clean:
+            candidates = [clean.replace("resouces.modelscope.cn", "resources.modelscope.cn"), clean]
+        else:
+            candidates = [clean]
+
         cache_dir = store.data_dir / "cache" / "avatars"
         cache_dir.mkdir(parents=True, exist_ok=True)
-        h = hashlib.sha256(clean.encode("utf-8")).hexdigest()[:24]
+        h = hashlib.sha256(candidates[0].encode("utf-8")).hexdigest()[:24]
         bin_p = cache_dir / f"{h}.bin"
         meta_p = cache_dir / f"{h}.ct"
         if bin_p.is_file() and (time.time() - bin_p.stat().st_mtime) < 7 * 86400:
             ct = meta_p.read_text(encoding="utf-8").strip() if meta_p.is_file() else "image/png"
             return Response(content=bin_p.read_bytes(), media_type=ct, headers={"Cache-Control": "public, max-age=86400"})
-
-        candidates = [clean]
-        if "resouces.modelscope.cn" in clean:
-            candidates.append(clean.replace("resouces.modelscope.cn", "resources.modelscope.cn"))
 
         def _sniff_image_ct(buf: bytes, declared: str) -> str | None:
             if buf.startswith(b"\x89PNG\r\n\x1a\n"):
@@ -1290,8 +1422,9 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
                 req = urllib.request.Request(
                     cand,
                     headers={
-                        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) CosmicVLLM/2.5.0",
+                        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) CosmicVLLM/2.6.0",
                         "Accept": "image/avif,image/webp,image/png,image/jpeg,image/svg+xml,*/*",
+                        "Referer": "https://modelscope.cn/",
                     },
                 )
                 with open_url_resilient(req, timeout=8) as resp:
@@ -1607,28 +1740,58 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             first_t = None
             status_code = upstream_resp.status_code
             tok_count = 0
+            reported_tps = 0.0
             err_text = ""
+            sse_buf = b""
+            aiter = upstream_resp.aiter_bytes().__aiter__()
+            # CRITICAL: Use non-cancelling asyncio.wait() instead of asyncio.wait_for()!
+            # asyncio.wait_for() cancels __anext__() on timeout, permanently closing the httpx stream
+            # during long >12s prompt prefills and causing "Stream ended before completion".
+            next_task: asyncio.Task[bytes] | None = asyncio.ensure_future(aiter.__anext__())
             try:
-                aiter = upstream_resp.aiter_bytes().__aiter__()
-                while True:
-                    try:
-                        chunk = await asyncio.wait_for(aiter.__anext__(), timeout=12.0)
-                    except asyncio.TimeoutError:
-                        # Emit standard SSE comment keepalive during heavy prompt prefill or deep thinking
+                while next_task is not None:
+                    done, _ = await asyncio.wait({next_task}, timeout=12.0)
+                    if not done:
+                        # Emit standard SSE comment keepalive without cancelling upstream prefill!
                         yield b": keepalive\n\n"
                         continue
+                    try:
+                        chunk = next_task.result()
                     except StopAsyncIteration:
+                        next_task = None
                         break
+                    next_task = asyncio.ensure_future(aiter.__anext__())
                     if not chunk:
                         continue
-                    if first_t is None:
-                        first_t = time.perf_counter()
-                        _task_tick(task_id, tokens_delta=0, first_token=True)
-                    # Estimate streamed tokens from SSE data lines (1 data: chunk ≈ 1 token in llama.cpp/vLLM)
-                    n_events = chunk.count(b"\ndata: {") + (1 if chunk.startswith(b"data: {") else 0)
-                    if n_events > 0:
-                        tok_count += n_events
-                        _task_tick(task_id, tokens_delta=n_events)
+                    # Accurately track TTFT, completion tokens, and llama.cpp timings without altering wire bytes
+                    sse_buf += chunk
+                    while b"\n" in sse_buf:
+                        line, sse_buf = sse_buf.split(b"\n", 1)
+                        sline = line.strip()
+                        if not sline.startswith(b"data:"):
+                            continue
+                        raw = sline[5:].strip()
+                        if not raw or raw == b"[DONE]":
+                            continue
+                        try:
+                            ev = json.loads(raw.decode("utf-8", errors="replace"))
+                        except Exception:
+                            continue
+                        tim = ev.get("timings")
+                        if isinstance(tim, dict) and tim.get("predicted_per_second"):
+                            reported_tps = float(tim["predicted_per_second"])
+                        usage = ev.get("usage")
+                        if isinstance(usage, dict) and usage.get("completion_tokens"):
+                            tok_count = max(tok_count, int(usage["completion_tokens"]))
+                        choices = ev.get("choices") or []
+                        if choices and isinstance(choices[0], dict):
+                            delta = choices[0].get("delta") or {}
+                            if delta.get("content") or delta.get("reasoning_content") or delta.get("tool_calls"):
+                                if first_t is None:
+                                    first_t = time.perf_counter()
+                                    _task_tick(task_id, tokens_delta=0, first_token=True)
+                                tok_count += 1
+                                _task_tick(task_id, tokens_delta=1)
                     yield chunk
             except asyncio.CancelledError:
                 status_code = 499
@@ -1643,13 +1806,19 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
                 )
                 yield f"data: {err_payload}\n\ndata: [DONE]\n\n".encode("utf-8")
             finally:
+                if next_task is not None and not next_task.done():
+                    next_task.cancel()
+                    try:
+                        await next_task
+                    except (asyncio.CancelledError, StopAsyncIteration, Exception):
+                        pass
                 try:
                     await upstream_resp.aclose()
                 except Exception:
                     pass
                 dt_ms = round((time.perf_counter() - t0) * 1000, 1)
                 ttft_ms = round((first_t - t0) * 1000, 1) if first_t else None
-                _task_finish(task_id, status_code, dt_ms, ttft_ms=ttft_ms, tokens=tok_count, error=err_text)
+                _task_finish(task_id, status_code, dt_ms, ttft_ms=ttft_ms, tokens=tok_count, tps=reported_tps, error=err_text)
 
         return StreamingResponse(
             event_stream(),

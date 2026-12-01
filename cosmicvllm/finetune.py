@@ -320,8 +320,18 @@ class LlamaFactoryManager:
         env["GRADIO_SERVER_PORT"] = str(self._port)
         env["USE_MODELSCOPE_HUB"] = "1"
         env["GRADIO_ANALYTICS_ENABLED"] = "False"
+        env["GRADIO_LAUNCH_BROWSER"] = "False"
+        env["NO_BROWSER"] = "1"
 
-        cmd = [py, "-m", "llamafactory.cli", "webui"]
+        # Suppress Gradio's default webbrowser.open() popup so WebUI renders cleanly embedded inside CosmicVLLM
+        launcher = (
+            "import sys, webbrowser; "
+            "webbrowser.open = webbrowser.open_new = webbrowser.open_new_tab = (lambda *a, **k: False); "
+            "from llamafactory.cli import main; "
+            "sys.argv = ['llamafactory-cli', 'webui']; "
+            "main()"
+        )
+        cmd = [py, "-c", launcher]
         popen_kwargs: dict[str, Any] = {
             "cwd": str(self.work_dir),
             "env": env,

@@ -122,6 +122,46 @@ export interface EngineCustomConfig {
   extra_args?: string;
 }
 
+export interface ModeSpeedEstimate {
+  engine_id: string;
+  engine_label: string;
+  estimated_tps_low?: number;
+  estimated_tps_high?: number;
+  estimated_tps_mid: number;
+  estimated_tps_range: string;
+  speed_note: string;
+  vram_est_gib: number;
+  ram_est_gib: number;
+  n_cpu_moe?: number | null;
+  kv_type?: string;
+  offload_mode: string;
+}
+
+export interface HardwareSpeedMatrix {
+  gpu_name: string;
+  gpu_count: number;
+  total_vram_gib: number;
+  total_ram_gib: number;
+  model_name: string;
+  model_size_gib: number;
+  context_length: number;
+  modes: Record<string, ModeSpeedEstimate>;
+}
+
+export interface BenchmarkResult {
+  ok: boolean;
+  gpu_name: string;
+  model: string;
+  engine_id: string;
+  engine_label: string;
+  context_length: number;
+  tps: number;
+  ttft_ms: number;
+  completion_tokens: number;
+  elapsed_s: number;
+  measured_at: number;
+}
+
 export interface LoadPlanPreview {
   engine_id: string;
   engine_label?: string;
@@ -141,6 +181,17 @@ export interface LoadPlanPreview {
   parallel_slots: number;
   threads: number;
   context_length: number;
+  is_max_context?: boolean;
+  native_max_context?: number;
+  context_label?: string;
+  gpu_name?: string;
+  estimated_tps_low?: number;
+  estimated_tps_high?: number;
+  estimated_tps_mid?: number;
+  estimated_tps_range?: string;
+  speed_note?: string;
+  gpu_bandwidth_gbs?: number;
+  mode_estimates?: Record<string, ModeSpeedEstimate>;
   vram_est_gib: number;
   ram_est_gib: number;
   usable_vram_gib: number;

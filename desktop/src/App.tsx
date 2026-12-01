@@ -326,7 +326,7 @@ export const App: React.FC = () => {
           type="button"
           className="rail-logo"
           onClick={() => setTab("chat")}
-          title={`CosmicVLLM v2.5.0 · ${edition === "linux" ? "Linux 独立版" : "Windows 独立版"}`}
+          title={`CosmicVLLM v2.6.0 · ${edition === "linux" ? "Linux 独立版" : "Windows 独立版"}`}
           style={{
             padding: 0,
             width: 44,
@@ -397,7 +397,7 @@ export const App: React.FC = () => {
               <CosmicLogo size={17} />
               CosmicVLLM
             </span>
-            <span className="brand-version">v2.5.0</span>
+            <span className="brand-version">v2.6.0</span>
             <span className="tag" style={{ height: 24, fontSize: 11 }}>
               {edition === "linux" ? "Linux" : "Windows"}
             </span>
@@ -567,6 +567,7 @@ export const App: React.FC = () => {
                 hardware={hardware}
                 engines={engines}
                 plugins={plugins}
+                runtime={runtime}
                 edition={edition}
                 onRefresh={() => {
                   refreshStatic();

@@ -119,18 +119,31 @@ export const LoadModelModal: React.FC<Props> = ({
     return order.map((id) => byId.get(id)).filter((e): e is EngineInfo => Boolean(e));
   }, [engines, edition]);
 
+  const fmtCtx = (tokens: number): string => {
+    if (tokens >= 1_000_000) {
+      const m = tokens / 1_048_576;
+      return `${Number(m.toFixed(1))}M`;
+    }
+    return `${Math.max(1, Math.round(tokens / 1024))}K`;
+  };
+
   const contextPresets = useMemo(() => {
     const maxNative = selectedModel?.max_context || 65536;
-    const base = [
+    const candidates = [
       { value: 16384, label: "16K", note: "轻量极速" },
       { value: 32768, label: "32K", note: "推荐均衡" },
       { value: 65536, label: "64K", note: "Cosmic Bot 推荐" },
       { value: 131072, label: "128K", note: "超长文档" },
-    ].filter((p) => p.value <= maxNative);
-    if (maxNative >= 262144) {
-      base.push({ value: 262144, label: "256K", note: "原生满血" });
-    }
-    return base.length ? base : [{ value: 16384, label: "16K", note: "默认" }];
+      { value: 262144, label: "256K", note: "长记忆窗口" },
+      { value: 524288, label: "512K", note: "超大上下文" },
+    ].filter((p) => p.value < maxNative);
+    // Final option is ALWAYS dynamic "拉满上下文" matching this model's exact native max (256K / 1M / 10M...)
+    candidates.push({
+      value: 0,
+      label: "拉满上下文",
+      note: `原生上限 ${fmtCtx(maxNative)}`,
+    });
+    return candidates;
   }, [selectedModel?.max_context]);
 
   useEffect(() => {
@@ -551,6 +564,7 @@ export const LoadModelModal: React.FC<Props> = ({
                     const active = selectedEngine === eng.id;
                     const meta = ENGINE_META[eng.id] || { badge: "", desc: eng.role, autoLabel: "", mode: "balanced" };
                     const disabled = !eng.available;
+                    const est = plan?.mode_estimates?.[eng.id];
                     return (
                       <button
                         key={eng.id}
@@ -565,12 +579,12 @@ export const LoadModelModal: React.FC<Props> = ({
                           opacity: disabled ? 0.5 : 1,
                           borderColor: active ? "var(--cyan-500)" : undefined,
                           background: active ? "rgba(14,165,233,0.10)" : undefined,
-                          boxShadow: active ? "0 0 0 2px rgba(14,165,233,0.22)" : undefined,
+                          boxShadow: active ? "0 0 0 1px rgba(14,165,233,0.35)" : undefined,
                           transition: "all 0.16s ease",
                         }}
                       >
                         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
-                          <span style={{ fontWeight: 800, fontSize: 13.5, color: "var(--ink)" }}>{eng.name}</span>
+                          <span style={{ fontWeight: 750, fontSize: 13.5, color: "var(--ink)" }}>{eng.name}</span>
                           <span className={`tag ${disabled ? "warn" : active ? "cyan" : COSMIC_AUTO_ENGINES.has(eng.id) ? "ok" : ""}`} style={{ height: 20, fontSize: 10.5 }}>
                             {disabled ? "需先部署" : meta.badge}
                           </span>
@@ -578,6 +592,35 @@ export const LoadModelModal: React.FC<Props> = ({
                         <div style={{ fontSize: 11.5, color: "var(--ink-secondary)", marginTop: 4, lineHeight: 1.45 }}>
                           {meta.desc}
                         </div>
+                        {est && (
+                          <div
+                            style={{
+                              marginTop: 7,
+                              paddingTop: 6,
+                              borderTop: "1px solid var(--line)",
+                              display: "flex",
+                              flexDirection: "column",
+                              gap: 2,
+                            }}
+                          >
+                            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
+                              <span style={{ fontSize: 11, color: "var(--ink-muted)" }}>本机预估速度</span>
+                              <span
+                                style={{
+                                  fontFamily: "var(--font-mono)",
+                                  fontSize: 12,
+                                  fontWeight: 750,
+                                  color: COSMIC_AUTO_ENGINES.has(eng.id) ? "var(--ok)" : "var(--ink-secondary)",
+                                }}
+                              >
+                                {est.estimated_tps_range}
+                              </span>
+                            </div>
+                            <div style={{ fontSize: 10.5, color: "var(--ink-muted)", lineHeight: 1.35 }}>
+                              {est.speed_note}
+                            </div>
+                          </div>
+                        )}
                       </button>
                     );
                   })}
@@ -646,6 +689,11 @@ export const LoadModelModal: React.FC<Props> = ({
                   </div>
                   {plan && (
                     <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                      {plan.estimated_tps_range && (
+                        <span className="tag ok" style={{ fontFamily: "var(--font-mono)", fontWeight: 700 }}>
+                          本机预估 {plan.estimated_tps_range}
+                        </span>
+                      )}
                       <span className="tag cyan">
                         预计显存 {plan.vram_est_gib.toFixed(1)} / {plan.total_vram_gib.toFixed(0)} GB
                       </span>

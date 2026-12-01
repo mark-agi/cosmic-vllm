@@ -441,7 +441,9 @@ def plan_auto_offload(
     vram_for_weights = max(0.0, usable_vram - overhead_gib)
 
     logical_cpus = int(cpu_threads or os.cpu_count() or 8)
-    phys_threads = int(cfg_ov.get("threads") or max(4, min(16, logical_cpus // 2)))
+    # Give MoE CPU-offload more physical/SMT threads (up to 12 on 16-thread CPUs) while reserving 4 threads for UI/OS
+    auto_threads = max(4, min(16, logical_cpus - 4)) if logical_cpus >= 10 else max(4, logical_cpus // 2)
+    phys_threads = int(cfg_ov.get("threads") or auto_threads)
 
     n_gpu_layers = 99
     n_cpu_moe: int | None = None
@@ -551,6 +553,210 @@ def plan_auto_offload(
     }
 
 
+def _resolve_effective_ctx(model: dict[str, Any], requested_ctx: int | None, fallback_ctx: int = 32768) -> tuple[int, bool]:
+    """Resolve context_length; 0 or negative means '拉满上下文' (model native max context)."""
+    native_max = int(model.get("max_context") or 0)
+    if native_max < 2048:
+        mpath = str(model.get("path") or "")
+        if mpath and mpath.lower().endswith(".gguf") and os.path.isfile(mpath):
+            native_max = int(read_gguf_metadata(mpath).get("native_context_length") or 0)
+    if native_max < 2048:
+        native_max = 65536
+    if requested_ctx is not None and int(requested_ctx) <= 0:
+        return native_max, True
+    if requested_ctx is not None and int(requested_ctx) >= 2048:
+        val = int(requested_ctx)
+        return val, (val >= native_max)
+    return max(2048, int(fallback_ctx or 32768)), False
+
+
+def _fmt_ctx_label(ctx: int) -> str:
+    if ctx >= 1_000_000:
+        m = ctx / 1_048_576.0
+        return f"{m:.1f}M".replace(".0M", "M")
+    return f"{max(1, round(ctx / 1024))}K"
+
+
+def estimate_gpu_bandwidth_gbs(gpu_name: str, gpu_count: int = 1) -> float:
+    """Lookup real memory bandwidth (GB/s) for mainstream NVIDIA/AMD GPUs."""
+    low = (gpu_name or "").lower()
+    table = [
+        ("b200", 8000.0), ("h200", 4800.0), ("h100", 3350.0), ("a100", 2039.0),
+        ("rtx 5090", 1792.0), ("5090", 1792.0), ("rtx pro 6000", 1792.0),
+        ("rtx 4090", 1008.0), ("4090", 1008.0),
+        ("rtx 5080", 960.0), ("5080", 960.0),
+        ("rtx 3090", 936.0), ("3090", 936.0),
+        ("rtx 5070 ti", 896.0), ("5070 ti", 896.0),
+        ("l40", 864.0), ("a6000", 768.0), ("rtx 6000 ada", 960.0),
+        ("rtx 3080", 760.0), ("3080", 760.0),
+        ("rtx 4080", 717.0), ("4080", 717.0),
+        ("rtx 5070", 672.0), ("5070", 672.0),
+        ("rtx 4070 ti super", 672.0), ("4070 ti super", 672.0),
+        ("rtx 4070", 504.0), ("4070", 504.0),
+        ("rtx 3070", 448.0), ("3070", 448.0),
+        ("rtx 5060", 448.0), ("5060", 448.0),
+        ("rtx 3060", 360.0), ("3060", 360.0),
+        ("rtx 4060", 272.0), ("4060", 272.0),
+        ("t4", 320.0), ("l4", 300.0), ("a10", 600.0), ("v100", 900.0),
+    ]
+    bw = 420.0
+    for key, val in table:
+        if key in low:
+            bw = val
+            break
+    # Multi-GPU tensor/layer parallelism scales sub-linearly (~1.72x per extra card)
+    if gpu_count > 1:
+        bw = bw * (1.0 + 0.72 * (gpu_count - 1))
+    return bw
+
+
+def estimate_plan_speed(
+    model: dict[str, Any],
+    plan: dict[str, Any],
+    gpu_name: str = "",
+    gpu_count: int = 1,
+    total_ram_gib: float = 0.0,
+) -> dict[str, Any]:
+    """Calibrated speed estimate (tok/s) for a specific offload plan on the detected GPU/RAM."""
+    size_gib = max(0.5, float(model.get("size_gib") or 4.0))
+    is_moe = bool(plan.get("is_moe"))
+    block_count = max(1, int(plan.get("block_count") or 40))
+    expert_count = int(plan.get("expert_count") or 0)
+    expert_used = int(model.get("expert_used_count") or (8 if expert_count >= 64 else 2))
+
+    # Active weights read per generated token (GiB) — calibrated to real Qwen3.6-35B-A3B MXFP4/Q4 measurements
+    if is_moe:
+        moe_active_frac = max(0.065, min(0.22, (expert_used / max(1, expert_count)) * 1.45 + 0.045)) if expert_count > 1 else 0.09
+        active_gib = max(0.55, size_gib * moe_active_frac)
+    else:
+        active_gib = size_gib
+
+    tot_vram = float(plan.get("total_vram_gib") or 0.0)
+    gpu_bw = estimate_gpu_bandwidth_gbs(gpu_name, max(1, gpu_count)) if tot_vram > 0.5 else 0.0
+    # Dual-channel DDR5 (~50 GB/s effective MoE matvec) vs DDR4 (~36 GB/s) calibrated to RTX 5080 / RTX 3080 runs
+    cpu_bw = 48.0 if ("50" in (gpu_name or "") or "40" in (gpu_name or "") or total_ram_gib >= 24) else 36.0
+    if plan.get("engine_id") == "cosmic_universe":
+        cpu_bw *= 1.35
+
+    offload_mode = str(plan.get("offload_mode") or "full_gpu")
+    if offload_mode == "full_gpu" and gpu_bw > 0:
+        t_ms = (active_gib / gpu_bw) * 1000.0 * 1.95
+        note = f"全权重驻留显存 · 跑满 {gpu_name or 'GPU'} 带宽"
+    elif offload_mode == "moe_tiered" and gpu_bw > 0:
+        ncmoe = int(plan.get("n_cpu_moe") or 0)
+        cpu_frac = min(1.0, max(0.0, ncmoe / block_count)) * 0.85
+        gpu_frac = 1.0 - cpu_frac
+        t_ms = (active_gib * gpu_frac / gpu_bw) * 1000.0 * 2.0 + (active_gib * cpu_frac / cpu_bw) * 1000.0 * 1.15
+        note = f"{block_count - ncmoe}/{block_count} 层专家锁显存 · 仅 {ncmoe} 层走内存"
+    elif offload_mode == "moe_all_cpu" and gpu_bw > 0:
+        t_ms = (active_gib * 0.16 / gpu_bw) * 1000.0 * 2.0 + (active_gib * 0.84 / cpu_bw) * 1000.0 * 1.12
+        note = "全 Attention/KV 锁显存 · 路由专家全走大内存越级"
+    elif offload_mode == "dense_split" and gpu_bw > 0:
+        ngl = int(plan.get("n_gpu_layers") or 0)
+        gpu_frac = min(1.0, max(0.0, ngl / block_count))
+        cpu_frac = 1.0 - gpu_frac
+        t_ms = (active_gib * gpu_frac / gpu_bw) * 1000.0 * 2.0 + (active_gib * cpu_frac / (cpu_bw * 0.82)) * 1000.0 * 1.25
+        note = f"稠密分层 {ngl}/{block_count} 层在显卡 · 其余层走内存"
+    else:
+        t_ms = (active_gib / max(18.0, cpu_bw * 0.78)) * 1000.0 * 1.3
+        note = "纯 CPU 内存推理"
+
+    # Standard engine without Cosmic auto-offload on an overflowing model suffers shared-memory / full-layer spill
+    if plan.get("engine_id") == "standard" and tot_vram > 0.5 and size_gib > max(0.5, float(plan.get("free_vram_gib") or tot_vram) - 1.2):
+        # Naive default spills full layers or hits Windows Shared GPU Memory (~2.5-3.5x slower)
+        t_ms *= 2.45
+        note = "传统默认无精细 MoE 分层 · 超显存易溢至共享显存掉速"
+
+    mid = max(1.5, min(280.0, 1000.0 / max(2.5, t_ms)))
+    lo = max(1.0, round(mid * 0.84, 1))
+    hi = max(lo + 1.0, round(mid * 1.16, 1))
+    range_str = f"~{int(round(lo))}–{int(round(hi))} tok/s" if mid >= 10 else f"~{lo:.1f}–{hi:.1f} tok/s"
+    return {
+        "estimated_tps_low": lo,
+        "estimated_tps_high": hi,
+        "estimated_tps_mid": round(mid, 1),
+        "estimated_tps_range": range_str,
+        "speed_note": note,
+        "gpu_bandwidth_gbs": round(gpu_bw, 0),
+    }
+
+
+def estimate_mode_speeds(
+    model: dict[str, Any],
+    hw: dict[str, Any],
+    context_length: int | None = None,
+    edition: str | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Compute side-by-side hardware-aware speed estimates for all modes on THIS machine."""
+    ed = resolve_edition(edition)
+    gpus = hw.get("gpus") or []
+    gpu_name = str(gpus[0].get("name") or "") if gpus else ""
+    gpu_count = len(gpus)
+    free_vram_gib = sum(float(g.get("vram_free_mib") or 0.0) for g in gpus) / 1024.0
+    total_vram_gib = float(hw.get("total_vram_gib") or 0.0)
+    ram = hw.get("ram") or {}
+    free_ram_gib = float(ram.get("available_gib") or 0.0)
+    total_ram_gib = float(ram.get("total_gib") or 0.0)
+    cpu_threads = int(hw.get("cpu_threads") or os.cpu_count() or 8)
+    ctx, _is_max = _resolve_effective_ctx(model, context_length, 32768)
+
+    order = ["cosmic_turbo", "cosmic_compress", "cosmic_universe", "standard", "vllm"] if ed == "linux" else ["cosmic_turbo", "cosmic_compress", "standard", "vllm"]
+    out: dict[str, dict[str, Any]] = {}
+    for eid in order:
+        if eid == "vllm":
+            v_ok = total_vram_gib > 0.5 and float(model.get("size_gib") or 0.0) <= total_vram_gib * 0.90
+            base_plan = plan_auto_offload(
+                model=model, engine_id="cosmic_turbo", ctx=ctx, kv_request="auto",
+                total_vram_gib=total_vram_gib, free_vram_gib=free_vram_gib,
+                free_ram_gib=free_ram_gib, total_ram_gib=total_ram_gib, cpu_threads=cpu_threads,
+            )
+            sp = estimate_plan_speed(model, base_plan, gpu_name=gpu_name, gpu_count=gpu_count, total_ram_gib=total_ram_gib)
+            if not v_ok:
+                out[eid] = {
+                    "engine_id": eid,
+                    "engine_label": engine_display_name(eid),
+                    "estimated_tps_range": "需 Safetensors 且装入显存",
+                    "estimated_tps_mid": 0.0,
+                    "speed_note": "vLLM 适合多并发且模型完全装入显存（不支持 GGUF 内存分层）",
+                    "vram_est_gib": base_plan["vram_est_gib"],
+                    "ram_est_gib": 1.0,
+                    "offload_mode": "vram_only",
+                }
+            else:
+                out[eid] = {
+                    "engine_id": eid,
+                    "engine_label": engine_display_name(eid),
+                    "estimated_tps_range": sp["estimated_tps_range"],
+                    "estimated_tps_mid": sp["estimated_tps_mid"],
+                    "speed_note": "PagedAttention 高并发吞吐（需 Safetensors 权重）",
+                    "vram_est_gib": base_plan["vram_est_gib"],
+                    "ram_est_gib": 1.0,
+                    "offload_mode": "full_gpu",
+                }
+            continue
+        p = plan_auto_offload(
+            model=model, engine_id=eid, ctx=ctx, kv_request="auto",
+            total_vram_gib=total_vram_gib, free_vram_gib=free_vram_gib,
+            free_ram_gib=free_ram_gib, total_ram_gib=total_ram_gib, cpu_threads=cpu_threads,
+        )
+        sp = estimate_plan_speed(model, p, gpu_name=gpu_name, gpu_count=gpu_count, total_ram_gib=total_ram_gib)
+        out[eid] = {
+            "engine_id": eid,
+            "engine_label": engine_display_name(eid),
+            "estimated_tps_low": sp["estimated_tps_low"],
+            "estimated_tps_high": sp["estimated_tps_high"],
+            "estimated_tps_mid": sp["estimated_tps_mid"],
+            "estimated_tps_range": sp["estimated_tps_range"],
+            "speed_note": sp["speed_note"],
+            "vram_est_gib": p["vram_est_gib"],
+            "ram_est_gib": p["ram_est_gib"],
+            "n_cpu_moe": p.get("n_cpu_moe"),
+            "kv_type": p.get("kv_type"),
+            "offload_mode": p.get("offload_mode"),
+        }
+    return out
+
+
 def preview_load_plan(
     model: dict[str, Any],
     cfg: CosmicConfig,
@@ -565,8 +771,11 @@ def preview_load_plan(
         engine_id = pick_engine_for_model(model, mode, engine_override, cfg)
     except Exception:
         engine_id = to_public_engine_id(engine_override) or "cosmic_turbo"
-    ctx = int(context_length or (engine_config or {}).get("ctx_size") or cfg.context_length or 32768)
+    req_ctx = context_length if context_length is not None else (engine_config or {}).get("ctx_size")
+    ctx, is_max_ctx = _resolve_effective_ctx(model, req_ctx, cfg.context_length or 32768)
     gpus = hw.get("gpus") or []
+    gpu_name = str(gpus[0].get("name") or "") if gpus else ""
+    gpu_count = len(gpus)
     free_vram_gib = sum(float(g.get("vram_free_mib") or 0.0) for g in gpus) / 1024.0
     total_vram_gib = float(hw.get("total_vram_gib") or 0.0)
     ram = hw.get("ram") or {}
@@ -585,8 +794,15 @@ def preview_load_plan(
         cpu_threads=cpu_threads,
         engine_config=engine_config,
     )
+    sp = estimate_plan_speed(model, plan, gpu_name=gpu_name, gpu_count=gpu_count, total_ram_gib=total_ram_gib)
+    plan.update(sp)
+    plan["is_max_context"] = is_max_ctx
+    plan["native_max_context"] = int(model.get("max_context") or ctx)
+    plan["context_label"] = _fmt_ctx_label(ctx)
+    plan["gpu_name"] = gpu_name or "CPU"
     plan["engine_label"] = engine_display_name(engine_id)
     plan["supports_custom_config"] = engine_id in ("standard", "vllm")
+    plan["mode_estimates"] = estimate_mode_speeds(model, hw, ctx)
     return plan
 
 
@@ -620,7 +836,8 @@ def _build_native_llama_cmd(
             env["LD_LIBRARY_PATH"] = f"{lc_dir}:{cur_ld}" if cur_ld else lc_dir
 
     cfg_ov = (engine_config or {}) if engine_id == "standard" else {}
-    effective_ctx = int(cfg_ov.get("ctx_size") or ctx or 32768)
+    req_ctx = cfg_ov.get("ctx_size") if cfg_ov.get("ctx_size") is not None else ctx
+    effective_ctx, _is_max = _resolve_effective_ctx(model, req_ctx, 32768)
 
     plan = plan_auto_offload(
         model=model,
@@ -732,7 +949,8 @@ def resolve_launch_spec(
     engine_id = pick_engine_for_model(model, mode, engine_override, cfg)
     bins = cfg.resolved_binaries()
     cfg_ov = engine_config or {}
-    ctx = int(context_length or cfg_ov.get("ctx_size") or cfg.context_length or 32768)
+    req_ctx = context_length if context_length is not None else cfg_ov.get("ctx_size")
+    ctx, _is_max = _resolve_effective_ctx(model, req_ctx, cfg.context_length or 32768)
     kv = (kv_cache or ("auto" if engine_id == "cosmic_turbo" else (cfg.turboquant_preset or "q4_0"))).lower()
     use_spec = cfg.speculative_enabled if speculative is None else bool(speculative)
 

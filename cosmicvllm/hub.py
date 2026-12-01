@@ -9,14 +9,58 @@ from typing import Any
 from .downloads import open_url_resilient
 from .hardware import evaluate_model_fit
 
-USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) CosmicVLLM/2.5.0"
+USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) CosmicVLLM/2.6.0"
+
+# Official verified organization/model avatars hosted on ModelScope's fast global/China CDN
+OFFICIAL_ORG_AVATARS: dict[str, str] = {
+    "qwen": "https://resources.modelscope.cn/avatar/4c40e6ce-1348-43b5-a3bc-6bafec6ac805.jpg",
+    "unsloth": "https://resources.modelscope.cn/avatar/52617bf2-ca8c-4689-b108-b4a23082f47b.png",
+    "deepseek": "https://resources.modelscope.cn/avatar/6c8d6d52-b760-4538-9b32-35dd5ebecc68.jpg",
+    "deepseek-ai": "https://resources.modelscope.cn/avatar/6c8d6d52-b760-4538-9b32-35dd5ebecc68.jpg",
+    "llama": "https://resources.modelscope.cn/avatar/d3bb09d9-d4d3-460d-9b61-6eb17a708f8c.jpeg",
+    "meta-llama": "https://resources.modelscope.cn/avatar/d3bb09d9-d4d3-460d-9b61-6eb17a708f8c.jpeg",
+    "llm-research": "https://resources.modelscope.cn/avatar/d3bb09d9-d4d3-460d-9b61-6eb17a708f8c.jpeg",
+    "gemma": "https://resources.modelscope.cn/avatar/e682ca77-d857-4525-bc8a-96082de03458.png",
+    "google": "https://resources.modelscope.cn/avatar/e682ca77-d857-4525-bc8a-96082de03458.png",
+    "glm": "https://resources.modelscope.cn/avatar/0087d595-e6b3-4a6e-bc23-12d62209f0df.webp",
+    "zhipuai": "https://resources.modelscope.cn/avatar/0087d595-e6b3-4a6e-bc23-12d62209f0df.webp",
+    "zai-org": "https://resources.modelscope.cn/avatar/0087d595-e6b3-4a6e-bc23-12d62209f0df.webp",
+    "minimax": "https://resources.modelscope.cn/avatar/ce66f246-537f-4582-86c6-aea46b80b709.jpeg",
+    "mistral": "https://resources.modelscope.cn/avatar/64802a69-9e0f-4731-894e-0b445102941f.png",
+    "mistralai": "https://resources.modelscope.cn/avatar/64802a69-9e0f-4731-894e-0b445102941f.png",
+    "kimi": "https://resources.modelscope.cn/avatar/d2c4393f-4423-4636-8aa7-770ccd035d7d.png",
+    "moonshotai": "https://resources.modelscope.cn/avatar/d2c4393f-4423-4636-8aa7-770ccd035d7d.png",
+    "stepfun": "https://resources.modelscope.cn/avatar/5c948a2f-8e61-49e1-99c0-6615104149d3.png",
+    "stepfun-ai": "https://resources.modelscope.cn/avatar/5c948a2f-8e61-49e1-99c0-6615104149d3.png",
+}
 
 
 def _normalize_avatar_url(raw: str | None) -> str:
     url = str(raw or "").strip()
     if not url or not url.startswith(("http://", "https://")):
         return ""
+    if "resouces.modelscope.cn" in url:
+        url = url.replace("resouces.modelscope.cn", "resources.modelscope.cn")
     return url
+
+
+def resolve_official_avatar(repo_or_name: str, vendor: str = "", raw_avatar: str | None = None) -> str:
+    """Return a clean official avatar URL: prefer live API avatar, then official model-vendor/org map."""
+    clean = _normalize_avatar_url(raw_avatar)
+    if clean:
+        return clean
+    low = (repo_or_name or "").lower()
+    v = (vendor or "").lower()
+    # Prefer the underlying model creator's official emblem (e.g. Qwen for unsloth/Qwen3.6)
+    if v in OFFICIAL_ORG_AVATARS:
+        return OFFICIAL_ORG_AVATARS[v]
+    owner = low.split("/", 1)[0].strip() if "/" in low else ""
+    if owner in OFFICIAL_ORG_AVATARS:
+        return OFFICIAL_ORG_AVATARS[owner]
+    for key in ("qwen", "deepseek", "llama", "gemma", "glm", "minimax", "mistral", "kimi", "stepfun", "unsloth"):
+        if key in low:
+            return OFFICIAL_ORG_AVATARS[key]
+    return ""
 QUANT_RE = re.compile(
     r"(UD-?(?:IQ|Q)[0-9]_[A-Z0-9_]+|IQ[0-9]_[A-Z0-9_]+|Q[0-9]_[A-Z0-9_]+|MXFP4(?:_MOE)?|NVFP4|FP8|BF16|FP16|F16)",
     re.IGNORECASE,
@@ -200,6 +244,7 @@ def get_featured_models(hw: dict[str, Any]) -> list[dict[str, Any]]:
         },
     ]
     for p in picks:
+        p["avatar_url"] = resolve_official_avatar(p["id"], p.get("vendor", ""), p.get("avatar_url"))
         p["fit"] = evaluate_model_fit(p["size_bytes"], p["is_moe"], p["id"], hw)
     return picks
 
@@ -240,12 +285,13 @@ def search_modelscope(query: str, page: int = 1, page_size: int = 20, hw: dict[s
         tags = [str(t) for t in (m.get("Tags") or []) if t]
         is_moe = guess_is_moe(repo_id + " " + str(m.get("Description") or ""), tags)
         org_obj = m.get("Organization") if isinstance(m.get("Organization"), dict) else {}
-        avatar_url = _normalize_avatar_url(org_obj.get("Avatar") or m.get("Avatar") or m.get("ModelLogo"))
+        vendor = infer_model_vendor(repo_id + " " + name)
+        avatar_url = resolve_official_avatar(repo_id, vendor, org_obj.get("Avatar") or m.get("Avatar") or m.get("ModelLogo"))
         items.append({
             "repo_id": repo_id,
             "owner": owner,
             "name": name,
-            "vendor": infer_model_vendor(repo_id + " " + name),
+            "vendor": vendor,
             "avatar_url": avatar_url,
             "org_name": str(org_obj.get("FullName") or org_obj.get("Name") or owner),
             "chinese_name": m.get("ChineseName") or "",
@@ -313,8 +359,51 @@ def search_github(query: str, page: int = 1, page_size: int = 18) -> dict[str, A
         url,
         headers={"User-Agent": USER_AGENT, "Accept": "application/vnd.github+json"},
     )
-    with open_url_resilient(req, timeout=15) as resp:
-        data = json.loads(resp.read().decode("utf-8", errors="replace"))
+    try:
+        with open_url_resilient(req, timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+    except Exception as e:
+        # Graceful fallback when unauthenticated GitHub API hits 403 rate limit
+        curated = [
+            ("QwenLM/Qwen3", "QwenLM", "Qwen3", "qwen", "Qwen3 official open-weight series (Dense & MoE) with 256K+ context", 28500),
+            ("deepseek-ai/DeepSeek-R1", "deepseek-ai", "DeepSeek-R1", "deepseek", "DeepSeek-R1 open reasoning MoE model", 92000),
+            ("ggml-org/llama.cpp", "ggml-org", "llama.cpp", "llama", "LLM inference in C/C++ with CUDA & GGUF quantization", 85000),
+            ("vllm-project/vllm", "vllm-project", "vllm", "generic", "High-throughput PagedAttention LLM serving engine", 56000),
+            ("hiyouga/LLaMA-Factory", "hiyouga", "LLaMA-Factory", "llama", "Unified efficient fine-tuning of 100+ LLMs & VLMs", 52000),
+            ("unslothai/unsloth", "unslothai", "unsloth", "qwen", "Fast fine-tuning & dynamic GGUF quantization for Qwen, DeepSeek, Llama", 44000),
+        ]
+        ql = q.lower()
+        matched = [c for c in curated if ql in (c[0] + " " + c[4]).lower()] or curated
+        fallback_items = [
+            {
+                "repo_id": rid,
+                "owner": own,
+                "name": nm,
+                "vendor": vnd,
+                "avatar_url": resolve_official_avatar(rid, vnd),
+                "org_name": own,
+                "chinese_name": "",
+                "description": desc,
+                "downloads": 0,
+                "stars": st,
+                "license": "Apache-2.0",
+                "tags": ["GitHub", "OpenSource"],
+                "updated_at": "",
+                "source": "github",
+                "is_moe": guess_is_moe(rid + " " + desc),
+                "is_gguf": "gguf" in (rid + " " + desc).lower(),
+                "web_url": f"https://github.com/{rid}",
+            }
+            for rid, own, nm, vnd, desc, st in matched
+        ]
+        return {
+            "source": "github",
+            "query": q,
+            "page": page,
+            "total": len(fallback_items),
+            "items": fallback_items,
+            "notice": f"GitHub 匿名检索暂时触发频控（{e}），已展示精选开源仓库；推荐使用 ModelScope 或 HuggingFace 极速检索权重。",
+        }
     raw = data.get("items") or []
     items: list[dict[str, Any]] = []
     for r in raw:
@@ -324,12 +413,13 @@ def search_github(query: str, page: int = 1, page_size: int = 18) -> dict[str, A
         name = r.get("name") or repo_id
         topics = [str(t) for t in (r.get("topics") or [])][:6]
         is_moe = guess_is_moe(repo_id + " " + str(r.get("description") or ""), topics)
+        vendor = infer_model_vendor(repo_id + " " + str(r.get("description") or ""))
         items.append({
             "repo_id": repo_id,
             "owner": owner,
             "name": name,
-            "vendor": infer_model_vendor(repo_id + " " + str(r.get("description") or "")),
-            "avatar_url": _normalize_avatar_url(owner_obj.get("avatar_url")),
+            "vendor": vendor,
+            "avatar_url": resolve_official_avatar(repo_id, vendor, owner_obj.get("avatar_url")),
             "org_name": owner,
             "chinese_name": "",
             "description": (r.get("description") or "")[:240],
@@ -384,6 +474,7 @@ def search_huggingface(query: str, page: int = 1, page_size: int = 20, mirror: s
         "sort": "downloads",
         "direction": "-1",
         "limit": limit,
+        "expand[]": "authorData",
     })
     url = f"{mirror.rstrip('/')}/api/models?{params}"
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
@@ -398,12 +489,17 @@ def search_huggingface(query: str, page: int = 1, page_size: int = 20, mirror: s
         name = parts[1] if len(parts) == 2 else repo_id
         tags = [str(t) for t in (m.get("tags") or []) if t and not str(t).startswith("region:")][:6]
         is_moe = guess_is_moe(repo_id, tags)
-        avatar_url = _normalize_avatar_url(m.get("avatarUrl") or m.get("authorData", {}).get("avatarUrl") if isinstance(m.get("authorData"), dict) else "")
+        vendor = infer_model_vendor(repo_id)
+        raw_hf_av = m.get("avatarUrl") or (m.get("authorData", {}).get("avatarUrl") if isinstance(m.get("authorData"), dict) else "")
+        # Prefer ModelScope-hosted official vendor avatars in China/global when HF CDN is unreachable or missing
+        avatar_url = resolve_official_avatar(repo_id, vendor, raw_hf_av if (raw_hf_av and "huggingface.co" not in str(raw_hf_av)) else "")
+        if not avatar_url and raw_hf_av:
+            avatar_url = _normalize_avatar_url(raw_hf_av)
         items.append({
             "repo_id": repo_id,
             "owner": owner,
             "name": name,
-            "vendor": infer_model_vendor(repo_id),
+            "vendor": vendor,
             "avatar_url": avatar_url,
             "org_name": owner,
             "chinese_name": "",
