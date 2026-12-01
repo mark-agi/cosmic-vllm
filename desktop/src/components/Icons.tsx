@@ -86,6 +86,13 @@ export const IconFinetune: React.FC<IconProps> = (p) => (
   </Base>
 );
 
+export const IconUser: React.FC<IconProps> = (p) => (
+  <Base {...p}>
+    <path d="M20 21a8 8 0 0 0-16 0" />
+    <circle cx="12" cy="8" r="4" />
+  </Base>
+);
+
 export const IconBolt: React.FC<IconProps> = (p) => (
   <Base {...p}>
     <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2" />

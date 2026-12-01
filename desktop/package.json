@@ -1,6 +1,6 @@
 {
   "name": "cosmicvllm-desktop",
-  "version": "2.3.0",
+  "version": "2.4.0",
   "description": "CosmicVLLM - Liquid Glass Multi-Engine Local LLM Workstation",
   "main": "dist/electron/main.js",
   "scripts": {
@@ -82,16 +82,14 @@
       ]
     },
     "nsis": {
-      "oneClick": false,
+      "oneClick": true,
       "perMachine": false,
-      "allowToChangeInstallationDirectory": true,
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true,
       "runAfterFinish": true,
       "shortcutName": "CosmicVLLM",
       "installerIcon": "build/icon.ico",
-      "uninstallerIcon": "build/icon.ico",
-      "installerHeaderIcon": "build/icon.ico"
+      "uninstallerIcon": "build/icon.ico"
     },
     "linux": {
       "synopsis": "CosmicVLLM Multi-Engine Local LLM Inference Suite (Linux Edition)",

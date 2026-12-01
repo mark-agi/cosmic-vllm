@@ -136,10 +136,10 @@ export const PluginsView: React.FC<Props> = ({ hardware, engines, plugins, editi
     }
   };
 
-  const visibleAddons = (plugins?.addons || []).filter((a) => {
-    if (edition === "windows" && (a.id === "gpu_unlock" || a.linux_only)) return false;
-    return true;
-  });
+  // v2.4.0: Show ALL addons including Linux-exclusive GPU Unlock transparently on Windows too
+  const visibleAddons = plugins?.addons || [];
+  const pendingItems = plugins?.pending_required_items || [];
+  const pendingCount = plugins?.pending_required_count || 0;
 
   const ramPct = hardware ? Math.round(hardware.ram.used_pct) : 0;
   const bareGpus = hardware?.bare_gpus || [];
@@ -148,12 +148,10 @@ export const PluginsView: React.FC<Props> = ({ hardware, engines, plugins, editi
     <div ref={rootRef} className="page-scroll scroll-area">
       <div className="page-header">
         <div>
-          <p className="page-eyebrow">HARDWARE TELEMETRY & ADD-ONS</p>
-          <h1 className="page-title">
-            {edition === "linux" ? "硬件监控 · 五大内核与驱动 / ToDesk 扩展" : "硬件监控 · 四大内核与驱动 / ToDesk 扩展"}
-          </h1>
+          <p className="page-eyebrow">COMPONENTS · ENGINES · HARDWARE TELEMETRY</p>
+          <h1 className="page-title">基础组件与硬件算力监控</h1>
           <p className="page-sub">
-            实时监测 CPU / GPU / 显存 / 裸卡 PCIe 识别 · 内核支持开机即用与一键自动部署，驱动 / GPU Unlock / ToDesk 全程后台一键完成
+            一站式管理 Cosmic 推理核心、显卡驱动、FlashAttention-2、Multi-TurboQuant、ToDesk 与 Linux 专属 GPU Unlock / 压缩宇宙内核
           </p>
         </div>
 
@@ -168,6 +166,62 @@ export const PluginsView: React.FC<Props> = ({ hardware, engines, plugins, editi
           </button>
         </div>
       </div>
+
+      {/* Required Components Alert Banner */}
+      {pendingCount > 0 && (
+        <section
+          className="glass-card"
+          style={{
+            padding: "13px 16px",
+            borderColor: "rgba(239,68,68,0.42)",
+            background: "linear-gradient(135deg, rgba(239,68,68,0.12) 0%, rgba(245,158,11,0.08) 100%)",
+            display: "flex",
+            justifyContent: "space-between",
+            alignItems: "center",
+            gap: 12,
+            flexWrap: "wrap",
+          }}
+        >
+          <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+            <div style={{ fontWeight: 800, fontSize: 13.5, color: "var(--danger)", display: "flex", alignItems: "center", gap: 7 }}>
+              <span
+                style={{
+                  display: "inline-grid",
+                  placeItems: "center",
+                  width: 20,
+                  height: 20,
+                  borderRadius: 999,
+                  background: "#ef4444",
+                  color: "#fff",
+                  fontSize: 12,
+                  fontWeight: 900,
+                }}
+              >
+                !
+              </span>
+              检测到 {pendingCount} 项必装基础组件尚未安装
+            </div>
+            <div style={{ fontSize: 12.5, color: "var(--ink-secondary)", display: "flex", gap: 8, flexWrap: "wrap" }}>
+              {pendingItems.map((it) => (
+                <span key={it.id} className="tag danger" style={{ fontSize: 11.5 }}>
+                  ! {it.name} · {it.reason}
+                </span>
+              ))}
+            </div>
+          </div>
+          {pendingItems.some((it) => it.id === "cosmic_core") && (
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              disabled={installingEngineId !== null}
+              onClick={() => handleInstallEngine("cosmic_turbo")}
+            >
+              <IconDownload size={13} />
+              一键安装 Cosmic 核心组件
+            </button>
+          )}
+        </section>
+      )}
 
       {/* Driver Check Result Banner */}
       {driverReport && (
@@ -371,24 +425,50 @@ export const PluginsView: React.FC<Props> = ({ hardware, engines, plugins, editi
         </section>
       ) : null}
 
-      {/* Core Inference Engines — Truthful Status + Real One-Click Deploy */}
+      {/* Core Inference Engines — Truthful Status + Single-Flight One-Click Deploy */}
       <section style={{ display: "flex", flexDirection: "column", gap: 10 }}>
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
           <h2 style={{ margin: 0, fontSize: 15.5, fontWeight: 800 }}>
-            ⚙️ 推理引擎内核状态（如实展示就绪状态，支持缺失组件一键后台自动安装）
+            ⚙️ 五大推理引擎内核（直连 Cosmic 官方高速源 · 共享核心一次安装全部就绪）
           </h2>
-          <span className="tag cyan">多模式开箱联动 · 不虚标</span>
+          <span className="tag cyan">白牌官方源 · 并发安装防冲突</span>
         </div>
-        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(230px, 1fr))", gap: 14 }}>
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(240px, 1fr))", gap: 14 }}>
           {engines.map((eng) => {
             const inst = eng.install_state;
             const isInstalling = inst?.status === "installing" || installingEngineId === eng.id;
+            const isLinuxOnlyOnWin = eng.available_on_edition === false || (edition === "windows" && eng.linux_exclusive);
+            const isRequiredMissing = !eng.available && !isLinuxOnlyOnWin && ["standard", "cosmic_turbo", "cosmic_compress"].includes(eng.id);
             return (
-              <div key={eng.id} className="glass-card hw-card-anim" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+              <div
+                key={eng.id}
+                className="glass-card hw-card-anim"
+                style={{
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 8,
+                  borderColor: isRequiredMissing ? "rgba(239,68,68,0.38)" : eng.available ? "rgba(5,150,105,0.28)" : undefined,
+                }}
+              >
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
-                  <div style={{ fontWeight: 800, fontSize: 14, whiteSpace: "nowrap" }}>{eng.name}</div>
-                  <span className={`tag ${eng.available ? "ok" : isInstalling ? "cyan" : "warn"}`}>
-                    {isInstalling ? `部署中 ${inst?.progress || 0}%` : eng.status_label || (eng.available ? "已就绪" : "待安装")}
+                  <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                    <span style={{ fontWeight: 800, fontSize: 14, whiteSpace: "nowrap" }}>{eng.name}</span>
+                    {isRequiredMissing && !isInstalling && (
+                      <span
+                        className="tag danger"
+                        style={{ height: 20, fontSize: 10.5, fontWeight: 800, padding: "0 7px" }}
+                        title="必装推理基础核心，一键部署即可解锁全部 GGUF 引擎"
+                      >
+                        ! 必装
+                      </span>
+                    )}
+                  </div>
+                  <span className={`tag ${eng.available ? "ok" : isLinuxOnlyOnWin ? "indigo" : isInstalling ? "cyan" : "warn"}`}>
+                    {isInstalling
+                      ? `部署中 ${inst?.progress || 0}%`
+                      : isLinuxOnlyOnWin
+                        ? "Linux 专属内核"
+                        : eng.status_label || (eng.available ? "已就绪" : "待安装")}
                   </span>
                 </div>
                 <div style={{ fontSize: 12, color: "var(--ink-secondary)", lineHeight: 1.5 }}>{eng.description}</div>
@@ -398,15 +478,45 @@ export const PluginsView: React.FC<Props> = ({ hardware, engines, plugins, editi
                       {f.toUpperCase()}
                     </span>
                   ))}
-                  {eng.linux_exclusive && <span className="tag indigo" style={{ height: 20, fontSize: 10.5 }}>Linux 独占</span>}
+                  {eng.linux_exclusive && <span className="tag indigo" style={{ height: 20, fontSize: 10.5 }}>Linux 专属</span>}
                   {eng.supports_moe_offload && <span className="tag cyan" style={{ height: 20, fontSize: 10.5 }}>MoE 卸载</span>}
                 </div>
+                {isInstalling && (
+                  <div className="progress-track" style={{ height: 5 }}>
+                    <div className="progress-fill" style={{ width: `${Math.max(6, inst?.progress || 8)}%` }} />
+                  </div>
+                )}
                 {inst?.message && (
                   <div style={{ fontSize: 11, color: inst.status === "failed" ? "var(--danger)" : "var(--cyan-600)" }}>
                     {inst.message}
                   </div>
                 )}
-                {!eng.available && eng.installable && (
+                {isLinuxOnlyOnWin ? (
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    style={{ marginTop: "auto" }}
+                    onClick={() => window.open("https://cosmicagi.cn/software#cosmic-vllm", "_blank", "noopener,noreferrer")}
+                  >
+                    🐧 仅限 Linux 节点 · 获取 Linux 版
+                  </button>
+                ) : eng.available ? (
+                  <div
+                    style={{
+                      marginTop: "auto",
+                      padding: "7px 11px",
+                      borderRadius: 10,
+                      background: "var(--ok-soft)",
+                      border: "1px solid rgba(5,150,105,0.28)",
+                      color: "var(--ok)",
+                      fontSize: 12,
+                      fontWeight: 700,
+                      textAlign: "center",
+                    }}
+                  >
+                    ✓ 已安装 · 自动就绪
+                  </div>
+                ) : eng.installable ? (
                   <button
                     type="button"
                     className="btn btn-primary btn-sm"
@@ -415,9 +525,9 @@ export const PluginsView: React.FC<Props> = ({ hardware, engines, plugins, editi
                     onClick={() => handleInstallEngine(eng.id)}
                   >
                     <IconDownload size={13} />
-                    {isInstalling ? "正在后台安装..." : `一键部署 ${eng.name}`}
+                    {isInstalling ? `正在部署 (${inst?.progress || 0}%)...` : `一键部署 ${eng.name}`}
                   </button>
-                )}
+                ) : null}
               </div>
             );
           })}
@@ -465,50 +575,96 @@ export const PluginsView: React.FC<Props> = ({ hardware, engines, plugins, editi
       <section style={{ display: "flex", flexDirection: "column", gap: 10 }}>
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
           <h2 style={{ margin: 0, fontSize: 15.5, fontWeight: 800 }}>
-            🧩 驱动、GPU Unlock 与 ToDesk 一键安装中心
+            🧩 加速内核、驱动、GPU Unlock 与 ToDesk 组件中心
           </h2>
           <span style={{ fontSize: 12, color: "var(--ink-muted)" }}>
-            点击直接后台自动安装并实时回显日志 · 无需手动打开终端复制命令
+            内置加速组件随核心自动启用 · 驱动 / GPU Unlock / ToDesk 支持一键后台安装
           </span>
         </div>
 
         <div className="grid-2">
-          {visibleAddons.map((addon) => (
-            <div
-              key={addon.id}
-              className={`glass-card interactive hw-card-anim ${addon.id === "gpu_unlock" || addon.id === "todesk_addon" ? "hud-card" : ""}`}
-              style={{ display: "flex", flexDirection: "column", gap: 10 }}
-            >
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 10 }}>
-                <div>
-                  <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                    <span style={{ fontWeight: 800, fontSize: 15 }}>{addon.name}</span>
-                    {addon.linux_only && <span className="tag indigo">Linux 独占</span>}
-                    {addon.requires_sudo && <span className="tag">系统提权自动执行</span>}
+          {visibleAddons.map((addon) => {
+            const isLinuxOnlyOnWin = !addon.available_on_edition && addon.linux_only;
+            const isBuiltinReady = Boolean(addon.installed && addon.builtin_ready);
+            const isRequiredMissing = !addon.installed && addon.available_on_edition && ["nvidia_driver", "todesk_addon", "gpu_unlock"].includes(addon.id);
+            return (
+              <div
+                key={addon.id}
+                className={`glass-card interactive hw-card-anim ${addon.id === "gpu_unlock" || addon.id === "todesk_addon" ? "hud-card" : ""}`}
+                style={{
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 10,
+                  borderColor: isBuiltinReady || addon.installed
+                    ? "rgba(5,150,105,0.32)"
+                    : isRequiredMissing
+                      ? "rgba(239,68,68,0.36)"
+                      : undefined,
+                }}
+              >
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 10 }}>
+                  <div>
+                    <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                      <span style={{ fontWeight: 800, fontSize: 15 }}>{addon.name}</span>
+                      {addon.linux_only && <span className="tag indigo">Linux 专属内核</span>}
+                      {isRequiredMissing && (
+                        <span className="tag danger" style={{ fontWeight: 800 }}>
+                          ! {addon.id === "nvidia_driver" ? "必装" : "推荐安装"}
+                        </span>
+                      )}
+                      {addon.requires_sudo && addon.available_on_edition && <span className="tag">系统提权自动执行</span>}
+                    </div>
+                    <div style={{ fontSize: 12.5, color: "var(--ink-secondary)", marginTop: 4, lineHeight: 1.55 }}>
+                      {addon.summary}
+                    </div>
                   </div>
-                  <div style={{ fontSize: 12.5, color: "var(--ink-secondary)", marginTop: 4, lineHeight: 1.55 }}>
-                    {addon.summary}
-                  </div>
+                  <span className={`tag ${addon.installed ? "ok" : isLinuxOnlyOnWin ? "indigo" : "cyan"}`}>
+                    {addon.installed ? "✓ 已安装" : isLinuxOnlyOnWin ? "Linux 专属" : "待安装"}
+                  </span>
                 </div>
-                <span className={`tag ${addon.installed ? "ok" : "cyan"}`}>
-                  {addon.installed ? "已安装" : "可一键安装"}
-                </span>
-              </div>
 
-              <div style={{ marginTop: "auto", display: "flex", gap: 8, paddingTop: 4 }}>
-                <button
-                  type="button"
-                  className={`btn ${addon.installed ? "" : "btn-primary"}`}
-                  style={{ flex: 1 }}
-                  disabled={installingAddonId === addon.id}
-                  onClick={() => handleInstallAddon(addon)}
-                >
-                  {addon.id === "gpu_unlock" ? <IconBolt size={14} /> : <IconDownload size={14} />}
-                  {installingAddonId === addon.id ? "正在启动后台任务..." : addon.action_label}
-                </button>
+                <div style={{ marginTop: "auto", display: "flex", gap: 8, paddingTop: 4 }}>
+                  {isBuiltinReady ? (
+                    <div
+                      style={{
+                        flex: 1,
+                        padding: "9px 14px",
+                        borderRadius: 12,
+                        background: "var(--ok-soft)",
+                        border: "1px solid rgba(5,150,105,0.34)",
+                        color: "var(--ok)",
+                        fontSize: 13,
+                        fontWeight: 800,
+                        textAlign: "center",
+                      }}
+                    >
+                      ✓ 已安装 · 自动就绪（无需手动点击）
+                    </div>
+                  ) : isLinuxOnlyOnWin ? (
+                    <button
+                      type="button"
+                      className="btn"
+                      style={{ flex: 1 }}
+                      onClick={() => window.open(addon.download_url || "https://cosmicagi.cn/software#cosmic-vllm", "_blank", "noopener,noreferrer")}
+                    >
+                      🐧 Linux 节点专属 · 前往下载 Linux 版
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className={`btn ${addon.installed ? "" : "btn-primary"}`}
+                      style={{ flex: 1 }}
+                      disabled={installingAddonId === addon.id}
+                      onClick={() => handleInstallAddon(addon)}
+                    >
+                      {addon.id === "gpu_unlock" ? <IconBolt size={14} /> : <IconDownload size={14} />}
+                      {installingAddonId === addon.id ? "正在启动后台任务..." : addon.action_label}
+                    </button>
+                  )}
+                </div>
               </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       </section>
 

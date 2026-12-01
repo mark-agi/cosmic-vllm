@@ -6,9 +6,17 @@ import urllib.parse
 import urllib.request
 from typing import Any
 
+from .downloads import open_url_resilient
 from .hardware import evaluate_model_fit
 
-USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) CosmicVLLM/2.3.0"
+USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) CosmicVLLM/2.4.0"
+
+
+def _normalize_avatar_url(raw: str | None) -> str:
+    url = str(raw or "").strip()
+    if not url or not url.startswith(("http://", "https://")):
+        return ""
+    return url
 QUANT_RE = re.compile(
     r"(UD-?(?:IQ|Q)[0-9]_[A-Z0-9_]+|IQ[0-9]_[A-Z0-9_]+|Q[0-9]_[A-Z0-9_]+|MXFP4(?:_MOE)?|NVFP4|FP8|BF16|FP16|F16)",
     re.IGNORECASE,
@@ -217,7 +225,7 @@ def search_modelscope(query: str, page: int = 1, page_size: int = 20, hw: dict[s
             "Referer": "https://modelscope.cn/models",
         },
     )
-    with urllib.request.urlopen(req, timeout=15) as resp:
+    with open_url_resilient(req, timeout=15) as resp:
         data = json.loads(resp.read().decode("utf-8", errors="replace"))
 
     model_block = (data.get("Data") or {}).get("Model") or {}
@@ -231,11 +239,15 @@ def search_modelscope(query: str, page: int = 1, page_size: int = 20, hw: dict[s
         repo_id = f"{owner}/{name}" if owner else name
         tags = [str(t) for t in (m.get("Tags") or []) if t]
         is_moe = guess_is_moe(repo_id + " " + str(m.get("Description") or ""), tags)
+        org_obj = m.get("Organization") if isinstance(m.get("Organization"), dict) else {}
+        avatar_url = _normalize_avatar_url(org_obj.get("Avatar") or m.get("Avatar") or m.get("ModelLogo"))
         items.append({
             "repo_id": repo_id,
             "owner": owner,
             "name": name,
             "vendor": infer_model_vendor(repo_id + " " + name),
+            "avatar_url": avatar_url,
+            "org_name": str(org_obj.get("FullName") or org_obj.get("Name") or owner),
             "chinese_name": m.get("ChineseName") or "",
             "description": (m.get("Description") or "")[:240],
             "downloads": int(m.get("Downloads") or 0),
@@ -255,7 +267,7 @@ def list_modelscope_files(repo_id: str, hw: dict[str, Any]) -> dict[str, Any]:
     encoded = "/".join(urllib.parse.quote(seg, safe="") for seg in repo_id.strip("/").split("/"))
     url = f"https://modelscope.cn/api/v1/models/{encoded}/repo/files?Recursive=True"
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Referer": f"https://modelscope.cn/models/{repo_id}"})
-    with urllib.request.urlopen(req, timeout=20) as resp:
+    with open_url_resilient(req, timeout=20) as resp:
         data = json.loads(resp.read().decode("utf-8", errors="replace"))
     raw_files = (data.get("Data") or {}).get("Files") or []
     is_moe = guess_is_moe(repo_id)
@@ -301,13 +313,14 @@ def search_github(query: str, page: int = 1, page_size: int = 18) -> dict[str, A
         url,
         headers={"User-Agent": USER_AGENT, "Accept": "application/vnd.github+json"},
     )
-    with urllib.request.urlopen(req, timeout=15) as resp:
+    with open_url_resilient(req, timeout=15) as resp:
         data = json.loads(resp.read().decode("utf-8", errors="replace"))
     raw = data.get("items") or []
     items: list[dict[str, Any]] = []
     for r in raw:
         repo_id = r.get("full_name") or ""
-        owner = (r.get("owner") or {}).get("login") or ""
+        owner_obj = r.get("owner") or {}
+        owner = owner_obj.get("login") or ""
         name = r.get("name") or repo_id
         topics = [str(t) for t in (r.get("topics") or [])][:6]
         is_moe = guess_is_moe(repo_id + " " + str(r.get("description") or ""), topics)
@@ -316,6 +329,8 @@ def search_github(query: str, page: int = 1, page_size: int = 18) -> dict[str, A
             "owner": owner,
             "name": name,
             "vendor": infer_model_vendor(repo_id + " " + str(r.get("description") or "")),
+            "avatar_url": _normalize_avatar_url(owner_obj.get("avatar_url")),
+            "org_name": owner,
             "chinese_name": "",
             "description": (r.get("description") or "")[:240],
             "downloads": int(r.get("forks_count") or 0),
@@ -372,7 +387,7 @@ def search_huggingface(query: str, page: int = 1, page_size: int = 20, mirror: s
     })
     url = f"{mirror.rstrip('/')}/api/models?{params}"
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    with urllib.request.urlopen(req, timeout=15) as resp:
+    with open_url_resilient(req, timeout=15) as resp:
         raw_models = json.loads(resp.read().decode("utf-8", errors="replace"))
 
     items: list[dict[str, Any]] = []
@@ -383,11 +398,14 @@ def search_huggingface(query: str, page: int = 1, page_size: int = 20, mirror: s
         name = parts[1] if len(parts) == 2 else repo_id
         tags = [str(t) for t in (m.get("tags") or []) if t and not str(t).startswith("region:")][:6]
         is_moe = guess_is_moe(repo_id, tags)
+        avatar_url = _normalize_avatar_url(m.get("avatarUrl") or m.get("authorData", {}).get("avatarUrl") if isinstance(m.get("authorData"), dict) else "")
         items.append({
             "repo_id": repo_id,
             "owner": owner,
             "name": name,
             "vendor": infer_model_vendor(repo_id),
+            "avatar_url": avatar_url,
+            "org_name": owner,
             "chinese_name": "",
             "description": m.get("pipeline_tag") or "",
             "downloads": int(m.get("downloads") or 0),

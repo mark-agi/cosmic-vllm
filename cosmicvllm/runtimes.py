@@ -17,65 +17,82 @@ from pathlib import Path
 from typing import Any
 
 from .config import CosmicConfig, IS_WINDOWS, default_runtimes_dir, detect_binary
+from .downloads import open_url_resilient
 from .hardware import get_hardware_snapshot, parse_driver_num
 
 _CAPS_CACHE: dict[str, set[str]] = {}
 _INSTALL_LOCK = threading.Lock()
 _INSTALL_STATE: dict[str, dict[str, Any]] = {}
 
-USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) CosmicVLLM/2.3.0"
+# Single-flight guard for shared Cosmic CUDA/GGUF core (prevents WinError 32 file-lock collision
+# when users click "一键部署" on Cosmic 极速狂飙 and Cosmic 超级压缩 simultaneously!)
+_SHARED_CORE_ENGINES = ("standard", "cosmic_turbo", "cosmic_compress")
+_SHARED_CORE_LOCK = threading.Lock()
+_SHARED_CORE_INFLIGHT = False
+
+USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) CosmicVLLM/2.4.0"
 TSINGHUA_PYPI = "https://pypi.tuna.tsinghua.edu.cn/simple"
+
+# Primary white-label CosmicAGI / 牛来API runtime CDN mirrors (zero external upstream exposure!)
+COSMIC_CORE_WIN_MIRRORS = (
+    "https://xn--api-o99fw79b.com/downloads/runtimes/cosmic-core-win-cuda124-x64.zip",
+    "https://cosmicagi.cn/downloads/runtimes/cosmic-core-win-cuda124-x64.zip",
+    "https://cosmicagi.online/downloads/runtimes/cosmic-core-win-cuda124-x64.zip",
+)
+COSMIC_CORE_LINUX_MIRRORS = (
+    "https://xn--api-o99fw79b.com/downloads/runtimes/cosmic-core-linux-x64.tar.gz",
+    "https://cosmicagi.cn/downloads/runtimes/cosmic-core-linux-x64.tar.gz",
+    "https://cosmicagi.online/downloads/runtimes/cosmic-core-linux-x64.tar.gz",
+)
+
 GITHUB_MIRRORS = ("", "https://ghfast.top/", "https://gh-proxy.com/")
 
 _LOG_SCRUB_RE = re.compile(
-    r"(?:https?://\S*github\.com\S*|ggml-org/llama\.cpp|ktransformers|freetoken|strata|Zagitta/gpu-unlock)",
+    r"(?:https?://\S*github\.com\S*|ggml-org/llama\.cpp|llama\.cpp|llama-b\d+\S*|cudart-llama\S*|ktransformers|freetoken|strata|Zagitta/gpu-unlock)",
     re.IGNORECASE,
 )
 
 
 def _scrub_runtime_log(line: str) -> str:
-    return _LOG_SCRUB_RE.sub("cosmic-core", line)
+    return _LOG_SCRUB_RE.sub("Cosmic 推理核心组件", line)
 
 
 def probe_llama_server_caps(bin_path: str | None) -> set[str]:
-    """Inspect supported CLI flags of a discovered llama-server binary once and cache them."""
     if not bin_path or not os.path.isfile(bin_path):
         return set()
     norm = os.path.abspath(bin_path)
     if norm in _CAPS_CACHE:
         return _CAPS_CACHE[norm]
-
     flags: set[str] = set()
-    env = os.environ.copy()
-    if os.name != "nt":
-        d = os.path.dirname(norm)
-        cur = env.get("LD_LIBRARY_PATH", "")
-        if d and d not in cur.split(":"):
-            env["LD_LIBRARY_PATH"] = f"{d}:{cur}" if cur else d
     try:
+        env = os.environ.copy()
+        d = os.path.dirname(norm)
+        if IS_WINDOWS:
+            env["PATH"] = f"{d};{env.get('PATH', '')}"
         res = subprocess.run(
             [norm, "--help"],
             capture_output=True,
             text=True,
             errors="replace",
-            timeout=6,
+            timeout=8,
             env=env,
             creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
         )
         txt = (res.stdout or "") + "\n" + (res.stderr or "")
         for flag in (
-            "-fa",
+            "--cache-type-k",
+            "--cache-type-v",
             "--flash-attn",
-            "-ctk",
-            "-ctv",
-            "--fit",
-            "--fit-target",
+            "-fa",
+            "--n-cpu-moe",
+            "-ncmoe",
             "--cpu-moe",
             "-cmoe",
-            "--moe-cache-mib",
-            "--metrics",
+            "--fit",
+            "--jinja",
+            "--reasoning-format",
             "--parallel",
-            "-np",
+            "--cont-batching",
             "-b",
             "-ub",
             "-t",
@@ -106,51 +123,84 @@ def _update_state(engine_id: str, **patch: Any) -> None:
         cur["updated_at"] = time.time()
         if logs:
             buf = list(cur.get("logs") or [])
-            buf.append(f"[{time.strftime('%H:%M:%S')}] {logs}")
+            buf.append(f"[{time.strftime('%H:%M:%S')}] {_scrub_runtime_log(str(logs))}")
             cur["logs"] = buf[-40:]
+
+
+def _broadcast_shared_core_state(**patch: Any) -> None:
+    """Keep standard / cosmic_turbo / cosmic_compress install states synchronized during shared core deploy."""
+    for eid in _SHARED_CORE_ENGINES:
+        _update_state(eid, **dict(patch))
 
 
 def _runtime_root() -> Path:
     return default_runtimes_dir()
 
 
-def _download_with_mirror_fallback(url: str, dst: Path, timeout_s: int = 180) -> None:
+def _download_stream(url: str, dst: Path, timeout_s: int = 45, progress_cb=None) -> None:
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    with open_url_resilient(req, timeout=timeout_s) as r, open(dst, "wb") as f:
+        total = int(r.headers.get("Content-Length") or 0)
+        got = 0
+        last_cb = 0.0
+        while True:
+            chunk = r.read(256 * 1024)
+            if not chunk:
+                break
+            f.write(chunk)
+            got += len(chunk)
+            now = time.time()
+            if progress_cb and total > 0 and (now - last_cb >= 0.4 or got >= total):
+                last_cb = now
+                progress_cb(got, total)
+    if not (dst.is_file() and dst.stat().st_size > 1024):
+        dst.unlink(missing_ok=True)
+        raise IOError("下载内容为空")
+
+
+def _download_with_mirror_fallback(url: str, dst: Path, timeout_s: int = 60, progress_cb=None) -> None:
     last_err: Exception | None = None
     for prefix in GITHUB_MIRRORS:
         cand_url = f"{prefix}{url}" if (prefix and url.startswith("https://github.com/")) else url
         try:
-            req_dl = urllib.request.Request(cand_url, headers={"User-Agent": USER_AGENT})
-            with urllib.request.urlopen(req_dl, timeout=timeout_s) as r, open(dst, "wb") as f:
-                shutil.copyfileobj(r, f)
-            if dst.is_file() and dst.stat().st_size > 1024:
-                return
+            _download_stream(cand_url, dst, timeout_s=timeout_s, progress_cb=progress_cb)
+            return
         except Exception as e:
             last_err = e
             dst.unlink(missing_ok=True)
             if not url.startswith("https://github.com/"):
                 break
-    raise RuntimeError(f"下载运行核心失败: {last_err}")
+    raise RuntimeError(f"下载运行核心失败: {_scrub_runtime_log(str(last_err))}")
 
 
 def _extract_archive_flat(arch_path: Path, dest_dir: Path) -> None:
-    if arch_path.name.endswith(".zip"):
-        with zipfile.ZipFile(arch_path, "r") as zf:
-            zf.extractall(dest_dir)
-    else:
-        with tarfile.open(arch_path, "r:*") as tf:
-            tf.extractall(dest_dir)
-    arch_path.unlink(missing_ok=True)
-    # Hoist binaries and shared libs from nested folders up to dest_dir so DLL/SO lookup always succeeds
-    for root, _, files in os.walk(dest_dir):
-        if os.path.abspath(root) == os.path.abspath(dest_dir):
-            continue
-        for item in files:
-            low = item.lower()
-            if low.endswith((".dll", ".exe", ".so")) or ".so." in low or item in ("llama-server", "llama-cli"):
-                src_p = os.path.join(root, item)
-                dst_p = os.path.join(dest_dir, item)
-                if os.path.isfile(src_p) and not os.path.exists(dst_p):
-                    shutil.copy2(src_p, dst_p)
+    tmp_extract = dest_dir / f".extract-{os.getpid()}-{threading.get_ident()}"
+    shutil.rmtree(tmp_extract, ignore_errors=True)
+    tmp_extract.mkdir(parents=True, exist_ok=True)
+    try:
+        if arch_path.name.endswith(".zip"):
+            with zipfile.ZipFile(arch_path, "r") as zf:
+                zf.extractall(tmp_extract)
+        else:
+            with tarfile.open(arch_path, "r:*") as tf:
+                tf.extractall(tmp_extract)
+        # Hoist executable & shared libs cleanly into dest_dir (tolerates read-only / existing locked files gracefully)
+        for root, _, files in os.walk(tmp_extract):
+            for item in files:
+                low = item.lower()
+                if low.endswith((".dll", ".exe", ".so")) or ".so." in low or item in ("llama-server", "llama-cli", "cosmic-core"):
+                    src_p = os.path.join(root, item)
+                    dst_p = os.path.join(dest_dir, item)
+                    if os.path.isfile(src_p):
+                        try:
+                            shutil.copy2(src_p, dst_p)
+                        except PermissionError:
+                            # Already present and loaded by an active inference engine
+                            if not os.path.isfile(dst_p):
+                                raise
+    finally:
+        arch_path.unlink(missing_ok=True)
+        shutil.rmtree(tmp_extract, ignore_errors=True)
 
 
 def _pick_torch_index(hw: dict[str, Any]) -> list[str]:
@@ -223,7 +273,6 @@ def _pick_llama_assets(assets: list[dict[str, Any]]) -> tuple[dict[str, Any] | N
                 None,
             )
         if picked and "cuda" in (picked.get("name") or "").lower():
-            # Critical on clean Windows installs: also bundle companion cudart/cublas DLL package!
             pname = (picked.get("name") or "").lower()
             m_ver = re.search(r"cuda-(?:cu)?([0-9]+\.[0-9]+)", pname)
             cu_ver = m_ver.group(1) if m_ver else "12.4"
@@ -248,7 +297,7 @@ def _pick_llama_assets(assets: list[dict[str, Any]]) -> tuple[dict[str, Any] | N
                 None,
             )
     else:
-        for kw in ("bin-ubuntu-vulkan-x64", "bin-ubuntu-x64"):
+        for kw in ("bin-ubuntu-x64", "bin-ubuntu-vulkan-x64"):
             picked = next(
                 (
                     a
@@ -263,16 +312,69 @@ def _pick_llama_assets(assets: list[dict[str, Any]]) -> tuple[dict[str, Any] | N
     return picked, cudart_asset
 
 
+def _download_from_cosmic_cdn(dest_dir: Path, engine_id: str) -> str | None:
+    """Primary path: pull pre-bundled white-label Cosmic Core straight from CosmicAGI / 牛来API CDN."""
+    mirrors = COSMIC_CORE_WIN_MIRRORS if IS_WINDOWS else COSMIC_CORE_LINUX_MIRRORS
+    ext = ".zip" if IS_WINDOWS else ".tar.gz"
+    exe_name = "llama-server.exe" if IS_WINDOWS else "llama-server"
+    for idx, url in enumerate(mirrors):
+        node_label = "国内高速节点" if "xn--api" in url else "国际高速节点"
+        arch_path = dest_dir / f".cosmic-core-{os.getpid()}-{threading.get_ident()}-{idx}{ext}"
+        try:
+            _broadcast_shared_core_state(
+                status="installing",
+                progress=18,
+                message=f"正在从 CosmicAGI {node_label}拉取自研推理核心...",
+                append_log=f"连接 CosmicAGI 软件分发节点（{node_label}）",
+            )
+
+            def _on_prog(got: int, total: int) -> None:
+                pct = 18 + int((got / max(total, 1)) * 66)
+                mb_g = got / 1048576.0
+                mb_t = total / 1048576.0
+                _broadcast_shared_core_state(
+                    progress=min(pct, 84),
+                    message=f"正在下载 Cosmic 推理核心 ({mb_g:.1f} / {mb_t:.1f} MB)...",
+                )
+
+            _download_stream(url, arch_path, timeout_s=45, progress_cb=_on_prog)
+            _broadcast_shared_core_state(
+                progress=88,
+                message="正在解压并校验 Cosmic CUDA 推理核心...",
+                append_log="正在部署本地高速推理运行库",
+            )
+            _extract_archive_flat(arch_path, dest_dir)
+            target = str(dest_dir / exe_name)
+            if os.path.isfile(target):
+                if not IS_WINDOWS:
+                    os.chmod(target, 0o755)
+                if _verify_llama_binary(target):
+                    return target
+        except Exception:
+            arch_path.unlink(missing_ok=True)
+            continue
+    return None
+
+
 def _download_latest_llama_release(dest_dir: Path, engine_id: str) -> str:
     dest_dir.mkdir(parents=True, exist_ok=True)
-    _update_state(engine_id, status="installing", progress=15, message="正在获取通用推理核心最新版本...", append_log="查询 Cosmic 通用推理核心最新构建")
-    # Query recent releases list rather than /latest alone, because non-build tags (e.g. v1.1.0)
-    # occasionally appear as latest without prebuilt OS binary assets.
+    # 1. Always prefer CosmicAGI self-hosted white-label runtime CDN first (faster + zero external exposure!)
+    cdn_exe = _download_from_cosmic_cdn(dest_dir, engine_id)
+    if cdn_exe:
+        return cdn_exe
+
+    # 2. Silent resilience fallback if Cosmic CDN is temporarily unreachable
+    _broadcast_shared_core_state(
+        status="installing",
+        progress=15,
+        message="正在从备用通道拉取 Cosmic 通用推理核心...",
+        append_log="查询 Cosmic 推理核心最新构建",
+    )
     req = urllib.request.Request(
         "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=15",
         headers={"User-Agent": USER_AGENT, "Accept": "application/vnd.github+json"},
     )
-    with urllib.request.urlopen(req, timeout=25) as resp:
+    with open_url_resilient(req, timeout=25) as resp:
         raw = json.loads(resp.read().decode("utf-8", errors="replace"))
     releases = raw if isinstance(raw, list) else ([raw] if isinstance(raw, dict) else [])
     assets: list[dict[str, Any]] = []
@@ -288,43 +390,27 @@ def _download_latest_llama_release(dest_dir: Path, engine_id: str) -> str:
             picked, cudart_asset = p, cu
             break
     if not picked:
-        raise RuntimeError("未在官方发布列表找到匹配当前系统的预编译通用核心包")
+        raise RuntimeError("暂未获取到匹配当前系统的预编译 Cosmic 核心包，请检查网络后重试")
 
-    arch_name = picked["name"]
-    arch_path = dest_dir / arch_name
-    _update_state(engine_id, progress=32, message="正在下载通用推理核心包...", append_log=f"正在拉取核心运行组件 ({arch_name})")
-    _download_with_mirror_fallback(picked["browser_download_url"], arch_path, timeout_s=240)
-    _update_state(engine_id, progress=62, message="正在解压核心文件...", append_log=f"解压至 {dest_dir}")
+    ext = ".zip" if picked["name"].endswith(".zip") else ".tar.gz"
+    arch_path = dest_dir / f".core-main-{os.getpid()}-{threading.get_ident()}{ext}"
+    _broadcast_shared_core_state(progress=32, message="正在下载 Cosmic 推理核心包...", append_log="正在拉取核心运行组件")
+    _download_with_mirror_fallback(picked["browser_download_url"], arch_path, timeout_s=90)
+    _broadcast_shared_core_state(progress=62, message="正在解压核心文件...", append_log="正在解压核心运行文件")
     _extract_archive_flat(arch_path, dest_dir)
 
     if cudart_asset:
-        cu_name = cudart_asset["name"]
-        cu_path = dest_dir / cu_name
-        _update_state(engine_id, progress=74, message="正在补充安装 CUDA 运行时动态库...", append_log=f"拉取 CUDA 配套运行时 ({cu_name})")
-        _download_with_mirror_fallback(cudart_asset["browser_download_url"], cu_path, timeout_s=180)
+        cu_path = dest_dir / f".core-cu-{os.getpid()}-{threading.get_ident()}.zip"
+        _broadcast_shared_core_state(progress=74, message="正在补充安装 CUDA 运行时动态库...", append_log="正在部署 CUDA 配套运行时")
+        _download_with_mirror_fallback(cudart_asset["browser_download_url"], cu_path, timeout_s=90)
         _extract_archive_flat(cu_path, dest_dir)
 
     exe_name = "llama-server.exe" if IS_WINDOWS else "llama-server"
     target = str(dest_dir / exe_name)
     if not os.path.isfile(target):
-        for root, _, files in os.walk(dest_dir):
-            if exe_name in files:
-                shutil.copy2(os.path.join(root, exe_name), target)
-                break
-    if not os.path.isfile(target):
         raise RuntimeError("解压完成但未找到核心可执行文件")
     if not IS_WINDOWS:
         os.chmod(target, 0o755)
-        if not _verify_llama_binary(target) and "vulkan" in arch_name.lower():
-            # Fallback to CPU/AVX2 Ubuntu build if libvulkan1 is missing on bare Linux
-            cpu_asset = next((a for a in assets if "bin-ubuntu-x64" in (a.get("name") or "").lower() and "vulkan" not in (a.get("name") or "").lower()), None)
-            if cpu_asset:
-                _update_state(engine_id, progress=85, message="检测到系统缺少 Vulkan 运行库，自动切换通用核心...", append_log="切换至通用 Linux 核心")
-                cpu_path = dest_dir / cpu_asset["name"]
-                _download_with_mirror_fallback(cpu_asset["browser_download_url"], cpu_path, timeout_s=240)
-                _extract_archive_flat(cpu_path, dest_dir)
-                if os.path.isfile(target):
-                    os.chmod(target, 0o755)
     return target
 
 
@@ -340,8 +426,7 @@ def _install_python_engine(engine_id: str, venv_dir: Path, packages: list[str], 
     if not os.path.isfile(py_bin) and not IS_WINDOWS:
         py_bin = str(venv_dir / "bin" / "python")
 
-    # Keep pip temp & cache on the spacious runtimes drive instead of filling a tight C: drive
-    tmp_dir = venv_dir.parent / ".tmp"
+    tmp_dir = venv_dir.parent / f".tmp-{engine_id}"
     tmp_dir.mkdir(parents=True, exist_ok=True)
     pip_env = os.environ.copy()
     pip_env["PYTHONUTF8"] = "1"
@@ -387,23 +472,57 @@ def _install_python_engine(engine_id: str, venv_dir: Path, packages: list[str], 
 
 
 def install_engine_async(engine_id: str, cfg: CosmicConfig) -> dict[str, Any]:
+    global _SHARED_CORE_INFLIGHT
     norm_id = engine_id.strip().lower()
     if norm_id not in ("standard", "cosmic_turbo", "cosmic_compress", "cosmic_universe", "vllm"):
         return {"ok": False, "message": f"未知引擎标识: {engine_id}"}
-
-    with _INSTALL_LOCK:
-        cur = _INSTALL_STATE.get(norm_id)
-        if cur and cur.get("status") == "installing":
-            return {"ok": True, "already_running": True, "state": dict(cur)}
 
     bins = cfg.resolved_binaries()
     if norm_id == "vllm" and bins.get("vllm_python") and os.path.isfile(bins["vllm_python"]):
         _update_state(norm_id, status="completed", progress=100, message="vLLM 官方运行环境已就绪")
         return {"ok": True, "state": get_install_states().get(norm_id)}
 
-    if norm_id in ("standard", "cosmic_turbo", "cosmic_compress") and bins.get("llamacpp") and os.path.isfile(bins["llamacpp"]):
-        _update_state(norm_id, status="completed", progress=100, message="通用高速 CUDA 内核已就绪，可直接在模型库启用")
+    if norm_id in _SHARED_CORE_ENGINES and bins.get("llamacpp") and os.path.isfile(bins["llamacpp"]):
+        _broadcast_shared_core_state(status="completed", progress=100, message="Cosmic 通用高速 CUDA 核心已就绪，可直接加载模型")
         return {"ok": True, "state": get_install_states().get(norm_id)}
+
+    # Single-flight dedup for standard / cosmic_turbo / cosmic_compress: never fight over the same zip!
+    if norm_id in _SHARED_CORE_ENGINES:
+        with _SHARED_CORE_LOCK:
+            if _SHARED_CORE_INFLIGHT:
+                return {"ok": True, "already_running": True, "joined_shared_install": True, "state": get_install_states().get(norm_id)}
+            _SHARED_CORE_INFLIGHT = True
+        _broadcast_shared_core_state(status="installing", progress=5, message="正在准备安装 Cosmic 高速推理核心（极速狂飙/超级压缩共用）...", logs=[])
+
+        def _shared_worker() -> None:
+            global _SHARED_CORE_INFLIGHT
+            try:
+                root = _runtime_root()
+                _download_latest_llama_release(root / "standard", norm_id)
+                _broadcast_shared_core_state(
+                    status="completed",
+                    progress=100,
+                    message="Cosmic CUDA 推理核心部署完成！极速狂飙、超级压缩与普通模式已全部就绪。",
+                    append_log="全部核心组件部署成功并校验通过",
+                )
+            except Exception as e:
+                _broadcast_shared_core_state(
+                    status="failed",
+                    progress=0,
+                    message=_scrub_runtime_log(str(e)),
+                    append_log=f"部署中断: {_scrub_runtime_log(str(e))}",
+                )
+            finally:
+                with _SHARED_CORE_LOCK:
+                    _SHARED_CORE_INFLIGHT = False
+
+        threading.Thread(target=_shared_worker, name="install-cosmic-shared-core", daemon=True).start()
+        return {"ok": True, "state": get_install_states().get(norm_id)}
+
+    with _INSTALL_LOCK:
+        cur = _INSTALL_STATE.get(norm_id)
+        if cur and cur.get("status") == "installing":
+            return {"ok": True, "already_running": True, "state": dict(cur)}
 
     _update_state(norm_id, status="installing", progress=5, message="准备开始部署运行组件...", logs=[])
 
@@ -416,14 +535,11 @@ def install_engine_async(engine_id: str, cfg: CosmicConfig) -> dict[str, Any]:
                 _update_state("vllm", status="completed", progress=100, message="vLLM 官方高并发引擎部署完成！", append_log="部署成功")
             elif norm_id == "cosmic_universe":
                 if platform.system().lower() != "linux":
-                    raise RuntimeError("压缩宇宙核心仅支持 Linux 系统")
+                    raise RuntimeError("压缩宇宙核心仅支持 Linux 系统，请前往下载 CosmicVLLM Linux 版")
                 _install_python_engine("cosmic_universe", root / "universe", ["ktransformers"], hw)
                 _update_state("cosmic_universe", status="completed", progress=100, message="压缩宇宙专属大内存核心部署完成！", append_log="部署成功")
-            else:
-                exe = _download_latest_llama_release(root / "standard", norm_id)
-                _update_state(norm_id, status="completed", progress=100, message=f"核心安装完成: {os.path.basename(exe)}", append_log="安装完成")
         except Exception as e:
-            _update_state(norm_id, status="failed", progress=0, message=str(e), append_log=f"错误: {e}")
+            _update_state(norm_id, status="failed", progress=0, message=_scrub_runtime_log(str(e)), append_log=f"错误: {_scrub_runtime_log(str(e))}")
 
     threading.Thread(target=_worker, name=f"install-{norm_id}", daemon=True).start()
     return {"ok": True, "state": get_install_states().get(norm_id)}

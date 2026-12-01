@@ -1,4 +1,4 @@
-import { contextBridge } from "electron";
+import { contextBridge, ipcRenderer } from "electron";
 
 function readApiBase(): string {
   const flag = process.argv.find((a) => a.startsWith("--cosmic-api="));
@@ -8,6 +8,9 @@ function readApiBase(): string {
 contextBridge.exposeInMainWorld("cosmic", {
   apiBase: readApiBase(),
   platform: process.platform,
+  setTheme: (theme: "dark" | "light") => {
+    ipcRenderer.send("cosmic:set-theme", theme);
+  },
   versions: {
     electron: process.versions.electron,
     chrome: process.versions.chrome,
@@ -18,5 +21,6 @@ contextBridge.exposeInMainWorld("cosmic", {
 export interface CosmicBridge {
   apiBase: string;
   platform: string;
+  setTheme: (theme: "dark" | "light") => void;
   versions: { electron: string; chrome: string; node: string };
 }

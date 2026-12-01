@@ -160,11 +160,18 @@ class CosmicVLLMV2Tests(unittest.TestCase):
     def test_windows_vs_linux_editions_zero_leak(self):
         win = self.client.get("/api/engines?edition=windows").json()
         win_ids = {e["id"] for e in win["engines"]}
-        self.assertEqual(win_ids, {"cosmic_turbo", "cosmic_compress", "vllm", "standard"})
+        # v2.4.0: cosmic_universe is shown transparently on Windows as Linux-exclusive
+        self.assertEqual(win_ids, {"cosmic_turbo", "cosmic_compress", "cosmic_universe", "vllm", "standard"})
+        win_uni = next(e for e in win["engines"] if e["id"] == "cosmic_universe")
+        self.assertFalse(win_uni["available"])
+        self.assertFalse(win_uni["available_on_edition"])
+        self.assertTrue(win_uni["linux_exclusive"])
 
         lin = self.client.get("/api/engines?edition=linux").json()
         lin_ids = {e["id"] for e in lin["engines"]}
         self.assertEqual(lin_ids, {"cosmic_turbo", "cosmic_compress", "cosmic_universe", "vllm", "standard"})
+        lin_uni = next(e for e in lin["engines"] if e["id"] == "cosmic_universe")
+        self.assertTrue(lin_uni["available_on_edition"])
 
         for payload in (win, lin):
             blob = json.dumps(payload, ensure_ascii=False).lower()
@@ -178,10 +185,16 @@ class CosmicVLLMV2Tests(unittest.TestCase):
 
         win_addon_ids = {a["id"] for a in win_plg["addons"]}
         lin_addon_ids = {a["id"] for a in lin_plg["addons"]}
-        self.assertNotIn("gpu_unlock", win_addon_ids)
+        # v2.4.0: gpu_unlock is displayed visibly on Windows tagged Linux-exclusive
+        self.assertIn("gpu_unlock", win_addon_ids)
         self.assertIn("gpu_unlock", lin_addon_ids)
+        win_gu = next(a for a in win_plg["addons"] if a["id"] == "gpu_unlock")
+        self.assertFalse(win_gu["available_on_edition"])
+        self.assertTrue(win_gu.get("linux_only"))
         self.assertFalse(win_plg["gpu_unlock"]["platform_supported"])
         self.assertTrue(lin_plg["gpu_unlock"]["platform_supported"])
+        self.assertIn("pending_required_count", win_plg)
+        self.assertIn("pending_required_count", lin_plg)
 
         for payload in (win_plg, lin_plg):
             blob = json.dumps(payload, ensure_ascii=False).lower()
@@ -314,6 +327,7 @@ class CosmicVLLMV2Tests(unittest.TestCase):
     def test_2fa_flow_token_does_not_raise_unbound_local_is_phone(self):
         class _DummyResp:
             status = 200
+            headers = None
             def __enter__(self): return self
             def __exit__(self, *a): return False
             def read(self):
@@ -322,7 +336,7 @@ class CosmicVLLMV2Tests(unittest.TestCase):
                     "data": {"user": {"id": "u-1", "username": "mark", "display_name": "Mark"}},
                 }).encode("utf-8")
 
-        with mock.patch("urllib.request.urlopen", return_value=_DummyResp()):
+        with mock.patch("cosmicvllm.tunnel.open_url_resilient", return_value=_DummyResp()):
             res = login_cosmicapi_with_password(
                 site="cn",
                 identifier="mark",
@@ -365,7 +379,11 @@ class CosmicVLLMV2Tests(unittest.TestCase):
                     addons = get_addons(cfg, hw, edition="linux")
                     fa = next(a for a in addons if a["id"] == "flash_attention")
                     self.assertTrue(fa["installed"])
-                    self.assertEqual(fa["action_label"], "已就绪")
+                    self.assertTrue(fa.get("builtin_ready"))
+                    self.assertEqual(fa["action_label"], "已安装 · 自动就绪")
+                    tq = next(a for a in addons if a["id"] == "turboquant")
+                    self.assertTrue(tq["installed"])
+                    self.assertTrue(tq.get("builtin_ready"))
                     td = next(a for a in addons if a["id"] == "todesk_addon")
                     self.assertTrue(td["available_on_edition"])
 
@@ -738,6 +756,64 @@ class CosmicVLLMV2Tests(unittest.TestCase):
             mock_eject.assert_called_once()
             mock_start.assert_called_once_with(port=7860)
             self.assertEqual(r200.json().get("ejected_runtime_model"), "Qwen3.8-27B-UD-Q4_K_M")
+
+    def test_v24_profile_avatar_3tier_calc_and_retry(self):
+        # 1. 3-tier context calculator with repo_id & native max_ctx_k
+        r_max = self.client.post(
+            "/api/calculator/estimate",
+            json={
+                "gpu_model": "rtx_5080_16g",
+                "gpu_count": 1,
+                "ram_gb": 24,
+                "pcie_gen": 5,
+                "ram_type": "ddr5",
+                "ram_channels": 2,
+                "ssd_gb": 1000,
+                "hdd_gb": 0,
+                "quant_level": "q4",
+                "concurrency": 1,
+                "context_tier": "max",
+                "edition": "windows",
+            },
+        )
+        self.assertEqual(r_max.status_code, 200)
+        d = r_max.json()
+        self.assertEqual(d["inputs"]["context_tier"], "max")
+        m35 = next(m for m in d["models"] if m["id"] == "m-35b-moe")
+        self.assertTrue(bool(m35.get("repo_id")))
+        self.assertIn("context_tiers", m35)
+        self.assertGreaterEqual(m35["context_tiers"]["max"]["ctx_k"], m35["context_tiers"]["mid"]["ctx_k"])
+        self.assertGreater(
+            m35["context_tiers"]["min"]["decode_tps"],
+            m35["context_tiers"]["max"]["decode_tps"],
+        )
+
+        # 2. Profile view, nickname update, avatar upload + local serve
+        with mock.patch("cosmicvllm.tunnel.open_url_resilient", side_effect=RuntimeError("offline")):
+            prof = self.client.get("/api/account/profile")
+            self.assertEqual(prof.status_code, 200)
+            self.assertEqual(prof.json()["username"], "test-user")
+
+            upd = self.client.put("/api/account/profile", json={"display_name": "Mark Pro"})
+            self.assertEqual(upd.status_code, 200)
+            self.assertEqual(upd.json()["display_name"], "Mark Pro")
+
+            # Tiny valid 1x1 PNG data URL
+            png_1x1 = (
+                "data:image/png;base64,"
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+            )
+            av = self.client.post("/api/account/avatar", json={"data_url": png_1x1, "filename": "mark.png"})
+            self.assertEqual(av.status_code, 200)
+            self.assertTrue(av.json()["ok"])
+
+            av_get = self.client.get("/api/account/avatar/local")
+            self.assertEqual(av_get.status_code, 200)
+            self.assertEqual(av_get.headers["content-type"], "image/png")
+
+        # 3. Hub avatar proxy rejects non-allowlisted host safely
+        bad_av = self.client.get("/api/hub/avatar?url=https://evil.example.com/x.png")
+        self.assertEqual(bad_av.status_code, 403)
 
 
 if __name__ == "__main__":

@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import gsap from "gsap";
 import { useGSAP } from "@gsap/react";
-import { api, fmtBytes, fmtCount } from "../lib/api";
+import { api, fmtBytes, fmtCount, hubAvatarProxyUrl } from "../lib/api";
 import type { DownloadTask, FeaturedModel, HubFileItem, HubModelItem } from "../types";
 import { IconBolt, IconDownload, IconFolder, IconRefresh, IconSearch, IconTrash, IconX, ModelBrandIcon } from "../components/Icons";
 
@@ -13,6 +13,29 @@ interface Props {
 type HubSource = "modelscope" | "github" | "huggingface";
 
 const QUICK_QUERIES = ["Qwen3", "DeepSeek", "Llama", "GGUF", "MoE", "Gemma"];
+
+const HubAvatar: React.FC<{ avatarUrl?: string; vendor?: string; name: string }> = ({ avatarUrl, vendor, name }) => {
+  const [failed, setFailed] = useState(false);
+  const proxied = hubAvatarProxyUrl(avatarUrl);
+  if (proxied && !failed) {
+    return (
+      <div className="model-avatar-lg">
+        <img
+          src={proxied}
+          alt={name}
+          loading="lazy"
+          referrerPolicy="no-referrer"
+          onError={() => setFailed(true)}
+        />
+      </div>
+    );
+  }
+  return (
+    <div className="model-avatar-lg">
+      <ModelBrandIcon vendor={vendor} name={name} size={46} />
+    </div>
+  );
+};
 
 export const DiscoverView: React.FC<Props> = ({ downloads, onRefreshDownloads }) => {
   const rootRef = useRef<HTMLDivElement | null>(null);
@@ -329,9 +352,17 @@ export const DiscoverView: React.FC<Props> = ({ downloads, onRefreshDownloads })
                     >
                       {t.status === "downloading"
                         ? `${t.progress_pct.toFixed(1)}% · ${fmtBytes(t.speed_bps)}/s`
-                        : t.status === "completed"
-                          ? "已入库就绪"
-                          : t.status}
+                        : t.status === "queued"
+                          ? "连接下载源..."
+                          : t.status === "verifying"
+                            ? "SHA256 校验中..."
+                            : t.status === "completed"
+                              ? "已入库就绪"
+                              : t.status === "paused"
+                                ? "已暂停"
+                                : t.status === "cancelled"
+                                  ? "已取消"
+                                  : "下载失败"}
                     </span>
                     {["queued", "downloading"].includes(t.status) ? (
                       <button
@@ -342,15 +373,35 @@ export const DiscoverView: React.FC<Props> = ({ downloads, onRefreshDownloads })
                         取消
                       </button>
                     ) : (
-                      <button
-                        type="button"
-                        className="btn btn-sm"
-                        onClick={() => api.deleteDownload(t.id).then(onRefreshDownloads)}
-                      >
-                        <IconTrash size={12} />
-                      </button>
+                      <>
+                        {["failed", "paused", "cancelled"].includes(t.status) && (
+                          <button
+                            type="button"
+                            className="btn btn-primary btn-sm"
+                            onClick={() => api.retryDownload(t.id).then(onRefreshDownloads)}
+                          >
+                            <IconRefresh size={12} />
+                            重试
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          onClick={() => api.deleteDownload(t.id).then(onRefreshDownloads)}
+                        >
+                          <IconTrash size={12} />
+                        </button>
+                      </>
                     )}
                   </div>
+                </div>
+                <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11.5, fontFamily: "var(--font-mono)", color: "var(--ink-muted)" }}>
+                  <span>
+                    {fmtBytes(t.downloaded_bytes)} {t.total_bytes > 0 ? `/ ${fmtBytes(t.total_bytes)}` : ""}
+                  </span>
+                  <span>
+                    {t.status === "downloading" && t.eta_seconds ? `预计剩余 ${Math.ceil(t.eta_seconds)}s` : `${(t.progress_pct || 0).toFixed(1)}%`}
+                  </span>
                 </div>
                 <div className="progress-track">
                   <div className="progress-fill" style={{ width: `${Math.min(100, t.progress_pct || 0)}%` }} />
@@ -384,8 +435,8 @@ export const DiscoverView: React.FC<Props> = ({ downloads, onRefreshDownloads })
                   style={{ display: "flex", flexDirection: "column", gap: 10 }}
                 >
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 10 }}>
-                    <div style={{ display: "flex", alignItems: "flex-start", gap: 10, minWidth: 0, flex: 1 }}>
-                      <ModelBrandIcon vendor={item.vendor} name={item.repo_id} size={36} />
+                    <div style={{ display: "flex", alignItems: "flex-start", gap: 12, minWidth: 0, flex: 1 }}>
+                      <HubAvatar avatarUrl={item.avatar_url} vendor={item.vendor} name={item.repo_id} />
                       <div style={{ minWidth: 0 }}>
                         <div style={{ fontWeight: 800, fontSize: 14.5, color: "var(--ink)", wordBreak: "break-word" }}>
                           {item.name}
@@ -468,8 +519,8 @@ export const DiscoverView: React.FC<Props> = ({ downloads, onRefreshDownloads })
                   style={{ display: "flex", flexDirection: "column", gap: 10 }}
                 >
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 10 }}>
-                    <div style={{ display: "flex", alignItems: "flex-start", gap: 10, minWidth: 0, flex: 1 }}>
-                      <ModelBrandIcon vendor={f.vendor} name={f.title} size={38} />
+                    <div style={{ display: "flex", alignItems: "flex-start", gap: 12, minWidth: 0, flex: 1 }}>
+                      <HubAvatar avatarUrl={f.avatar_url} vendor={f.vendor} name={f.title} />
                       <div style={{ minWidth: 0 }}>
                         <div style={{ fontWeight: 800, fontSize: 14.5, color: "var(--ink)" }}>{f.title}</div>
                         <div style={{ fontSize: 11.5, fontFamily: "var(--font-mono)", color: "var(--ink-muted)" }}>

@@ -5,7 +5,8 @@ export type NavTab =
   | "discover"
   | "calculator"
   | "plugins"
-  | "finetune";
+  | "finetune"
+  | "profile";
 
 export type PerformanceModeId = "max_speed" | "balanced" | "memory_tier";
 
@@ -107,6 +108,7 @@ export interface EngineInfo {
   role: string;
   description: string;
   available: boolean;
+  available_on_edition?: boolean;
   bundled?: boolean;
   linux_exclusive?: boolean;
   runtime_tier?: "dedicated" | "native_builtin" | "not_installed";
@@ -155,6 +157,8 @@ export interface HubModelItem {
   owner: string;
   name: string;
   vendor?: string;
+  avatar_url?: string;
+  org_name?: string;
   chinese_name: string;
   description: string;
   downloads: number;
@@ -183,6 +187,7 @@ export interface FeaturedModel {
   id: string;
   title: string;
   vendor?: string;
+  avatar_url?: string;
   source: "modelscope" | "github" | "huggingface";
   alt_modelscope_id: string;
   category: PerformanceModeId;
@@ -217,6 +222,7 @@ export interface AddonItem {
   name: string;
   category: string;
   installed: boolean;
+  builtin_ready?: boolean;
   available_on_edition: boolean;
   linux_only: boolean;
   requires_sudo?: boolean;
@@ -301,6 +307,8 @@ export interface PluginsPayload {
     note: string;
   };
   addons: AddonItem[];
+  pending_required_count?: number;
+  pending_required_items?: { id: string; name: string; reason: string }[];
   turboquant: {
     installed: boolean;
     enabled: boolean;
@@ -407,14 +415,59 @@ export interface GateInfo {
   default_site?: "global" | "cn";
 }
 
+export interface CosmicProfilePayload {
+  site: "global" | "cn";
+  site_label: string;
+  origin: string;
+  wallet_url: string;
+  currency: string;
+  quota_per_unit: number;
+  account_id: string;
+  username: string;
+  display_name: string;
+  email: string;
+  phone: string;
+  group: string;
+  avatar_url: string;
+  local_avatar_url: string;
+  auth_method: string;
+  balance_live: boolean;
+  quota: number | null;
+  used_quota: number | null;
+  balance_amount: number | null;
+  used_amount: number | null;
+  subscription: {
+    active: boolean;
+    plan_name: string;
+    expires_at?: string | number;
+    remaining_quota?: number | string | null;
+    raw_status?: string;
+  } | null;
+  sync_note: string;
+  channel_bound: boolean;
+  channel?: CloudChannel | null;
+  tunnel_connected: boolean;
+  tunnel_dashboard_url: string;
+  device_id: string;
+}
+
+export interface CalcContextTierEntry {
+  ctx_k: number;
+  decode_tps: number;
+  status: "ready" | "playable" | "slow" | "insufficient";
+}
+
 export interface HardwareCalcModelRow {
   id: string;
   name: string;
   example: string;
+  repo_id?: string;
   params_b: number;
   active_b: number;
   size_gib: number;
   is_moe: boolean;
+  native_max_ctx_k?: number;
+  applied_ctx_k?: number;
   status: "ready" | "playable" | "slow" | "insufficient";
   tier_label: string;
   mode_label: string;
@@ -425,6 +478,11 @@ export interface HardwareCalcModelRow {
   concurrent_per_user_tps: number;
   total_concurrent_tps: number;
   max_context_k: number;
+  context_tiers?: {
+    min: CalcContextTierEntry;
+    mid: CalcContextTierEntry;
+    max: CalcContextTierEntry;
+  };
   kv_cache_gib?: number;
   kv_active_total_gib?: number;
   vram_hit_pct: number;
@@ -449,6 +507,7 @@ export interface HardwareCalcPayload {
     quant_level: "q4" | "q8" | "fp16";
     concurrency: number;
     context_k: number;
+    context_tier?: "min" | "mid" | "max" | "custom";
     linux_gpu_unlock: boolean;
     gpu_supports_unlock: boolean;
   };

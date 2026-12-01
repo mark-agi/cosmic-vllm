@@ -3,6 +3,7 @@ import type {
   AddonTask,
   CloudChannel,
   CosmicAccountStatus,
+  CosmicProfilePayload,
   DownloadTask,
   DriverCheckResult,
   EngineInfo,
@@ -25,7 +26,11 @@ import type {
 
 declare global {
   interface Window {
-    cosmic?: { apiBase: string; platform: string };
+    cosmic?: {
+      apiBase: string;
+      platform: string;
+      setTheme?: (theme: "dark" | "light") => void;
+    };
     __COSMIC_BASE_PATH__?: string;
   }
 }
@@ -43,6 +48,11 @@ export function getApiBase(): string {
     return "";
   }
   return "http://127.0.0.1:1234";
+}
+
+export function hubAvatarProxyUrl(url?: string): string {
+  if (!url || !url.startsWith("http")) return "";
+  return `${getApiBase()}/api/hub/avatar?url=${encodeURIComponent(url)}`;
 }
 
 export function formatEngineLabel(engineId?: string | null): string {
@@ -206,6 +216,22 @@ export const api = {
     }),
   accountUnbindChannel: () => req<{ ok: boolean }>("/api/account/unbind-channel", { method: "POST" }),
   accountLogout: () => req<{ ok: boolean }>("/api/account/logout", { method: "POST" }),
+  accountProfile: () => req<CosmicProfilePayload>("/api/account/profile"),
+  updateAccountProfile: (display_name: string) =>
+    req<{ ok: boolean; display_name: string; cloud_synced: boolean; message: string }>("/api/account/profile", {
+      method: "PUT",
+      body: JSON.stringify({ display_name }),
+    }),
+  uploadAccountAvatar: (data_url: string, filename = "avatar.png") =>
+    req<{ ok: boolean; local_avatar_url: string; avatar_url: string; cloud_synced: boolean; message: string }>(
+      "/api/account/avatar",
+      { method: "POST", body: JSON.stringify({ data_url, filename }) },
+    ),
+  accountSwitchSite: (site: "global" | "cn") =>
+    req<{ ok: boolean; auth_url: string; state: string; site: string; origin: string }>("/api/account/switch-site", {
+      method: "POST",
+      body: JSON.stringify({ site }),
+    }),
   // Hardware Tokens Calculator
   estimateHardware: (payload: {
     gpu_model: string;
@@ -219,6 +245,7 @@ export const api = {
     quant_level: "q4" | "q8" | "fp16";
     concurrency: number;
     context_k: number;
+    context_tier?: "min" | "mid" | "max" | "custom";
     linux_gpu_unlock: boolean;
     edition?: "windows" | "linux";
   }) =>
@@ -251,6 +278,7 @@ export const api = {
     expected_sha256?: string;
   }) => req<DownloadTask>("/api/downloads", { method: "POST", body: JSON.stringify(payload) }),
   cancelDownload: (id: string) => req<DownloadTask>(`/api/downloads/${id}/cancel`, { method: "POST" }),
+  retryDownload: (id: string) => req<DownloadTask>(`/api/downloads/${id}/retry`, { method: "POST" }),
   deleteDownload: (id: string) => req<{ deleted: boolean }>(`/api/downloads/${id}`, { method: "DELETE" }),
   gatewayLogs: () => req<{ entries: GatewayLogEntry[] }>("/api/gateway/logs"),
   finetuneStatus: () => req<FinetuneStatus>("/api/finetune/status"),

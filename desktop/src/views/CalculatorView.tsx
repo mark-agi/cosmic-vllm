@@ -3,11 +3,13 @@ import gsap from "gsap";
 import { useGSAP } from "@gsap/react";
 import { api } from "../lib/api";
 import type { HardwareCalcPayload, HardwareSnapshot } from "../types";
-import { IconBolt, IconRefresh, IconSearch } from "../components/Icons";
+import { IconBolt, IconDownload, IconRefresh, IconSearch } from "../components/Icons";
 
 interface Props {
   hardware: HardwareSnapshot | null;
   edition: "windows" | "linux";
+  onRefreshDownloads?: () => void;
+  onNavigateToDiscover?: () => void;
 }
 
 function parseIntStrict(raw: string, fallback: number, min: number, max: number): number {
@@ -56,8 +58,9 @@ function matchHardwareGpuId(gpuName: string, totalVramGib: number): string {
   return "rtx_3080_20g";
 }
 
-export const CalculatorView: React.FC<Props> = ({ hardware, edition }) => {
+export const CalculatorView: React.FC<Props> = ({ hardware, edition, onRefreshDownloads, onNavigateToDiscover }) => {
   const rootRef = useRef<HTMLDivElement | null>(null);
+  const autoSyncedRef = useRef(false);
 
   const [gpuModel, setGpuModel] = useState("rtx_4090_48g");
   const [gpuFilter, setGpuFilter] = useState("");
@@ -68,14 +71,16 @@ export const CalculatorView: React.FC<Props> = ({ hardware, edition }) => {
   const [pcieGen, setPcieGen] = useState<number>(4);
   const [ssdGbStr, setSsdGbStr] = useState("1000");
   const [hddGbStr, setHddGbStr] = useState("4000");
-  const [concurrencyStr, setConcurrencyStr] = useState("4");
-  const [contextKStr, setContextKStr] = useState("16");
+  const [concurrencyStr, setConcurrencyStr] = useState("1");
+  const [contextTier, setContextTier] = useState<"min" | "mid" | "max">("mid");
   const [quantLevel, setQuantLevel] = useState<"q4" | "q8" | "fp16">("q4");
   const [gpuUnlock, setGpuUnlock] = useState<boolean>(edition === "linux");
   const [onlyRunnable, setOnlyRunnable] = useState<boolean>(false);
 
   const [data, setData] = useState<HardwareCalcPayload | null>(null);
   const [loading, setLoading] = useState(false);
+  const [dlBusyId, setDlBusyId] = useState<string | null>(null);
+  const [dlToast, setDlToast] = useState<{ ok: boolean; msg: string } | null>(null);
 
   const gpuCount = parseIntStrict(gpuCountStr, 1, 1, 64);
   const ramGb = parseIntStrict(ramGbStr, 128, 8, 16384);
@@ -83,7 +88,6 @@ export const CalculatorView: React.FC<Props> = ({ hardware, edition }) => {
   const ssdGb = parseIntStrict(ssdGbStr, 1000, 0, 65536);
   const hddGb = parseIntStrict(hddGbStr, 4000, 0, 131072);
   const concurrency = parseIntStrict(concurrencyStr, 1, 1, 256);
-  const contextK = parseIntStrict(contextKStr, 8, 2, 256);
 
   const syncFromLocalHardware = () => {
     if (!hardware) return;
@@ -94,12 +98,20 @@ export const CalculatorView: React.FC<Props> = ({ hardware, edition }) => {
       setGpuCountStr(String(Math.max(1, hardware.gpus.length)));
       setPcieGen(Math.max(3, Math.min(5, g0.pcie_gen || 4)));
     }
-    setRamGbStr(String(Math.max(16, Math.round(hardware.ram.total_gib))));
+    setRamGbStr(String(Math.max(8, Math.round(hardware.ram.total_gib))));
     const totalDiskGb = hardware.disks.reduce((acc, d) => acc + d.total_gib, 0);
     if (totalDiskGb > 0) {
       setSsdGbStr(String(Math.min(8000, Math.round(totalDiskGb))));
     }
   };
+
+  // Auto-detect local host hardware once when telemetry arrives (zero fake default!)
+  useEffect(() => {
+    if (!hardware || autoSyncedRef.current) return;
+    autoSyncedRef.current = true;
+    syncFromLocalHardware();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [hardware]);
 
   useEffect(() => {
     let alive = true;
@@ -117,7 +129,8 @@ export const CalculatorView: React.FC<Props> = ({ hardware, edition }) => {
           hdd_gb: hddGb,
           quant_level: quantLevel,
           concurrency,
-          context_k: contextK,
+          context_k: contextTier === "min" ? 8 : contextTier === "mid" ? 32 : 256,
+          context_tier: contextTier,
           linux_gpu_unlock: gpuUnlock,
           edition,
         })
@@ -133,7 +146,29 @@ export const CalculatorView: React.FC<Props> = ({ hardware, edition }) => {
       alive = false;
       window.clearTimeout(timer);
     };
-  }, [gpuModel, gpuCount, ramGb, pcieGen, ramType, ramChannels, ssdGb, hddGb, quantLevel, concurrency, contextK, gpuUnlock, edition]);
+  }, [gpuModel, gpuCount, ramGb, pcieGen, ramType, ramChannels, ssdGb, hddGb, quantLevel, concurrency, contextTier, gpuUnlock, edition]);
+
+  const handleQuickDownloadModel = async (rowId: string, repoId: string, modelLabel: string) => {
+    if (!repoId) return;
+    setDlBusyId(rowId);
+    setDlToast(null);
+    try {
+      const res = await api.hubQuickDownload("modelscope", repoId);
+      const names = (res.selected_files || []).map((f) => f.name).join(" / ");
+      setDlToast({
+        ok: true,
+        msg: `已为「${modelLabel}」自动匹配最优量化并加入下载队列：${names || repoId}`,
+      });
+      onRefreshDownloads?.();
+    } catch (e) {
+      setDlToast({
+        ok: false,
+        msg: `一键下载失败 (${repoId})：${e instanceof Error ? e.message : String(e)}`,
+      });
+    } finally {
+      setDlBusyId(null);
+    }
+  };
 
   useGSAP(
     () => {
@@ -346,13 +381,33 @@ export const CalculatorView: React.FC<Props> = ({ hardware, edition }) => {
           </div>
 
           <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-            <label style={{ fontSize: 12, fontWeight: 700, color: "var(--cyan-600)" }}>模拟并发用户数 (路)</label>
-            <input {...intInputProps(concurrencyStr, setConcurrencyStr)} placeholder="4" />
+            <label style={{ fontSize: 12, fontWeight: 700, color: "var(--cyan-600)" }}>模拟并发用户数 (路 · 默认 1 路独享)</label>
+            <input {...intInputProps(concurrencyStr, setConcurrencyStr)} placeholder="1" />
           </div>
 
-          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-            <label style={{ fontSize: 12, fontWeight: 700, color: "var(--cyan-600)" }}>单路上下文长度 (K tokens)</label>
-            <input {...intInputProps(contextKStr, setContextKStr)} placeholder="16" />
+          <div style={{ gridColumn: "span 2", minWidth: 260, display: "flex", flexDirection: "column", gap: 6 }}>
+            <label style={{ fontSize: 12, fontWeight: 700, color: "var(--cyan-600)" }}>
+              上下文档位（自动按每个模型原生上限测算 · 表格同时展示三档速度）
+            </label>
+            <div className="seg-pills" style={{ width: "100%" }}>
+              {(
+                [
+                  { id: "min", label: "⚡ 最小可用 (4K–8K)" },
+                  { id: "mid", label: "⚖️ 中等均衡 (32K–64K)" },
+                  { id: "max", label: "🚀 拉满原生 (各模型满血)" },
+                ] as const
+              ).map((tier) => (
+                <button
+                  key={tier.id}
+                  type="button"
+                  style={{ flex: 1 }}
+                  className={`seg-btn ${contextTier === tier.id ? "active" : ""}`}
+                  onClick={() => setContextTier(tier.id)}
+                >
+                  {tier.label}
+                </button>
+              ))}
+            </div>
           </div>
 
           <div style={{ gridColumn: "span 2", minWidth: 260, display: "flex", flexDirection: "column", gap: 6 }}>
@@ -403,7 +458,8 @@ export const CalculatorView: React.FC<Props> = ({ hardware, edition }) => {
             {data ? (data.summary.max_deployable_b > 0 ? formatParams(data.summary.max_deployable_b) : "不足") : "—"}
           </div>
           <div className="kpi-sub">
-            {data?.inputs.gpu_count || 1} × {data?.inputs.gpu_name || "GPU"} · {quantLevel.toUpperCase()} · {contextK}K 上下文
+            {data?.inputs.gpu_count || 1} × {data?.inputs.gpu_name || "GPU"} · {quantLevel.toUpperCase()} ·{" "}
+            {contextTier === "min" ? "最小可用上下文" : contextTier === "mid" ? "中等均衡上下文" : "拉满原生上下文"}
           </div>
         </div>
         <div className="kpi-tile calc-kpi">
@@ -421,10 +477,35 @@ export const CalculatorView: React.FC<Props> = ({ hardware, edition }) => {
             {data ? `${data.summary.peak_total_tps} tok/s` : "—"}
           </div>
           <div className="kpi-sub">
-            {concurrency} 人全部总和（非单人速度）· 单路上下文 {contextK}K
+            {concurrency} 人全部总和（非单人速度）· {contextTier === "min" ? "最小档" : contextTier === "mid" ? "中等档" : "满血档"}
           </div>
         </div>
       </div>
+
+      {dlToast && (
+        <div
+          className="glass-card"
+          style={{
+            padding: "11px 15px",
+            borderColor: dlToast.ok ? "rgba(5,150,105,0.36)" : "rgba(220,38,38,0.36)",
+            color: dlToast.ok ? "var(--ok)" : "var(--danger)",
+            fontSize: 13,
+            fontWeight: 600,
+            display: "flex",
+            justifyContent: "space-between",
+            alignItems: "center",
+            gap: 10,
+            flexWrap: "wrap",
+          }}
+        >
+          <span>{dlToast.msg}</span>
+          {dlToast.ok && onNavigateToDiscover && (
+            <button type="button" className="btn btn-primary btn-sm" onClick={onNavigateToDiscover}>
+              前往模型广场查看进度 →
+            </button>
+          )}
+        </div>
+      )}
 
       {/* Pure Ascending 0.5B -> 3000B Matrix Table */}
       <section style={{ display: "flex", flexDirection: "column", gap: 10 }}>
@@ -456,15 +537,13 @@ export const CalculatorView: React.FC<Props> = ({ hardware, edition }) => {
             <thead>
               <tr>
                 <th>参数规模 & 代表模型</th>
-                <th>权重 / KV体积</th>
-                <th>部署状态 / 推理模式</th>
-                <th>单人速度 (1路独享)</th>
-                <th>首字速度 (Prefill)</th>
-                <th>上限并发 (防OOM)</th>
-                <th>{concurrency}路 · 每人速度</th>
-                <th>{concurrency}路 · 合计总吞吐</th>
-                <th>最大上下文</th>
+                <th>权重 / KV</th>
+                <th>状态 / 模式</th>
+                <th>三档上下文单人速度</th>
+                <th>首字 / 并发上限</th>
+                <th>{concurrency}路总吞吐</th>
                 <th>加载耗时</th>
+                <th style={{ textAlign: "right" }}>一键下载</th>
               </tr>
             </thead>
             <tbody>
@@ -478,23 +557,24 @@ export const CalculatorView: React.FC<Props> = ({ hardware, edition }) => {
                         ? "warn"
                         : "danger";
                 const speedBarPct = Math.min(100, Math.round((Math.log10(Math.max(1, r.decode_tps)) / 2.7) * 100));
+                const tiers = r.context_tiers;
                 return (
                   <tr key={r.id} style={{ opacity: r.status === "insufficient" ? 0.56 : 1 }}>
                     <td>
-                      <div style={{ display: "flex", alignItems: "center", gap: 7 }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
                         <span style={{ fontWeight: 800, fontFamily: "var(--font-mono)" }}>
                           {r.params_b >= 1000 ? `${r.params_b / 1000}T` : `${r.params_b}B`}
                         </span>
                         <span className={`tag ${r.is_moe ? "indigo" : ""}`} style={{ height: 20, fontSize: 10.5 }}>
-                          {r.is_moe ? `MoE · 激活${r.active_b}B` : "稠密"}
+                          {r.is_moe ? `MoE ${r.active_b}B` : "稠密"}
                         </span>
                       </div>
                       <div style={{ fontSize: 11.5, color: "var(--ink-muted)", marginTop: 2 }}>{r.example}</div>
                     </td>
-                    <td style={{ fontFamily: "var(--font-mono)", fontWeight: 700 }}>
+                    <td style={{ fontFamily: "var(--font-mono)", fontWeight: 700, whiteSpace: "nowrap" }}>
                       <div>{r.size_gib} GiB</div>
                       <div style={{ fontSize: 10.5, fontWeight: 500, color: "var(--ink-muted)" }}>
-                        单路KV {r.kv_cache_gib ?? "—"}G
+                        KV {r.kv_cache_gib ?? "—"}G
                       </div>
                     </td>
                     <td>
@@ -509,45 +589,74 @@ export const CalculatorView: React.FC<Props> = ({ hardware, edition }) => {
                       {r.status === "insufficient" ? (
                         <span style={{ color: "var(--ink-muted)" }}>—</span>
                       ) : (
-                        <div style={{ minWidth: 104 }}>
+                        <div style={{ minWidth: 164 }}>
                           <div style={{ fontFamily: "var(--font-mono)", fontWeight: 800, color: "var(--cyan-600)" }}>
-                            {r.decode_tps} tok/s
+                            {r.decode_tps} tok/s{" "}
+                            <span style={{ fontSize: 10.5, fontWeight: 600, color: "var(--ink-muted)" }}>
+                              ({r.applied_ctx_k ?? r.max_context_k}K / 原生{r.native_max_ctx_k || r.max_context_k}K)
+                            </span>
                           </div>
                           <div className="progress-track" style={{ height: 4, marginTop: 4 }}>
                             <div className="progress-fill" style={{ width: `${speedBarPct}%` }} />
                           </div>
+                          {tiers && (
+                            <div style={{ fontSize: 10.5, fontFamily: "var(--font-mono)", color: "var(--ink-muted)", marginTop: 4, whiteSpace: "nowrap" }}>
+                              低{tiers.min.ctx_k}K:{tiers.min.decode_tps} · 中{tiers.mid.ctx_k}K:{tiers.mid.decode_tps} · 满{tiers.max.ctx_k}K:{tiers.max.decode_tps}
+                            </div>
+                          )}
                         </div>
                       )}
                     </td>
-                    <td style={{ fontFamily: "var(--font-mono)", fontWeight: 700 }}>
+                    <td style={{ fontFamily: "var(--font-mono)", fontWeight: 700, whiteSpace: "nowrap" }}>
                       {r.prefill_tps > 0 ? (
                         <div>
-                          <span>{r.prefill_tps} tok/s</span>
-                          {r.unlock_applied && (
-                            <div style={{ fontSize: 10, color: "var(--ok)", fontWeight: 700 }}>⚡ Unlock +38%</div>
+                          <span>首字 {r.prefill_tps} t/s</span>
+                          <div style={{ fontSize: 10.5, color: r.unlock_applied ? "var(--ok)" : "var(--ink-muted)", fontWeight: 600 }}>
+                            上限 {r.max_concurrency} 路{r.unlock_applied ? " · ⚡+38%" : ""}
+                          </div>
+                        </div>
+                      ) : (
+                        "—"
+                      )}
+                    </td>
+                    <td style={{ fontFamily: "var(--font-mono)", fontWeight: 800, color: "var(--indigo-500)", whiteSpace: "nowrap" }}>
+                      {r.total_concurrent_tps > 0 ? (
+                        <div>
+                          <div>{r.total_concurrent_tps} tok/s</div>
+                          {concurrency > 1 && (
+                            <div style={{ fontSize: 10.5, fontWeight: 600, color: "var(--ink-muted)" }}>
+                              每人 {r.concurrent_per_user_tps} t/s
+                            </div>
                           )}
                         </div>
                       ) : (
                         "—"
                       )}
                     </td>
-                    <td style={{ fontFamily: "var(--font-mono)", fontWeight: 800 }}>
-                      {r.max_concurrency > 0 ? `${r.max_concurrency} 路` : "—"}
-                    </td>
-                    <td style={{ fontFamily: "var(--font-mono)", fontWeight: 700, color: "var(--ink-secondary)" }}>
-                      {r.concurrent_per_user_tps > 0 ? `${r.concurrent_per_user_tps} tok/s` : "—"}
-                    </td>
-                    <td style={{ fontFamily: "var(--font-mono)", fontWeight: 800, color: "var(--indigo-500)" }}>
-                      {r.total_concurrent_tps > 0 ? `${r.total_concurrent_tps} tok/s` : "—"}
-                    </td>
-                    <td style={{ fontFamily: "var(--font-mono)", fontWeight: 700 }}>
-                      {r.max_context_k > 0 ? `${r.max_context_k}K` : "—"}
-                    </td>
-                    <td>
+                    <td style={{ whiteSpace: "nowrap" }}>
                       <div style={{ fontFamily: "var(--font-mono)", fontSize: 12 }}>
                         {r.load_seconds >= 60 ? `${(r.load_seconds / 60).toFixed(1)} 分钟` : `${r.load_seconds} 秒`}
                       </div>
                       <div style={{ fontSize: 10.5, color: "var(--ink-muted)" }}>{r.storage_note}</div>
+                    </td>
+                    <td style={{ textAlign: "right", whiteSpace: "nowrap" }}>
+                      {r.repo_id && r.status !== "insufficient" ? (
+                        <button
+                          type="button"
+                          className="btn btn-primary btn-sm"
+                          disabled={dlBusyId === r.id}
+                          onClick={() => void handleQuickDownloadModel(r.id, r.repo_id!, r.example)}
+                          title={`一键从魔搭匹配最优量化并下载 ${r.repo_id}`}
+                          style={{ whiteSpace: "nowrap" }}
+                        >
+                          <IconDownload size={12} />
+                          {dlBusyId === r.id ? "匹配中..." : "一键下载"}
+                        </button>
+                      ) : (
+                        <span style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
+                          {r.status === "insufficient" ? "算力不足" : "—"}
+                        </span>
+                      )}
                     </td>
                   </tr>
                 );

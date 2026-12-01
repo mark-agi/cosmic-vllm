@@ -23,12 +23,12 @@ import {
   IconChevronDown,
   IconDiscover,
   IconFinetune,
-  IconGlobe,
   IconLock,
   IconModels,
   IconPlugins,
   IconStop,
   IconTerminal,
+  IconUser,
 } from "./components/Icons";
 import { LoadModelModal } from "./components/LoadModelModal";
 import { CosmicLoginGate } from "./components/CosmicLoginGate";
@@ -39,6 +39,7 @@ import { DiscoverView } from "./views/DiscoverView";
 import { CalculatorView } from "./views/CalculatorView";
 import { PluginsView } from "./views/PluginsView";
 import { FinetuneView } from "./views/FinetuneView";
+import { ProfileView } from "./views/ProfileView";
 
 gsap.registerPlugin(useGSAP);
 
@@ -100,7 +101,11 @@ export const App: React.FC = () => {
   useEffect(() => {
     if (typeof document !== "undefined") {
       document.documentElement.dataset.theme = theme;
+      if (window.cosmic?.platform === "win32") {
+        document.body.classList.add("platform-win32");
+      }
     }
+    window.cosmic?.setTheme?.(theme);
     try {
       localStorage.setItem("cosmicvllm_theme", theme);
     } catch {
@@ -116,7 +121,7 @@ export const App: React.FC = () => {
     { id: "models", short: "模型库", label: "本地模型库", icon: IconModels },
     { id: "discover", short: "广场", label: "模型广场 (ModelScope / GitHub / HF)", icon: IconDiscover },
     { id: "calculator", short: "计算器", label: "Tokens 算力与并发计算器", icon: IconCalculator },
-    { id: "plugins", short: "硬件", label: edition === "linux" ? "硬件监控 · 五大内核 & Linux 扩展安装" : "硬件监控 · 四大内核 & 驱动扩展安装", icon: IconPlugins },
+    { id: "plugins", short: "组件", label: "基础组件 · 核心引擎 · 驱动与硬件遥测", icon: IconPlugins },
     { id: "finetune", short: "微调", label: "模型微调 (LLaMA-Factory WebUI)", icon: IconFinetune },
   ];
 
@@ -261,6 +266,7 @@ export const App: React.FC = () => {
     : 0;
   const ramPct = hardware ? Math.round(hardware.ram.used_pct) : 0;
   const activeDownloadsCount = downloads.filter((d) => ["queued", "downloading", "verifying"].includes(d.status)).length;
+  const pendingComponentsCount = plugins?.pending_required_count || 0;
   const runtimeModeLabel = runtime?.engine_label || formatEngineLabel(runtime?.engine_id);
   const isModelLoaded = runtime?.status === "ready" && Boolean(runtime.model);
 
@@ -303,7 +309,7 @@ export const App: React.FC = () => {
           type="button"
           className="rail-logo"
           onClick={() => setTab("chat")}
-          title={`CosmicVLLM v2.3.0 · ${edition === "linux" ? "Linux 独立版" : "Windows 独立版"}`}
+          title={`CosmicVLLM v2.4.0 · ${edition === "linux" ? "Linux 独立版" : "Windows 独立版"}`}
           style={{
             padding: 0,
             width: 44,
@@ -343,6 +349,11 @@ export const App: React.FC = () => {
               {item.id === "models" && models.length > 0 && (
                 <span className="rail-badge">{models.length}</span>
               )}
+              {item.id === "plugins" && pendingComponentsCount > 0 && (
+                <span className="rail-badge-danger" title={`有 ${pendingComponentsCount} 项必装基础组件尚未安装`}>
+                  {pendingComponentsCount}
+                </span>
+              )}
             </button>
           );
         })}
@@ -351,21 +362,14 @@ export const App: React.FC = () => {
 
         <button
           type="button"
-          onClick={() => setTab("developer")}
-          title={tunnel?.connected ? `内置穿透在线: ${tunnel.dashboard_url}` : "点击前往一键开启内置内网穿透"}
-          style={{
-            width: 38,
-            height: 38,
-            borderRadius: 12,
-            border: "1px solid var(--line)",
-            background: tunnel?.connected ? "var(--ok-soft)" : "var(--surface-elevated)",
-            color: tunnel?.connected ? "var(--ok)" : "var(--ink-muted)",
-            display: "grid",
-            placeItems: "center",
-            cursor: "pointer",
-          }}
+          className={`rail-btn ${tab === "profile" ? "active" : ""}`}
+          onClick={() => setTab("profile")}
+          title="个人中心 · 头像、余额、换区与账号管理"
+          aria-label="个人中心"
+          aria-current={tab === "profile" ? "page" : undefined}
         >
-          <IconGlobe size={17} />
+          <IconUser size={19} />
+          <span className="rail-btn-label">我的</span>
         </button>
       </nav>
 
@@ -376,7 +380,7 @@ export const App: React.FC = () => {
               <CosmicLogo size={17} />
               CosmicVLLM
             </span>
-            <span className="brand-version">v2.3.0</span>
+            <span className="brand-version">v2.4.0</span>
             <span className="tag" style={{ height: 24, fontSize: 11 }}>
               {edition === "linux" ? "Linux" : "Windows"}
             </span>
@@ -437,8 +441,13 @@ export const App: React.FC = () => {
             </button>
             {account?.logged_in && (
               <>
-                <button type="button" className="btn btn-sm" onClick={() => setTab("developer")} title="已绑定 Cosmic 账号，点击管理远程控制密码与云端算力分区">
-                  ☁️ {account.account?.username || "Cosmic"} · {account.account?.site === "cn" ? "中国站" : "国际站"}
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => setTab("profile")}
+                  title="打开个人中心：修改头像/昵称、查看余额、一键切换中国站/国际站"
+                >
+                  👤 {account.account?.display_name || account.account?.username || "Cosmic"} · {account.account?.site === "cn" ? "中国站" : "国际站"}
                 </button>
                 <button
                   type="button"
@@ -500,7 +509,17 @@ export const App: React.FC = () => {
                 }}
               />
             )}
-            {tab === "calculator" && <CalculatorView hardware={hardware} edition={edition} />}
+            {tab === "calculator" && (
+              <CalculatorView
+                hardware={hardware}
+                edition={edition}
+                onRefreshDownloads={() => {
+                  refreshLive();
+                  refreshStatic();
+                }}
+                onNavigateToDiscover={() => setTab("discover")}
+              />
+            )}
             {tab === "plugins" && (
               <PluginsView
                 hardware={hardware}
@@ -517,6 +536,18 @@ export const App: React.FC = () => {
               <FinetuneView
                 runtime={runtime}
                 onEject={handleEject}
+              />
+            )}
+            {tab === "profile" && (
+              <ProfileView
+                isRemote={isRemote}
+                onRefreshAll={() => {
+                  checkAccountGate();
+                  refreshLive();
+                  refreshStatic();
+                }}
+                onLogout={handleLogout}
+                onNavigate={(t) => setTab(t)}
               />
             )}
           </div>

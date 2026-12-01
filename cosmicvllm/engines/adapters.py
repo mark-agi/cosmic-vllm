@@ -185,30 +185,38 @@ def detect_all_engines(cfg: CosmicConfig, edition: str | None = None) -> list[di
         },
     ]
 
-    if ed == "linux":
-        engines.append({
-            "id": "cosmic_universe",
-            "name": "压缩宇宙",
-            "role": "Linux 专属 · 大内存超巨模型核心",
-            "description": "面向 64GB–1TB+ 大内存 Linux 节点的专属加速核心，全物理核批处理与 NUMA/MoE 混合调度，轻松越级跑百亿至 671B 超大模型。",
-            "available": uni_ok,
-            "bundled": has_cuda_gguf or bool(kt_bin),
-            "installed_local": uni_ok,
-            "runtime_tier": uni_tier,
-            "status_label": uni_status,
-            "installable": not bool(kt_bin),
-            "install_state": install_states.get("cosmic_universe"),
-            "binary": "Cosmic Universe (Linux Native)" if uni_ok else None,
-            "version": "v2.1 · 专用内核" if kt_bin else ("v2.1 · Linux 分层内核就绪" if has_cuda_gguf else "待安装"),
-            "formats": ["gguf", "safetensors"] if kt_bin else ["gguf"],
-            "supports_anthropic": False,
-            "supports_moe_offload": True,
-            "supports_speculative": True,
-            "linux_exclusive": True,
-            "min_driver": "535+ (Linux 原生内核)",
-            "platforms": ["Linux 独立版专属"],
-            "edition_scope": "linux",
-        })
+    engines.append({
+        "id": "cosmic_universe",
+        "name": "压缩宇宙",
+        "role": "Linux 专属 · 大内存超巨模型核心",
+        "description": (
+            "面向 64GB–1TB+ 大内存 Linux 节点的专属加速核心，全物理核批处理与 NUMA/MoE 混合调度，轻松越级跑百亿至 671B 超大模型。"
+            if ed == "linux"
+            else "Linux 原生大内存内核专属（支持 64GB–1TB+ 越级跑 671B 超大模型）。Windows 节点可通过公网穿透直接联动你的 Linux 算力机，或一键下载 CosmicVLLM Linux 版。"
+        ),
+        "available": uni_ok if ed == "linux" else False,
+        "available_on_edition": ed == "linux",
+        "bundled": (has_cuda_gguf or bool(kt_bin)) if ed == "linux" else False,
+        "installed_local": uni_ok if ed == "linux" else False,
+        "runtime_tier": uni_tier if ed == "linux" else "linux_exclusive",
+        "status_label": uni_status if ed == "linux" else "Linux 专属内核",
+        "installable": (not bool(kt_bin)) if ed == "linux" else False,
+        "install_state": install_states.get("cosmic_universe") if ed == "linux" else None,
+        "binary": ("Cosmic Universe (Linux Native)" if uni_ok else None) if ed == "linux" else None,
+        "version": (
+            ("v2.4 · 专用内核" if kt_bin else ("v2.4 · Linux 分层内核就绪" if has_cuda_gguf else "待安装"))
+            if ed == "linux"
+            else "Linux 版专属"
+        ),
+        "formats": ["gguf", "safetensors"] if (ed == "linux" and kt_bin) else ["gguf"],
+        "supports_anthropic": False,
+        "supports_moe_offload": True,
+        "supports_speculative": True,
+        "linux_exclusive": True,
+        "min_driver": "535+ (Linux 原生内核)",
+        "platforms": ["Linux 独立版专属"],
+        "edition_scope": "linux",
+    })
 
     engines.extend([
         {

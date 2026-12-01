@@ -1,10 +1,10 @@
-import { app, BrowserWindow, dialog, shell } from "electron";
+import { app, BrowserWindow, dialog, ipcMain, shell } from "electron";
 import { ChildProcess, spawn, spawnSync } from "node:child_process";
 import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, unlinkSync } from "node:fs";
 import { createServer } from "node:net";
 import { delimiter, dirname, join, resolve } from "node:path";
 
-const APP_VERSION = "2.3.0";
+const APP_VERSION = "2.4.0";
 const IS_DEV = !app.isPackaged;
 const DEFAULT_GATEWAY_PORT = Number(process.env.COSMICVLLM_PORT || "1234");
 
@@ -599,6 +599,8 @@ function stopBackend(): void {
 }
 
 function createWindow(port: number): void {
+  const isWin = process.platform === "win32";
+  const isMac = process.platform === "darwin";
   mainWindow = new BrowserWindow({
     width: 1460,
     height: 920,
@@ -609,6 +611,18 @@ function createWindow(port: number): void {
     title: `CosmicVLLM v${APP_VERSION}`,
     icon: resolveAppIcon(),
     autoHideMenuBar: true,
+    ...(isWin
+      ? {
+          titleBarStyle: "hidden" as const,
+          titleBarOverlay: {
+            color: "#00000000",
+            symbolColor: "#CBD5E1",
+            height: 44,
+          },
+        }
+      : isMac
+        ? { titleBarStyle: "hiddenInset" as const }
+        : {}),
     webPreferences: {
       preload: join(__dirname, "preload.js"),
       contextIsolation: true,
@@ -616,6 +630,24 @@ function createWindow(port: number): void {
       sandbox: false,
       additionalArguments: [`--cosmic-api=http://127.0.0.1:${port}`],
     },
+  });
+
+  ipcMain.removeAllListeners("cosmic:set-theme");
+  ipcMain.on("cosmic:set-theme", (_event, nextTheme: string) => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    const isLight = nextTheme === "light";
+    mainWindow.setBackgroundColor(isLight ? "#F2F7FC" : "#060B16");
+    if (process.platform === "win32" && typeof mainWindow.setTitleBarOverlay === "function") {
+      try {
+        mainWindow.setTitleBarOverlay({
+          color: "#00000000",
+          symbolColor: isLight ? "#0F172A" : "#CBD5E1",
+          height: 44,
+        });
+      } catch {
+        // ignore if unsupported
+      }
+    }
   });
 
   mainWindow.webContents.on("before-input-event", (event, input) => {

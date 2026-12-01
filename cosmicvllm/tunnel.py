@@ -21,6 +21,8 @@ from typing import Any, Callable
 
 import httpx
 
+from .downloads import open_url_resilient
+
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 
@@ -74,7 +76,7 @@ class _MinimalWSSClient:
             f"Connection: Upgrade\r\n"
             f"Sec-WebSocket-Key: {key}\r\n"
             f"Sec-WebSocket-Version: 13\r\n"
-            f"User-Agent: CosmicVLLM/2.3.0\r\n"
+            f"User-Agent: CosmicVLLM/2.4.0\r\n"
             f"\r\n"
         )
         self.writer.write(handshake.encode("ascii"))
@@ -429,7 +431,7 @@ def import_to_local_cosmic_bot(
         "siteOrigin": site_origin,
         "accountId": str(acc.get("account_id") or ""),
         "username": str(acc.get("username") or ""),
-        "importedBy": "CosmicVLLM/2.3.0",
+        "importedBy": "CosmicVLLM/2.4.0",
         "updatedAt": int(time.time() * 1000),
     }
     provider_file.write_text(json.dumps(provider_payload, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -517,18 +519,18 @@ _PENDING_OAUTH: dict[str, dict[str, Any]] = {}
 _PREFERRED_SITE_CACHE: dict[str, Any] = {"ts": 0.0, "site": "cn"}
 
 
-def detect_preferred_site() -> str:
+def detect_preferred_site(force: bool = False) -> str:
     """Detect whether the host can reach cosmicapi.cn directly; fallback cleanly to CN site when geo-restricted."""
     now = time.time()
-    if (now - _PREFERRED_SITE_CACHE["ts"]) < 600:
+    if not force and (now - _PREFERRED_SITE_CACHE["ts"]) < 120:
         return str(_PREFERRED_SITE_CACHE["site"])
     site = "cn"
     try:
         req = urllib.request.Request(
             f"{COSMIC_API_SITES['global']['origin']}/api/status",
-            headers={"User-Agent": "CosmicVLLM/2.0"},
+            headers={"User-Agent": "CosmicVLLM/2.4.0"},
         )
-        with urllib.request.urlopen(req, timeout=4) as resp:
+        with open_url_resilient(req, timeout=4) as resp:
             ct = (resp.headers.get("content-type") or "").lower()
             if resp.status == 200 and "json" in ct:
                 site = "global"
@@ -567,10 +569,10 @@ def start_cosmicapi_oauth(site: str, gateway_port: int) -> dict[str, Any]:
         f"{origin}/api/desktop-auth/start",
         data=payload,
         method="POST",
-        headers={"Content-Type": "application/json", "User-Agent": "CosmicVLLM/2.0"},
+        headers={"Content-Type": "application/json", "User-Agent": "CosmicVLLM/2.4.0"},
     )
     try:
-        with urllib.request.urlopen(req, timeout=12) as resp:
+        with open_url_resilient(req, timeout=12) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
             if raw.lstrip().startswith("<"):
                 raise RuntimeError(_friendly_upstream_error(raw, resp.status, s_key))
@@ -607,9 +609,9 @@ def exchange_cosmicapi_oauth(code: str, state: str) -> dict[str, Any]:
         f"{origin}/api/desktop-auth/exchange",
         data=payload,
         method="POST",
-        headers={"Content-Type": "application/json", "User-Agent": "CosmicVLLM/2.0"},
+        headers={"Content-Type": "application/json", "User-Agent": "CosmicVLLM/2.4.0"},
     )
-    with urllib.request.urlopen(req, timeout=15) as resp:
+    with open_url_resilient(req, timeout=15) as resp:
         data = json.loads(resp.read().decode("utf-8", errors="replace"))
     if not data.get("success"):
         raise RuntimeError(data.get("message") or "CosmicAPI 授权码兑换失败")
@@ -617,11 +619,16 @@ def exchange_cosmicapi_oauth(code: str, state: str) -> dict[str, Any]:
     user = d.get("user") or d
     return {
         "logged_in": True,
+        "auth_method": "oauth",
         "site": flow["site"],
         "origin": origin,
         "account_id": str(user.get("id") or user.get("username") or "cosmic-user"),
         "username": str(user.get("username") or user.get("display_name") or user.get("email") or "Cosmic 用户"),
         "display_name": str(user.get("display_name") or user.get("username") or "Cosmic 用户"),
+        "email": str(user.get("email") or ""),
+        "phone": str(user.get("phone") or ""),
+        "avatar_url": str(user.get("avatar_url") or ""),
+        "group": str(user.get("group") or ""),
         "access_token": str(d.get("access_token") or d.get("token") or ""),
         "logged_in_at": time.time(),
     }
@@ -632,9 +639,9 @@ def _fetch_site_terms_version(origin: str, site_key: str) -> str:
     try:
         req = urllib.request.Request(
             f"{origin}/api/status",
-            headers={"User-Agent": "CosmicVLLM/2.0"},
+            headers={"User-Agent": "CosmicVLLM/2.4.0"},
         )
-        with urllib.request.urlopen(req, timeout=8) as resp:
+        with open_url_resilient(req, timeout=8) as resp:
             data = json.loads(resp.read().decode("utf-8", errors="replace"))
         d = data.get("data") or {}
         ver = str(d.get("service_terms_version") or d.get("terms_version") or "").strip()
@@ -664,6 +671,7 @@ def login_cosmicapi_with_password(
 
     terms_ver = _fetch_site_terms_version(origin, s_key)
     is_phone = False
+    captured_cookies: list[str] = []
 
     def _post_json(path: str, body_dict: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         raw = json.dumps(body_dict).encode("utf-8")
@@ -671,10 +679,16 @@ def login_cosmicapi_with_password(
             f"{origin}{path}",
             data=raw,
             method="POST",
-            headers={"Content-Type": "application/json", "User-Agent": "CosmicVLLM/2.0"},
+            headers={"Content-Type": "application/json", "User-Agent": "CosmicVLLM/2.4.0"},
         )
         try:
-            with urllib.request.urlopen(req, timeout=15) as resp:
+            with open_url_resilient(req, timeout=15) as resp:
+                hdrs = getattr(resp, "headers", None)
+                if hdrs is not None and hasattr(hdrs, "get_all"):
+                    for sc in hdrs.get_all("Set-Cookie") or []:
+                        kv = sc.split(";", 1)[0].strip()
+                        if kv:
+                            captured_cookies.append(kv)
                 txt = resp.read().decode("utf-8", errors="replace")
                 if txt.lstrip().startswith("<"):
                     return resp.status, {"success": False, "message": _friendly_upstream_error(txt, resp.status, s_key)}
@@ -746,6 +760,10 @@ def login_cosmicapi_with_password(
         "login_identifier": ident,
         "email": str(user.get("email") or ""),
         "phone": str(user.get("phone") or (ident if is_phone else "")),
+        "avatar_url": str(user.get("avatar_url") or ""),
+        "group": str(user.get("group") or ""),
+        "access_token": str(d.get("access_token") or d.get("token") or "") if isinstance(d, dict) else "",
+        "session_cookie": "; ".join(captured_cookies),
         "token_verified": True,
         "logged_in_at": time.time(),
     }
@@ -763,9 +781,9 @@ def login_cosmicapi_with_token(site: str, username: str, api_token: str) -> dict
     try:
         req = urllib.request.Request(
             f"{origin}/v1/models",
-            headers={"Authorization": f"Bearer {tok}", "User-Agent": "CosmicVLLM/2.0"},
+            headers={"Authorization": f"Bearer {tok}", "User-Agent": "CosmicVLLM/2.4.0"},
         )
-        with urllib.request.urlopen(req, timeout=10) as r:
+        with open_url_resilient(req, timeout=10) as r:
             verified = r.status == 200
     except urllib.error.HTTPError as he:
         body_txt = ""
@@ -797,6 +815,185 @@ def login_cosmicapi_with_token(site: str, username: str, api_token: str) -> dict
         "access_token_masked": (tok[:6] + "..." + tok[-4:]) if len(tok) > 12 else "已验证",
         "logged_in_at": time.time(),
     }
+
+
+def _auth_headers_for_account(account: dict[str, Any]) -> dict[str, str]:
+    headers = {"User-Agent": "CosmicVLLM/2.4.0", "Accept": "application/json"}
+    tok = str(account.get("access_token") or "").strip()
+    cookie = str(account.get("session_cookie") or "").strip()
+    uid = str(account.get("account_id") or "").strip()
+    if tok:
+        headers["Authorization"] = f"Bearer {tok}"
+    if cookie:
+        headers["Cookie"] = cookie
+    if uid.isdigit():
+        headers["New-Api-User"] = uid
+    return headers
+
+
+def fetch_cosmic_profile(account: dict[str, Any]) -> dict[str, Any]:
+    """Fetch live Cosmic account profile, wallet balance/quota, and Coding Plan subscription."""
+    site = "cn" if account.get("site") == "cn" else "global"
+    origin = str(account.get("origin") or COSMIC_API_SITES[site]["origin"]).rstrip("/")
+    currency = "¥" if site == "cn" else "$"
+    quota_per_unit = 500000.0
+    wallet_url = f"{origin}/wallet"
+
+    # 1. Fetch site status for quota_per_unit / currency
+    try:
+        st_req = urllib.request.Request(f"{origin}/api/status", headers={"User-Agent": "CosmicVLLM/2.4.0"})
+        with open_url_resilient(st_req, timeout=6) as r:
+            st_json = json.loads(r.read().decode("utf-8", errors="replace"))
+        st_d = st_json.get("data") if isinstance(st_json, dict) else {}
+        if isinstance(st_d, dict):
+            if float(st_d.get("quota_per_unit") or 0) > 0:
+                quota_per_unit = float(st_d["quota_per_unit"])
+            if st_d.get("currency_symbol"):
+                currency = str(st_d["currency_symbol"])
+    except Exception:
+        pass
+
+    result: dict[str, Any] = {
+        "site": site,
+        "site_label": COSMIC_API_SITES[site]["label"],
+        "origin": origin,
+        "wallet_url": wallet_url,
+        "currency": currency,
+        "quota_per_unit": quota_per_unit,
+        "account_id": str(account.get("account_id") or ""),
+        "username": str(account.get("username") or "Cosmic 用户"),
+        "display_name": str(account.get("display_name") or account.get("username") or "Cosmic 用户"),
+        "email": str(account.get("email") or ""),
+        "phone": str(account.get("phone") or ""),
+        "group": str(account.get("group") or "default"),
+        "avatar_url": str(account.get("avatar_url") or ""),
+        "auth_method": str(account.get("auth_method") or "oauth"),
+        "balance_live": False,
+        "quota": None,
+        "used_quota": None,
+        "balance_amount": None,
+        "used_amount": None,
+        "subscription": None,
+        "sync_note": "",
+    }
+
+    has_session = bool(str(account.get("access_token") or "").strip() or str(account.get("session_cookie") or "").strip())
+    if not has_session:
+        result["sync_note"] = "当前使用 API Key 登录，如需实时同步钱包余额与修改云端资料，请使用「一键登录 Cosmic」授权。"
+        return result
+
+    hdrs = _auth_headers_for_account(account)
+
+    # 2. Fetch live /api/user/self
+    try:
+        u_req = urllib.request.Request(f"{origin}/api/user/self", headers=hdrs)
+        with open_url_resilient(u_req, timeout=8) as r:
+            u_json = json.loads(r.read().decode("utf-8", errors="replace"))
+        u_d = u_json.get("data") if isinstance(u_json, dict) else None
+        if isinstance(u_d, dict):
+            result["balance_live"] = True
+            if u_d.get("id") is not None:
+                result["account_id"] = str(u_d["id"])
+            if u_d.get("username"):
+                result["username"] = str(u_d["username"])
+            if u_d.get("display_name"):
+                result["display_name"] = str(u_d["display_name"])
+            if u_d.get("email"):
+                result["email"] = str(u_d["email"])
+            if u_d.get("phone"):
+                result["phone"] = str(u_d["phone"])
+            if u_d.get("group"):
+                result["group"] = str(u_d["group"])
+            if u_d.get("avatar_url"):
+                av = str(u_d["avatar_url"])
+                result["avatar_url"] = f"{origin}{av}" if av.startswith("/") else av
+            if u_d.get("quota") is not None:
+                q_val = float(u_d["quota"])
+                result["quota"] = int(q_val)
+                result["balance_amount"] = round(q_val / quota_per_unit, 2)
+            if u_d.get("used_quota") is not None:
+                uq_val = float(u_d["used_quota"])
+                result["used_quota"] = int(uq_val)
+                result["used_amount"] = round(uq_val / quota_per_unit, 2)
+    except Exception as e:
+        result["sync_note"] = f"云端余额暂未同步（{str(e)[:80]}），已展示本地缓存信息。"
+
+    # 3. Fetch live /api/subscription/self (Coding Plan / Membership)
+    try:
+        sub_req = urllib.request.Request(f"{origin}/api/subscription/self", headers=hdrs)
+        with open_url_resilient(sub_req, timeout=6) as r:
+            sub_json = json.loads(r.read().decode("utf-8", errors="replace"))
+        sub_d = sub_json.get("data") if isinstance(sub_json, dict) else None
+        if isinstance(sub_d, list) and sub_d:
+            sub_d = sub_d[0]
+        if isinstance(sub_d, dict) and sub_d:
+            result["subscription"] = {
+                "active": bool(sub_d.get("active", True) and str(sub_d.get("status") or "active").lower() in ("active", "ok", "running", "1", "true", "")),
+                "plan_name": str(sub_d.get("plan_name") or sub_d.get("name") or sub_d.get("tier") or "Coding Plan"),
+                "expires_at": sub_d.get("expires_at") or sub_d.get("end_time") or sub_d.get("expired_at") or "",
+                "remaining_quota": sub_d.get("remaining_quota") or sub_d.get("quota_remaining"),
+                "raw_status": str(sub_d.get("status") or ""),
+            }
+    except Exception:
+        pass
+
+    return result
+
+
+def update_cosmic_display_name(account: dict[str, Any], display_name: str) -> dict[str, Any]:
+    """Update display_name upstream when session/token exists; always return structured result."""
+    clean = display_name.strip()
+    if not clean or len(clean) > 40:
+        raise RuntimeError("昵称长度需在 1–40 个字符之间")
+    site = "cn" if account.get("site") == "cn" else "global"
+    origin = str(account.get("origin") or COSMIC_API_SITES[site]["origin"]).rstrip("/")
+    has_session = bool(str(account.get("access_token") or "").strip() or str(account.get("session_cookie") or "").strip())
+    synced = False
+    note = "已更新本地显示昵称"
+    if has_session:
+        hdrs = _auth_headers_for_account(account)
+        hdrs["Content-Type"] = "application/json"
+        body = json.dumps({"display_name": clean}).encode("utf-8")
+        try:
+            req = urllib.request.Request(f"{origin}/api/user/self", data=body, method="PUT", headers=hdrs)
+            with open_url_resilient(req, timeout=10) as r:
+                resp_data = json.loads(r.read().decode("utf-8", errors="replace"))
+            if resp_data.get("success", True):
+                synced = True
+                note = "已同步修改 Cosmic 云端昵称"
+            else:
+                note = f"本地已保存，云端返回：{resp_data.get('message') or '未同步'}"
+        except Exception as e:
+            note = f"本地已保存，云端暂未同步（{str(e)[:60]}）"
+    return {"ok": True, "display_name": clean, "cloud_synced": synced, "message": note}
+
+
+def upload_cosmic_avatar(account: dict[str, Any], img_bytes: bytes, content_type: str = "image/png", filename: str = "avatar.png") -> dict[str, Any]:
+    """Best-effort upstream avatar upload to /api/user/avatar."""
+    site = "cn" if account.get("site") == "cn" else "global"
+    origin = str(account.get("origin") or COSMIC_API_SITES[site]["origin"]).rstrip("/")
+    has_session = bool(str(account.get("access_token") or "").strip() or str(account.get("session_cookie") or "").strip())
+    if not has_session:
+        return {"cloud_synced": False, "avatar_url": "", "message": "已保存本地头像（一键登录授权后可同步云端）"}
+    boundary = f"----CosmicVLLMAvatar{secrets.token_hex(8)}"
+    body = (
+        f"--{boundary}\r\n"
+        f'Content-Disposition: form-data; name="file"; filename="{filename}"\r\n'
+        f"Content-Type: {content_type}\r\n\r\n"
+    ).encode("utf-8") + img_bytes + f"\r\n--{boundary}--\r\n".encode("utf-8")
+    hdrs = _auth_headers_for_account(account)
+    hdrs["Content-Type"] = f"multipart/form-data; boundary={boundary}"
+    try:
+        req = urllib.request.Request(f"{origin}/api/user/avatar", data=body, method="POST", headers=hdrs)
+        with open_url_resilient(req, timeout=15) as r:
+            resp_data = json.loads(r.read().decode("utf-8", errors="replace"))
+        d = resp_data.get("data") if isinstance(resp_data, dict) else {}
+        av = str((d or {}).get("avatar_url") or "") if isinstance(d, dict) else ""
+        if av.startswith("/"):
+            av = f"{origin}{av}"
+        return {"cloud_synced": bool(resp_data.get("success", True)), "avatar_url": av, "message": "已上传并同步 Cosmic 云端头像"}
+    except Exception as e:
+        return {"cloud_synced": False, "avatar_url": "", "message": f"已保存本地头像（云端同步稍后重试：{str(e)[:60]}）"}
 
 
 def bind_cloud_compute_channel(
@@ -833,7 +1030,7 @@ def bind_cloud_compute_channel(
         "os_info": os_info,
         "vram_gb": round(float(vram_gb or 0.0), 1),
     }).encode("utf-8")
-    headers = {"Content-Type": "application/json", "User-Agent": "CosmicVLLM/2.3.0"}
+    headers = {"Content-Type": "application/json", "User-Agent": "CosmicVLLM/2.4.0"}
     if tunnel_secret:
         headers["X-Cosmic-Tunnel-Secret"] = tunnel_secret
     req = urllib.request.Request(
@@ -842,7 +1039,7 @@ def bind_cloud_compute_channel(
         method="POST",
         headers=headers,
     )
-    with urllib.request.urlopen(req, timeout=12) as resp:
+    with open_url_resilient(req, timeout=12) as resp:
         return json.loads(resp.read().decode("utf-8", errors="replace"))
 
 
@@ -857,7 +1054,7 @@ def unbind_cloud_compute_channel(
         "device_id": device_id,
         "tunnel_secret": tunnel_secret,
     }).encode("utf-8")
-    headers = {"Content-Type": "application/json", "User-Agent": "CosmicVLLM/2.3.0"}
+    headers = {"Content-Type": "application/json", "User-Agent": "CosmicVLLM/2.4.0"}
     if tunnel_secret:
         headers["X-Cosmic-Tunnel-Secret"] = tunnel_secret
     req = urllib.request.Request(
@@ -866,7 +1063,7 @@ def unbind_cloud_compute_channel(
         method="POST",
         headers=headers,
     )
-    with urllib.request.urlopen(req, timeout=12) as resp:
+    with open_url_resilient(req, timeout=12) as resp:
         return json.loads(resp.read().decode("utf-8", errors="replace"))
 
 
@@ -875,7 +1072,7 @@ def fetch_cloud_compute_channels(relay_origin: str, account_id: str, site: str |
     if site in ("cn", "global"):
         params["site"] = site
     url = f"{relay_origin.rstrip('/')}/vllm-cloud/channels?{urllib.parse.urlencode(params)}"
-    req = urllib.request.Request(url, headers={"User-Agent": "CosmicVLLM/2.0"})
-    with urllib.request.urlopen(req, timeout=10) as resp:
+    req = urllib.request.Request(url, headers={"User-Agent": "CosmicVLLM/2.4.0"})
+    with open_url_resilient(req, timeout=10) as resp:
         data = json.loads(resp.read().decode("utf-8", errors="replace"))
     return list(data.get("channels") or [])

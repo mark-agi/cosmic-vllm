@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import base64
 import collections
 import hashlib
 import hmac
+import json
 import os
 import re
 import secrets
@@ -10,6 +12,7 @@ import shutil
 import threading
 import time
 import urllib.parse
+import urllib.request
 import uuid
 from dataclasses import asdict
 from pathlib import Path
@@ -25,7 +28,7 @@ from pydantic import BaseModel
 from . import __version__
 from .calculator import estimate_hardware_performance
 from .config import ConfigStore
-from .downloads import DownloadManager
+from .downloads import DownloadManager, open_url_resilient
 from .engines.adapters import detect_all_engines, engine_display_name, get_performance_modes, resolve_edition
 from .finetune import LlamaFactoryManager
 from .hardware import get_hardware_snapshot
@@ -50,11 +53,14 @@ from .tunnel import (
     detect_preferred_site,
     exchange_cosmicapi_oauth,
     fetch_cloud_compute_channels,
+    fetch_cosmic_profile,
     import_to_local_cosmic_bot,
     login_cosmicapi_with_password,
     login_cosmicapi_with_token,
     start_cosmicapi_oauth,
     unbind_cloud_compute_channel,
+    update_cosmic_display_name,
+    upload_cosmic_avatar,
 )
 
 
@@ -97,8 +103,22 @@ class HardwareCalcRequest(BaseModel):
     quant_level: str = "q4"
     concurrency: int = 1
     context_k: int = 8
+    context_tier: str = "custom"
     linux_gpu_unlock: bool = False
     edition: str | None = None
+
+
+class ProfileUpdateRequest(BaseModel):
+    display_name: str = ""
+
+
+class AvatarUploadRequest(BaseModel):
+    data_url: str = ""
+    filename: str = "avatar.png"
+
+
+class AccountSwitchSiteRequest(BaseModel):
+    site: str = "cn"
 
 
 class AddonInstallRequest(BaseModel):
@@ -769,12 +789,22 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
                 _sync_cloud_channel(acc, t_st)
             except Exception:
                 pass
+            site_badge = "🇨🇳 中国站 · 牛来API" if acc.get("site") == "cn" else "🌐 国际站 · cosmicapi.cn"
+            display_nm = str(acc.get("display_name") or acc.get("username") or "Cosmic 用户")
             return HTMLResponse(
-                """<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>CosmicAPI 授权成功</title>
-                <body style="margin:0;min-height:100dvh;display:grid;place-items:center;background:#eef4fb;font:15px/1.6 system-ui,-apple-system,sans-serif;color:#09111f">
-                <div style="padding:28px 34px;border-radius:20px;background:rgba(255,255,255,.88);border:1px solid rgba(14,165,233,.3);box-shadow:0 24px 60px rgba(9,17,31,.09);text-align:center">
-                <h2 style="margin:0 0 8px;color:#0284c7">CosmicAPI 账号已登录并自动绑定本机算力！</h2>
-                <p style="margin:0;color:#475569">你可以关闭此标签页并返回 CosmicVLLM 控制台。</p>
+                f"""<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>CosmicVLLM 授权成功</title>
+                <body style="margin:0;min-height:100dvh;display:grid;place-items:center;background:radial-gradient(circle at 30% 20%,#0f1d38 0%,#060b16 68%);font:15px/1.6 system-ui,-apple-system,sans-serif;color:#f1f5f9">
+                <div style="padding:34px 40px;max-width:440px;border-radius:22px;background:rgba(13,22,40,.92);border:1px solid rgba(56,189,248,.32);box-shadow:0 28px 80px rgba(0,0,0,.55);text-align:center">
+                <svg width="56" height="56" viewBox="0 0 64 64" style="margin:0 auto 14px;display:block" fill="none">
+                  <rect width="64" height="64" rx="16" fill="#0B1325" stroke="rgba(56,189,248,0.45)" stroke-width="1.5"/>
+                  <rect x="13" y="16" width="38" height="7" rx="3.5" fill="#38BDF8"/>
+                  <rect x="17" y="28.5" width="30" height="7" rx="3.5" fill="#60A5FA"/>
+                  <rect x="21" y="41" width="22" height="7" rx="3.5" fill="#A855F7"/>
+                </svg>
+                <div style="display:inline-block;padding:3px 10px;border-radius:999px;background:rgba(16,185,129,.16);border:1px solid rgba(16,185,129,.35);color:#34d399;font-size:12px;font-weight:700;margin-bottom:10px">✓ CosmicVLLM 授权登录成功</div>
+                <h2 style="margin:0 0 8px;font-size:20px;color:#f8fafc">欢迎回来，{display_nm}</h2>
+                <p style="margin:0 0 12px;font-size:13px;color:#94a3b8">当前已登录 <strong style="color:#38bdf8">{site_badge}</strong>，本机 GPU 算力通道已自动绑定。</p>
+                <p style="margin:0;font-size:12px;color:#64748b">此页面将在 2 秒后自动关闭，请切回 CosmicVLLM 客户端继续使用。</p>
                 <script>setTimeout(()=>window.close(), 1800);</script></div></body></html>"""
             )
         except Exception as e:
@@ -851,6 +881,121 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
         _clear_remote_cookie(response, request)
         return {"ok": True}
 
+    def _local_avatar_paths() -> tuple[Path, Path]:
+        return store.data_dir / "avatar.bin", store.data_dir / "avatar.meta.json"
+
+    @app.get("/api/account/profile")
+    def api_account_profile(request: Request):
+        _require_remote_unlocked_if_remote(request)
+        acc = dict(store.config.cosmic_account or {})
+        if not acc.get("logged_in"):
+            raise HTTPException(status_code=401, detail="COSMIC_AUTH_REQUIRED")
+        prof = fetch_cosmic_profile(acc)
+        av_bin, _ = _local_avatar_paths()
+        if av_bin.is_file():
+            ts = int(acc.get("local_avatar_ts") or av_bin.stat().st_mtime)
+            prof["local_avatar_url"] = f"/api/account/avatar/local?v={ts}"
+            if not prof.get("avatar_url"):
+                prof["avatar_url"] = prof["local_avatar_url"]
+        else:
+            prof["local_avatar_url"] = ""
+        # Persist refreshed profile metadata cleanly
+        changed = False
+        for k in ("display_name", "email", "phone", "group"):
+            if prof.get(k) and prof[k] != acc.get(k):
+                acc[k] = prof[k]
+                changed = True
+        if changed:
+            store.update({"cosmic_account": acc})
+        t_st = tunnel.status()
+        prof["channel_bound"] = bool(acc.get("channel_bound"))
+        prof["channel"] = acc.get("channel")
+        prof["tunnel_connected"] = bool(t_st.get("connected"))
+        prof["tunnel_dashboard_url"] = t_st.get("dashboard_url") or ""
+        prof["device_id"] = store.config.device_id
+        prof["sites"] = COSMIC_API_SITES
+        return prof
+
+    @app.put("/api/account/profile")
+    def api_update_account_profile(req: ProfileUpdateRequest, request: Request):
+        _require_remote_unlocked_if_remote(request)
+        acc = dict(store.config.cosmic_account or {})
+        if not acc.get("logged_in"):
+            raise HTTPException(status_code=401, detail="COSMIC_AUTH_REQUIRED")
+        try:
+            res = update_cosmic_display_name(acc, req.display_name)
+        except Exception as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        acc["display_name"] = res["display_name"]
+        store.update({"cosmic_account": acc})
+        return res
+
+    @app.post("/api/account/avatar")
+    def api_upload_account_avatar(req: AvatarUploadRequest, request: Request):
+        _require_remote_unlocked_if_remote(request)
+        acc = dict(store.config.cosmic_account or {})
+        if not acc.get("logged_in"):
+            raise HTTPException(status_code=401, detail="COSMIC_AUTH_REQUIRED")
+        raw_url = (req.data_url or "").strip()
+        m = re.match(r"^data:(image/(?:png|jpeg|jpg|webp|gif));base64,(.+)$", raw_url, re.I | re.S)
+        if not m:
+            raise HTTPException(status_code=400, detail="请上传 PNG / JPG / WEBP / GIF 格式的头像图片")
+        ct = m.group(1).lower()
+        if ct == "image/jpg":
+            ct = "image/jpeg"
+        try:
+            img_bytes = base64.b64decode(m.group(2), validate=True)
+        except Exception:
+            raise HTTPException(status_code=400, detail="图片数据解析失败，请重新选择图片")
+        if not img_bytes or len(img_bytes) > 4 * 1024 * 1024:
+            raise HTTPException(status_code=400, detail="头像图片大小不能超过 4 MB")
+        av_bin, av_meta = _local_avatar_paths()
+        av_bin.parent.mkdir(parents=True, exist_ok=True)
+        av_bin.write_bytes(img_bytes)
+        ts = int(time.time())
+        av_meta.write_text(json.dumps({"content_type": ct, "updated_at": ts}), encoding="utf-8")
+        up_res = upload_cosmic_avatar(acc, img_bytes, content_type=ct, filename=req.filename or "avatar.png")
+        acc["local_avatar_ts"] = ts
+        if up_res.get("avatar_url"):
+            acc["avatar_url"] = up_res["avatar_url"]
+        store.update({"cosmic_account": acc})
+        return {
+            "ok": True,
+            "local_avatar_url": f"/api/account/avatar/local?v={ts}",
+            "avatar_url": up_res.get("avatar_url") or f"/api/account/avatar/local?v={ts}",
+            "cloud_synced": bool(up_res.get("cloud_synced")),
+            "message": up_res.get("message") or "头像已更新",
+        }
+
+    @app.get("/api/account/avatar/local")
+    def api_get_local_avatar():
+        if not _is_account_logged_in():
+            raise HTTPException(status_code=404, detail="No avatar")
+        av_bin, av_meta = _local_avatar_paths()
+        if not av_bin.is_file():
+            raise HTTPException(status_code=404, detail="No local avatar")
+        ct = "image/png"
+        if av_meta.is_file():
+            try:
+                ct = json.loads(av_meta.read_text(encoding="utf-8")).get("content_type") or "image/png"
+            except Exception:
+                pass
+        return Response(
+            content=av_bin.read_bytes(),
+            media_type=ct,
+            headers={"Cache-Control": "no-cache"},
+        )
+
+    @app.post("/api/account/switch-site")
+    def api_account_switch_site(req: AccountSwitchSiteRequest, request: Request):
+        _require_remote_unlocked_if_remote(request)
+        target_site = "cn" if req.site == "cn" else "global"
+        try:
+            res = start_cosmicapi_oauth(target_site, store.config.gateway_port)
+            return {"ok": True, **res}
+        except Exception as e:
+            raise HTTPException(status_code=502, detail=f"切换站点授权初始化失败: {e}")
+
     # ---------------- Hardware Tokens Calculator ----------------
 
     @app.post("/api/calculator/estimate")
@@ -869,6 +1014,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             quant_level=req.quant_level,
             concurrency=req.concurrency,
             context_k=req.context_k,
+            context_tier=req.context_tier,
             linux_gpu_unlock=req.linux_gpu_unlock,
             edition=ed,
         )
@@ -956,6 +1102,83 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
         return supervisor.eject()
 
     # ---------------- Triple Hub: ModelScope + GitHub + HuggingFace ----------------
+
+    _AVATAR_ALLOWED_SUFFIXES = (
+        "modelscope.cn",
+        "alicdn.com",
+        "githubusercontent.com",
+        "github.com",
+        "huggingface.co",
+        "hf-mirror.com",
+        "hf.co",
+        "cosmicagi.cn",
+        "cosmicapi.cn",
+        "xn--api-o99fw79b.com",
+    )
+
+    @app.get("/api/hub/avatar")
+    def api_hub_avatar(url: str = ""):
+        clean = (url or "").strip()
+        if not clean.startswith(("http://", "https://")):
+            raise HTTPException(status_code=400, detail="Invalid avatar URL")
+        parsed = urllib.parse.urlparse(clean)
+        host = (parsed.hostname or "").lower()
+        if not any(host == suf or host.endswith("." + suf) for suf in _AVATAR_ALLOWED_SUFFIXES):
+            raise HTTPException(status_code=403, detail="Avatar host not allowed")
+
+        cache_dir = store.data_dir / "cache" / "avatars"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        h = hashlib.sha256(clean.encode("utf-8")).hexdigest()[:24]
+        bin_p = cache_dir / f"{h}.bin"
+        meta_p = cache_dir / f"{h}.ct"
+        if bin_p.is_file() and (time.time() - bin_p.stat().st_mtime) < 7 * 86400:
+            ct = meta_p.read_text(encoding="utf-8").strip() if meta_p.is_file() else "image/png"
+            return Response(content=bin_p.read_bytes(), media_type=ct, headers={"Cache-Control": "public, max-age=86400"})
+
+        candidates = [clean]
+        if "resouces.modelscope.cn" in clean:
+            candidates.append(clean.replace("resouces.modelscope.cn", "resources.modelscope.cn"))
+
+        def _sniff_image_ct(buf: bytes, declared: str) -> str | None:
+            if buf.startswith(b"\x89PNG\r\n\x1a\n"):
+                return "image/png"
+            if buf.startswith(b"\xff\xd8\xff"):
+                return "image/jpeg"
+            if buf[:4] == b"RIFF" and buf[8:12] == b"WEBP":
+                return "image/webp"
+            if buf.startswith((b"GIF87a", b"GIF89a")):
+                return "image/gif"
+            head = buf[:256].lstrip()
+            if head.startswith((b"<svg", b"<?xml")) and b"<svg" in buf[:1024]:
+                return "image/svg+xml"
+            if declared.startswith("image/"):
+                return declared
+            return None
+
+        last_err = None
+        for cand in candidates:
+            try:
+                req = urllib.request.Request(
+                    cand,
+                    headers={
+                        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) CosmicVLLM/2.4.0",
+                        "Accept": "image/avif,image/webp,image/png,image/jpeg,image/svg+xml,*/*",
+                    },
+                )
+                with open_url_resilient(req, timeout=8) as resp:
+                    declared_ct = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+                    data = resp.read(2 * 1024 * 1024 + 1)
+                    if not data or len(data) > 2 * 1024 * 1024:
+                        raise RuntimeError("Invalid image size")
+                    ct = _sniff_image_ct(data, declared_ct)
+                    if not ct:
+                        raise RuntimeError(f"Non-image response: {declared_ct}")
+                    bin_p.write_bytes(data)
+                    meta_p.write_text(ct, encoding="utf-8")
+                    return Response(content=data, media_type=ct, headers={"Cache-Control": "public, max-age=86400"})
+            except Exception as e:
+                last_err = e
+        raise HTTPException(status_code=404, detail=f"Avatar fetch failed: {last_err}")
 
     @app.get("/api/hub/featured")
     def api_hub_featured():
@@ -1052,6 +1275,13 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
     @app.post("/api/downloads/{task_id}/cancel")
     def api_cancel_download(task_id: str):
         res = downloads.cancel(task_id)
+        if not res:
+            raise HTTPException(status_code=404, detail="Download task not found")
+        return res
+
+    @app.post("/api/downloads/{task_id}/retry")
+    def api_retry_download(task_id: str):
+        res = downloads.retry(task_id)
         if not res:
             raise HTTPException(status_code=404, detail="Download task not found")
         return res

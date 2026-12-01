@@ -30,6 +30,7 @@ export const CosmicLoginGate: React.FC<Props> = ({ edition, gateInfo, theme, onT
   // Host binding state
   const [site, setSite] = useState<"global" | "cn">(gateInfo?.default_site || "cn");
   const [siteTouched, setSiteTouched] = useState(false);
+  const [showFallbackLogin, setShowFallbackLogin] = useState(false);
   const [hostTab, setHostTab] = useState<HostAuthTab>("password");
   const [identifier, setIdentifier] = useState("");
   const [password, setPassword] = useState("");
@@ -232,9 +233,10 @@ export const CosmicLoginGate: React.FC<Props> = ({ edition, gateInfo, theme, onT
         overflow: "auto",
         display: "grid",
         placeItems: "center",
-        padding: "clamp(16px, 3vw, 36px)",
+        padding: "clamp(48px, 5vh, 64px) clamp(16px, 3vw, 36px) clamp(18px, 3vw, 36px)",
       }}
     >
+      <div className="gate-drag-strip" aria-hidden="true" />
       <div className="glass-card hud-card gate-anim gate-card">
         {/* Left Architectural Showcase Pane — ZERO fake Windows/Linux switcher! */}
         <section
@@ -252,7 +254,7 @@ export const CosmicLoginGate: React.FC<Props> = ({ edition, gateInfo, theme, onT
             <span className="brand-title" style={{ fontSize: "1.2rem" }}>
               <CosmicLogo size={22} />
               CosmicVLLM
-              <span className="brand-version">v2.3.0</span>
+              <span className="brand-version">v2.4.0</span>
             </span>
             <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
               <button
@@ -609,12 +611,14 @@ export const CosmicLoginGate: React.FC<Props> = ({ edition, gateInfo, theme, onT
           ) : (
             <>
               <div>
-                <div style={{ display: "flex", alignItems: "center", gap: 7, fontSize: "1.25rem", fontWeight: 800, color: "var(--ink)" }}>
-                  <IconLock size={18} />
-                  {isRemote ? "首次远程初始化 · 绑定主机 Cosmic 账号" : "登录并绑定 Cosmic 账号"}
+                <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: "1.35rem", fontWeight: 800, color: "var(--ink)" }}>
+                  <IconCloud size={20} />
+                  {isRemote ? "首次远程初始化 · 绑定主机 Cosmic 账号" : "一键登录 Cosmic"}
                 </div>
-                <div style={{ fontSize: "0.86rem", color: "var(--ink-muted)", marginTop: 4 }}>
-                  自动识别国内/国际环境，登录后锁定本机算力并生成 6 位控制密码
+                <div style={{ fontSize: "0.88rem", color: "var(--ink-muted)", marginTop: 6, lineHeight: 1.6 }}>
+                  {isRemote
+                    ? "请用您本人的 Cosmic 账号完成首次绑定，后续可通过穿透地址与数字密码秒登。"
+                    : "已自动识别本机网络环境与硬件规格，点击下方按钮前往网页一键授权即可进入工作台。"}
                 </div>
               </div>
 
@@ -631,92 +635,46 @@ export const CosmicLoginGate: React.FC<Props> = ({ edition, gateInfo, theme, onT
                     fontWeight: 600,
                   }}
                 >
-                  🛰️ 该主机尚未绑定归属账号。请用您本人的 Cosmic 账号完成首次绑定；绑定完成后，后续通过穿透链接访问将强锁定至该账号，并可直接用 4–6 位数字密码秒登！
+                  🛰️ 该主机尚未绑定归属账号。请用您本人的 Cosmic 账号完成首次绑定；绑定完成后将强锁定至该账号。
                 </div>
               )}
 
-              {/* Auto-detected CN / Global Environment Selector */}
-              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                <span style={{ fontSize: 12, fontWeight: 700, color: "var(--ink-secondary)" }}>
-                  账号归属环境（自动识别 · 通道按国内/国际隔离）
-                </span>
-                <div className="seg-pills" style={{ width: "100%" }}>
-                  <button
-                    type="button"
-                    style={{ flex: 1 }}
-                    className={`seg-btn ${site === "cn" ? "active" : ""}`}
-                    onClick={() => {
-                      setSiteTouched(true);
-                      setSite("cn");
-                      setError("");
-                      setFlowToken("");
-                    }}
-                  >
-                    🇨🇳 中国站 (牛来API)
-                  </button>
-                  <button
-                    type="button"
-                    style={{ flex: 1 }}
-                    className={`seg-btn ${site === "global" ? "active" : ""}`}
-                    onClick={() => {
-                      setSiteTouched(true);
-                      setSite("global");
-                      setError("");
-                      setFlowToken("");
-                    }}
-                  >
-                    🌐 国际站 (cosmicapi.cn)
-                  </button>
+              {/* Compact Auto-Detected Region Pill with 1-Click Switch */}
+              <div
+                style={{
+                  padding: "10px 14px",
+                  borderRadius: 14,
+                  background: "var(--surface-subtle)",
+                  border: "1px solid var(--line)",
+                  display: "flex",
+                  justifyContent: "space-between",
+                  alignItems: "center",
+                  gap: 10,
+                  flexWrap: "wrap",
+                }}
+              >
+                <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13, fontWeight: 700, color: "var(--ink)" }}>
+                  <span style={{ fontSize: 12, fontWeight: 600, color: "var(--ink-muted)" }}>
+                    {siteTouched ? "当前站点" : "自动识别"}
+                  </span>
+                  <span className="tag cyan" style={{ height: 24, fontSize: 12 }}>
+                    {site === "cn" ? "🇨🇳 中国站 · 牛来API" : "🌐 国际站 · cosmicapi.cn"}
+                  </span>
                 </div>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => {
+                    setSiteTouched(true);
+                    setSite((prev) => (prev === "cn" ? "global" : "cn"));
+                    setError("");
+                    setNotice("");
+                    setFlowToken("");
+                  }}
+                >
+                  切换至{site === "cn" ? "国际站" : "中国站"}
+                </button>
               </div>
-
-              {/* Auth Tabs — Hide OAuth/Token on Remote Tunnel (strictly password on remote!) */}
-              {!isRemote && (
-                <div className="seg-pills" style={{ width: "100%" }} role="tablist" aria-label="本机登录方式">
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={hostTab === "password"}
-                    style={{ flex: 1 }}
-                    className={`seg-btn ${hostTab === "password" ? "active" : ""}`}
-                    onClick={() => {
-                      setHostTab("password");
-                      setError("");
-                      setNotice("");
-                    }}
-                  >
-                    账号密码登录
-                  </button>
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={hostTab === "oauth"}
-                    style={{ flex: 1 }}
-                    className={`seg-btn ${hostTab === "oauth" ? "active" : ""}`}
-                    onClick={() => {
-                      setHostTab("oauth");
-                      setError("");
-                      setNotice("");
-                    }}
-                  >
-                    一键网页授权
-                  </button>
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={hostTab === "token"}
-                    style={{ flex: 1 }}
-                    className={`seg-btn ${hostTab === "token" ? "active" : ""}`}
-                    onClick={() => {
-                      setHostTab("token");
-                      setError("");
-                      setNotice("");
-                    }}
-                  >
-                    API Key 登录
-                  </button>
-                </div>
-              )}
 
               {error && (
                 <div
@@ -751,191 +709,239 @@ export const CosmicLoginGate: React.FC<Props> = ({ edition, gateInfo, theme, onT
                 </div>
               )}
 
-              {(isRemote || hostTab === "password") && (
-                <form onSubmit={handleHostPasswordSubmit} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-                  <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
-                    <label htmlFor="cosmic-ident" style={{ fontSize: 12, fontWeight: 700, color: "var(--ink-secondary)" }}>
-                      Cosmic 用户名或手机号
-                    </label>
-                    <input
-                      id="cosmic-ident"
-                      type="text"
-                      autoComplete="username"
-                      className="input"
-                      placeholder={site === "cn" ? "输入牛来API 用户名或手机号" : "输入 CosmicAPI 用户名或手机号"}
-                      value={identifier}
-                      onChange={(e) => setIdentifier(e.target.value)}
-                      disabled={busy}
-                    />
-                  </div>
-                  <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
-                    <label htmlFor="cosmic-pwd" style={{ fontSize: 12, fontWeight: 700, color: "var(--ink-secondary)" }}>
-                      登录密码
-                    </label>
-                    <input
-                      id="cosmic-pwd"
-                      type="password"
-                      autoComplete="current-password"
-                      className="input"
-                      placeholder="输入 Cosmic 账号密码"
-                      value={password}
-                      onChange={(e) => setPassword(e.target.value)}
-                      disabled={busy}
-                    />
-                  </div>
-                  {flowToken && (
-                    <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
-                      <label htmlFor="cosmic-totp" style={{ fontSize: 12, fontWeight: 700, color: "var(--cyan-600)" }}>
-                        6 位两步验证动态码 (2FA)
-                      </label>
-                      <input
-                        id="cosmic-totp"
-                        type="text"
-                        inputMode="numeric"
-                        className="input input-num"
-                        placeholder="输入 6 位验证器动态码"
-                        value={totpCode}
-                        onChange={(e) => setTotpCode(e.target.value)}
-                        disabled={busy}
-                      />
-                    </div>
-                  )}
-                  <label
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      gap: 8,
-                      fontSize: 12,
-                      color: "var(--ink-secondary)",
-                      cursor: "pointer",
-                      userSelect: "none",
-                    }}
-                  >
-                    <input
-                      type="checkbox"
-                      checked={termsAccepted}
-                      onChange={(e) => setTermsAccepted(e.target.checked)}
-                      style={{ width: 15, height: 15, accentColor: "var(--cyan-600)" }}
-                    />
-                    <span>
-                      我已阅读并同意{" "}
-                      <a href={`${siteOrigin}/terms`} target="_blank" rel="noopener noreferrer" style={{ color: "var(--cyan-600)" }}>
-                        服务协议
-                      </a>{" "}
-                      与{" "}
-                      <a href={`${siteOrigin}/privacy`} target="_blank" rel="noopener noreferrer" style={{ color: "var(--cyan-600)" }}>
-                        隐私政策
-                      </a>
-                    </span>
-                  </label>
-                  <button type="submit" className="btn btn-primary btn-lg" disabled={busy} style={{ width: "100%", marginTop: 4 }}>
-                    <IconCloud size={17} />
-                    {busy ? "正在验证并绑定本机..." : flowToken ? "验证 2FA 并绑定进入" : "登录并强绑定 Cosmic 账号"}
-                  </button>
-                </form>
-              )}
-
-              {!isRemote && hostTab === "oauth" && (
-                <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-                  <div
-                    style={{
-                      padding: "14px 16px",
-                      borderRadius: 14,
-                      background: "var(--surface-subtle)",
-                      border: "1px solid var(--line)",
-                      fontSize: "0.88rem",
-                      color: "var(--ink-secondary)",
-                      lineHeight: 1.6,
-                    }}
-                  >
-                    <div style={{ fontWeight: 700, color: "var(--ink)", marginBottom: 4, display: "flex", alignItems: "center", gap: 6 }}>
-                      <IconShield size={15} /> 本机桌面端 PKCE 官方网页授权
-                    </div>
-                    点击按钮将拉起浏览器前往 <strong>{site === "cn" ? "牛来API" : "CosmicAPI"}</strong> 完成登录授权，授权完成后自动回跳本机并绑定算力通道。
-                  </div>
+              {/* Flagship Single-Button Cosmic One-Click Login (Desktop Local Mode) */}
+              {!isRemote && (
+                <div style={{ display: "flex", flexDirection: "column", gap: 12, marginTop: 2 }}>
                   <button
                     type="button"
                     className="btn btn-primary btn-lg"
                     onClick={handleOAuthStart}
                     disabled={busy}
-                    style={{ width: "100%" }}
+                    style={{
+                      width: "100%",
+                      height: 52,
+                      fontSize: 15.5,
+                      fontWeight: 800,
+                      borderRadius: 15,
+                      boxShadow: "0 14px 32px rgba(14, 165, 233, 0.34)",
+                    }}
                   >
-                    <IconCloud size={17} />
-                    {busy ? "正在初始化授权..." : oauthWaiting ? "等待浏览器完成授权..." : `前往 ${site === "cn" ? "牛来API" : "CosmicAPI"} 一键授权`}
+                    <IconCloud size={19} />
+                    {busy
+                      ? "正在拉起 Cosmic 官方授权..."
+                      : oauthWaiting
+                        ? "等待浏览器完成一键授权..."
+                        : `一键登录 Cosmic（${site === "cn" ? "中国站" : "国际站"}）`}
                   </button>
+
                   {oauthWaiting && (
                     <button
                       type="button"
                       className="btn"
+                      style={{ width: "100%" }}
                       onClick={() => api.accountStatus().then((st) => { if (st.logged_in) onAuthenticated(); })}
                     >
-                      <IconCheck size={15} /> 我已完成授权，立即进入
+                      <IconCheck size={15} /> 我已完成网页授权，立即进入工作台
                     </button>
                   )}
+
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 12, color: "var(--ink-muted)" }}>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowFallbackLogin((v) => !v);
+                        setError("");
+                      }}
+                      style={{
+                        background: "none",
+                        border: "none",
+                        padding: 0,
+                        color: "var(--ink-muted)",
+                        fontSize: 12,
+                        fontWeight: 600,
+                        cursor: "pointer",
+                      }}
+                    >
+                      {showFallbackLogin ? "收起其他登录方式 ▴" : "使用账号密码 / API Key 登录 ▾"}
+                    </button>
+                    <a
+                      href={`${siteOrigin}/sign-in?mode=register`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      style={{ color: "var(--cyan-600)", fontWeight: 700, textDecoration: "none" }}
+                    >
+                      免费注册账号 →
+                    </a>
+                  </div>
                 </div>
               )}
 
-              {!isRemote && hostTab === "token" && (
-                <form onSubmit={handleTokenSubmit} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-                  <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
-                    <label htmlFor="tok-user" style={{ fontSize: 12, fontWeight: 700, color: "var(--ink-secondary)" }}>
-                      账号名称 / 备注（选填）
-                    </label>
-                    <input
-                      id="tok-user"
-                      type="text"
-                      className="input"
-                      placeholder="例如：mark"
-                      value={tokenUsername}
-                      onChange={(e) => setTokenUsername(e.target.value)}
-                      disabled={busy}
-                    />
-                  </div>
-                  <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
-                    <label htmlFor="tok-key" style={{ fontSize: 12, fontWeight: 700, color: "var(--ink-secondary)" }}>
-                      Cosmic API Key（实时验权）
-                    </label>
-                    <input
-                      id="tok-key"
-                      type="password"
-                      className="input input-num"
-                      placeholder="sk-xxxxxxxxxxxxxxxxxxxxxxxx"
-                      value={apiToken}
-                      onChange={(e) => setApiToken(e.target.value)}
-                      disabled={busy}
-                    />
-                  </div>
-                  <button type="submit" className="btn btn-primary btn-lg" disabled={busy} style={{ width: "100%", marginTop: 4 }}>
-                    <IconShield size={16} />
-                    {busy ? "正在校验 API Key..." : "校验密钥并绑定本机"}
-                  </button>
-                </form>
-              )}
-
-              <div
-                style={{
-                  marginTop: 4,
-                  paddingTop: 14,
-                  borderTop: "1px solid var(--line)",
-                  display: "flex",
-                  justifyContent: "space-between",
-                  alignItems: "center",
-                  fontSize: 12,
-                  color: "var(--ink-muted)",
-                  flexWrap: "wrap",
-                  gap: 8,
-                }}
-              >
-                <span>还没有 Cosmic 账号？</span>
-                <a
-                  href={`${siteOrigin}/sign-in?mode=register`}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  style={{ color: "var(--cyan-600)", fontWeight: 700, textDecoration: "none" }}
+              {/* Collapsible Fallback Login (Password / API Key) or Remote First-Time Password Binding */}
+              {(isRemote || showFallbackLogin) && (
+                <div
+                  style={{
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 12,
+                    paddingTop: isRemote ? 0 : 12,
+                    borderTop: isRemote ? "none" : "1px solid var(--line)",
+                  }}
                 >
-                  前往 {site === "cn" ? "牛来API" : "CosmicAPI"} 免费注册 →
-                </a>
-              </div>
+                  {!isRemote && (
+                    <div className="seg-pills" style={{ width: "100%" }} role="tablist" aria-label="其他登录方式">
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={hostTab === "password"}
+                        style={{ flex: 1 }}
+                        className={`seg-btn ${hostTab === "password" ? "active" : ""}`}
+                        onClick={() => {
+                          setHostTab("password");
+                          setError("");
+                          setNotice("");
+                        }}
+                      >
+                        账号密码登录
+                      </button>
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={hostTab === "token"}
+                        style={{ flex: 1 }}
+                        className={`seg-btn ${hostTab === "token" ? "active" : ""}`}
+                        onClick={() => {
+                          setHostTab("token");
+                          setError("");
+                          setNotice("");
+                        }}
+                      >
+                        API Key 登录
+                      </button>
+                    </div>
+                  )}
+
+                  {(isRemote || hostTab === "password") && (
+                    <form onSubmit={handleHostPasswordSubmit} style={{ display: "flex", flexDirection: "column", gap: 11 }}>
+                      <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
+                        <label htmlFor="cosmic-ident" style={{ fontSize: 12, fontWeight: 700, color: "var(--ink-secondary)" }}>
+                          Cosmic 用户名或手机号
+                        </label>
+                        <input
+                          id="cosmic-ident"
+                          type="text"
+                          autoComplete="username"
+                          className="input"
+                          placeholder={site === "cn" ? "输入牛来API 用户名或手机号" : "输入 CosmicAPI 用户名或手机号"}
+                          value={identifier}
+                          onChange={(e) => setIdentifier(e.target.value)}
+                          disabled={busy}
+                        />
+                      </div>
+                      <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
+                        <label htmlFor="cosmic-pwd" style={{ fontSize: 12, fontWeight: 700, color: "var(--ink-secondary)" }}>
+                          登录密码
+                        </label>
+                        <input
+                          id="cosmic-pwd"
+                          type="password"
+                          autoComplete="current-password"
+                          className="input"
+                          placeholder="输入 Cosmic 账号密码"
+                          value={password}
+                          onChange={(e) => setPassword(e.target.value)}
+                          disabled={busy}
+                        />
+                      </div>
+                      {flowToken && (
+                        <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
+                          <label htmlFor="cosmic-totp" style={{ fontSize: 12, fontWeight: 700, color: "var(--cyan-600)" }}>
+                            6 位两步验证动态码 (2FA)
+                          </label>
+                          <input
+                            id="cosmic-totp"
+                            type="text"
+                            inputMode="numeric"
+                            className="input input-num"
+                            placeholder="输入 6 位验证器动态码"
+                            value={totpCode}
+                            onChange={(e) => setTotpCode(e.target.value)}
+                            disabled={busy}
+                          />
+                        </div>
+                      )}
+                      <label
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          gap: 8,
+                          fontSize: 12,
+                          color: "var(--ink-secondary)",
+                          cursor: "pointer",
+                          userSelect: "none",
+                        }}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={termsAccepted}
+                          onChange={(e) => setTermsAccepted(e.target.checked)}
+                          style={{ width: 15, height: 15, accentColor: "var(--cyan-600)" }}
+                        />
+                        <span>
+                          我已阅读并同意{" "}
+                          <a href={`${siteOrigin}/terms`} target="_blank" rel="noopener noreferrer" style={{ color: "var(--cyan-600)" }}>
+                            服务协议
+                          </a>{" "}
+                          与{" "}
+                          <a href={`${siteOrigin}/privacy`} target="_blank" rel="noopener noreferrer" style={{ color: "var(--cyan-600)" }}>
+                            隐私政策
+                          </a>
+                        </span>
+                      </label>
+                      <button type="submit" className="btn btn-primary" disabled={busy} style={{ width: "100%", height: 42 }}>
+                        <IconCloud size={16} />
+                        {busy ? "正在验证并绑定本机..." : flowToken ? "验证 2FA 并绑定进入" : "使用密码登录并绑定"}
+                      </button>
+                    </form>
+                  )}
+
+                  {!isRemote && hostTab === "token" && (
+                    <form onSubmit={handleTokenSubmit} style={{ display: "flex", flexDirection: "column", gap: 11 }}>
+                      <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
+                        <label htmlFor="tok-user" style={{ fontSize: 12, fontWeight: 700, color: "var(--ink-secondary)" }}>
+                          账号名称 / 备注（选填）
+                        </label>
+                        <input
+                          id="tok-user"
+                          type="text"
+                          className="input"
+                          placeholder="例如：mark"
+                          value={tokenUsername}
+                          onChange={(e) => setTokenUsername(e.target.value)}
+                          disabled={busy}
+                        />
+                      </div>
+                      <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
+                        <label htmlFor="tok-key" style={{ fontSize: 12, fontWeight: 700, color: "var(--ink-secondary)" }}>
+                          Cosmic API Key（实时验权）
+                        </label>
+                        <input
+                          id="tok-key"
+                          type="password"
+                          className="input input-num"
+                          placeholder="sk-xxxxxxxxxxxxxxxxxxxxxxxx"
+                          value={apiToken}
+                          onChange={(e) => setApiToken(e.target.value)}
+                          disabled={busy}
+                        />
+                      </div>
+                      <button type="submit" className="btn btn-primary" disabled={busy} style={{ width: "100%", height: 42 }}>
+                        <IconShield size={16} />
+                        {busy ? "正在校验 API Key..." : "校验密钥并绑定本机"}
+                      </button>
+                    </form>
+                  )}
+                </div>
+              )}
             </>
           )}
         </section>

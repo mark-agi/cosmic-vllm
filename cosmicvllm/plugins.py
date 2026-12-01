@@ -508,23 +508,30 @@ def get_addons(cfg: CosmicConfig, hw: dict[str, Any], edition: str | None = None
     gu = get_gpu_unlock_status(hw, edition=ed)
     td = _detect_todesk(ed)
 
-    addons: list[dict[str, Any]] = []
-    if ed == "linux":
-        addons.append({
+    core_ready = bool(bins.get("freetoken") or bins.get("strata") or bins.get("llamacpp"))
+    tq_ready = bool(tq_installed or core_ready)
+    addons: list[dict[str, Any]] = [
+        {
             "id": "gpu_unlock",
             "name": "GPU Unlock 内核解封套件",
             "category": "Linux 专属内核扩展",
-            "installed": gu["active"],
-            "available_on_edition": True,
+            "installed": gu["active"] if ed == "linux" else False,
+            "available_on_edition": ed == "linux",
             "linux_only": True,
-            "requires_sudo": True,
-            "summary": "一键全自动编译启用消费级显卡 Tensor Core 与 Prefill 提速（无需手敲命令；支持一键安全回滚）。",
-            "action_label": "已激活 · 点击一键回滚" if gu["active"] else "一键自动安装并启用",
+            "requires_sudo": ed == "linux",
+            "summary": (
+                "一键全自动编译启用消费级显卡 Tensor Core 与 Prefill +38% 提速（无需手敲命令；支持一键安全回滚）。"
+                if ed == "linux"
+                else "消费级 20/30/40 系显卡内核级 Tensor Core 解封（Prefill +38%），基于 Linux DKMS 驱动模块；50 系显卡已原生解锁。Windows 用户可下载 CosmicVLLM Linux 版在 Linux 算力机上一键启用。"
+            ),
+            "action_label": (
+                ("已激活 · 点击一键回滚" if gu["active"] else "一键自动安装并启用")
+                if ed == "linux"
+                else "Linux 专属 · 获取 Linux 版"
+            ),
             "command": "",
-            "download_url": "",
-        })
-
-    addons.extend([
+            "download_url": "" if ed == "linux" else "https://cosmicagi.cn/software",
+        },
         {
             "id": "nvidia_driver",
             "name": "NVIDIA CUDA 显卡驱动套件",
@@ -542,7 +549,7 @@ def get_addons(cfg: CosmicConfig, hw: dict[str, Any], edition: str | None = None
                     else "未检测到驱动：支持一键检查显卡型号并自动拉取安装 NVIDIA 官方驱动。"
                 )
             ),
-            "action_label": "一键更新至推荐驱动" if drv_ok else "一键检测并自动安装驱动",
+            "action_label": "已就绪 · 检查驱动更新" if drv_ok else "一键检测并自动安装驱动",
             "command": "",
             "download_url": "https://www.nvidia.cn/drivers/unix/" if ed == "linux" else "https://www.nvidia.cn/drivers/lookup/",
         },
@@ -563,12 +570,13 @@ def get_addons(cfg: CosmicConfig, hw: dict[str, Any], edition: str | None = None
             "id": "turboquant",
             "name": "Multi-TurboQuant KV 显存压缩组件",
             "category": "推理加速附加包",
-            "installed": tq_installed,
+            "installed": tq_ready,
+            "builtin_ready": tq_ready,
             "available_on_edition": True,
             "linux_only": False,
             "requires_sudo": False,
-            "summary": "为长上下文推理提供免校准正交旋转 KV Cache 压缩（最高省 4.7× 显存），配合 Q4 / Q8 档位进一步扩容并发。",
-            "action_label": "已就绪" if tq_installed else "已内置自动激活",
+            "summary": "已内置于 Cosmic 推理核心，自动提供 Q4 / Q8 正交旋转 KV Cache 压缩（最高省 4.7× 显存），无需手动配置。",
+            "action_label": "已安装 · 自动就绪" if tq_ready else "随 Cosmic 核心自动安装",
             "command": "",
             "download_url": "",
         },
@@ -576,12 +584,13 @@ def get_addons(cfg: CosmicConfig, hw: dict[str, Any], edition: str | None = None
             "id": "flash_attention",
             "name": "FlashAttention-2 / CUDA 融合算子库",
             "category": "推理加速附加包",
-            "installed": bool(bins.get("freetoken") or bins.get("strata") or bins.get("llamacpp")),
+            "installed": core_ready,
+            "builtin_ready": core_ready,
             "available_on_edition": True,
             "linux_only": False,
             "requires_sudo": False,
-            "summary": "已集成至推理核心，自动开启高性能融合注意力与矩阵内核，降低长文本首字延迟与显存峰值。",
-            "action_label": "已就绪" if bool(bins.get("freetoken") or bins.get("strata") or bins.get("llamacpp")) else "随标准核心自动就绪",
+            "summary": "已内置并集成至 Cosmic CUDA 核心，推理时自动激活高性能融合注意力内核，降低长文本首字延迟与显存峰值。",
+            "action_label": "已安装 · 自动就绪" if core_ready else "随 Cosmic 核心自动安装",
             "command": "",
             "download_url": "",
         },
@@ -598,7 +607,7 @@ def get_addons(cfg: CosmicConfig, hw: dict[str, Any], edition: str | None = None
             "command": "",
             "download_url": "https://tailscale.com/download",
         },
-    ])
+    ]
     return addons
 
 
@@ -785,14 +794,50 @@ def get_all_plugins(cfg: CosmicConfig, hw: dict[str, Any], edition: str | None =
     ed = resolve_edition(edition)
     bins = cfg.resolved_binaries()
     vllm_py = bins.get("vllm_python")
-    tq_installed = has_multi_turboquant(vllm_py)
+    core_ready = bool(bins.get("freetoken") or bins.get("strata") or bins.get("llamacpp"))
+    tq_installed = bool(has_multi_turboquant(vllm_py) or core_ready)
+    doctor = get_doctor_report(cfg, hw, edition=ed)
+    gu = get_gpu_unlock_status(hw, edition=ed)
+    td = _detect_todesk(ed)
+    addons = get_addons(cfg, hw, edition=ed)
+
+    # Count essential missing items for the left-rail red notification badge
+    pending_items: list[dict[str, str]] = []
+    if not core_ready:
+        pending_items.append({
+            "id": "cosmic_core",
+            "name": "Cosmic 推理核心",
+            "reason": "极速狂飙 / 超级压缩 / 普通模式必装",
+        })
+    drv_check = next((c for c in doctor.get("checks", []) if c.get("id") == "driver"), None)
+    if drv_check and drv_check.get("status") != "ok":
+        pending_items.append({
+            "id": "nvidia_driver",
+            "name": "NVIDIA CUDA 显卡驱动",
+            "reason": str(drv_check.get("value") or "建议升级至推荐驱动"),
+        })
+    if ed == "linux" and gu.get("hardware_supported") and not gu.get("active"):
+        pending_items.append({
+            "id": "gpu_unlock",
+            "name": "GPU Unlock 内核解封",
+            "reason": "Linux 专属 Tensor Core 提速内核",
+        })
+    if not td.get("installed"):
+        pending_items.append({
+            "id": "todesk_addon",
+            "name": "ToDesk 远程控制",
+            "reason": "推荐安装以便远程桌面维护",
+        })
+
     return {
         "edition": ed,
-        "doctor": get_doctor_report(cfg, hw, edition=ed),
+        "doctor": doctor,
         "tailscale": get_tailscale_status(cfg),
-        "gpu_unlock": get_gpu_unlock_status(hw, edition=ed),
-        "todesk": _detect_todesk(ed),
-        "addons": get_addons(cfg, hw, edition=ed),
+        "gpu_unlock": gu,
+        "todesk": td,
+        "addons": addons,
+        "pending_required_count": len(pending_items),
+        "pending_required_items": pending_items,
         "tasks": ADDON_TASKS.list_recent(),
         "turboquant": {
             "id": "turboquant",
@@ -801,7 +846,7 @@ def get_all_plugins(cfg: CosmicConfig, hw: dict[str, Any], edition: str | None =
             "enabled": cfg.turboquant_enabled,
             "active_preset": cfg.turboquant_preset,
             "calc_default": calc_turboquant_vram(64, 8, 128, cfg.context_length),
-            "note": "支持 Q4 / Q8 / FP16 三档显存压缩，适配长上下文与高并发场景。",
+            "note": "已内置 Q4 / Q8 / FP16 三档显存压缩，适配长上下文与高并发场景。",
         },
         "speculative": {
             "id": "speculative",
