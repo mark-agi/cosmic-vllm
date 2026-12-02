@@ -1,3 +1,5 @@
+export type AppEdition = "windows" | "linux" | "macos";
+
 export type NavTab =
   | "chat"
   | "developer"
@@ -28,6 +30,8 @@ export interface GpuInfo {
   gpu_unlock_supported: boolean;
   gpu_unlock_family: string | null;
   gpu_unlock_status: string;
+  unified_memory?: boolean;
+  vendor?: string;
 }
 
 export interface HardwareSnapshot {
@@ -35,6 +39,7 @@ export interface HardwareSnapshot {
   os: string;
   os_release: string;
   arch: string;
+  is_apple_silicon?: boolean;
   cpu_model?: string;
   cpu_count: number;
   cuda_version: string | null;
@@ -81,7 +86,7 @@ export interface LocalModel {
   path: string;
   display_path?: string;
   folder?: string;
-  format: "gguf" | "safetensors";
+  format: "gguf" | "safetensors" | "mlx";
   quant: string;
   params: string;
   is_moe: boolean;
@@ -102,7 +107,7 @@ export interface LocalModel {
 }
 
 export interface EngineCustomConfig {
-  // llama.cpp (standard)
+  // Cosmic standard engine
   n_gpu_layers?: number;
   n_cpu_moe?: number | string;
   ctx_size?: number;
@@ -390,7 +395,7 @@ export interface FinetuneStatus {
 }
 
 export interface PluginsPayload {
-  edition?: "windows" | "linux";
+  edition?: AppEdition;
   doctor: {
     overall: string;
     driver_download_url: string;
@@ -525,7 +530,7 @@ export interface GateInfo {
   remote_unlocked?: boolean;
   bound_account?: BoundAccountPublic | null;
   version: string;
-  edition: "windows" | "linux";
+  edition: AppEdition;
   hostname: string;
   gpu_name: string;
   gpu_count: number;
@@ -737,7 +742,7 @@ export interface HardwareCalcPayload {
   custom_model?: CustomCalcModelResult | null;
   models: HardwareCalcModelRow[];
   catalog: {
-    gpus: { id: string; name: string; group: string; vram_gib: number; bw_gbs: number; gpu_unlock: boolean; note?: string }[];
+    gpus: { id: string; name: string; group: string; vram_gib: number; bw_gbs: number; gpu_unlock: boolean; unified_memory?: boolean; note?: string }[];
     quants: { id: string; label: string }[];
     modes?: { id: string; label: string; short: string; note: string }[];
   };

@@ -173,7 +173,7 @@ class LlamaFactoryManager:
                 else:
                     if self._status in ("starting", "running"):
                         self._status = "error"
-                        self._error = f"LLaMA-Factory 进程已退出 (code {rc})"
+                        self._error = f"Cosmic 模型微调工坊进程已退出 (code {rc})"
                     self._proc = None
             return {
                 "installed": installed,
@@ -263,8 +263,11 @@ class LlamaFactoryManager:
 
             hw = get_hardware_snapshot()
             drv = parse_driver_num(hw.get("driver_version"))
-            # Match CUDA 12.1 wheel for Driver 535.x on Ubuntu; CUDA 12.4 for newer drivers
-            if drv > 0 and drv < 550.0:
+            # Match CUDA 12.1 wheel for Driver 535.x on Ubuntu; CUDA 12.4 for newer drivers; MPS on macOS
+            if platform.system().lower() == "darwin":
+                torch_idx = TSINGHUA_PYPI
+                cuda_note = "Apple Silicon MPS / Metal 加速 PyTorch"
+            elif drv > 0 and drv < 550.0:
                 torch_idx = "https://download.pytorch.org/whl/cu121"
                 cuda_note = "CUDA 12.1 (适配 Driver 535+)"
             elif drv >= 550.0:
@@ -281,17 +284,17 @@ class LlamaFactoryManager:
             )
             self._install_progress = 68
 
-            self._append_install_log("正在从清华镜像源安装 LLaMA-Factory WebUI 组件...")
+            self._append_install_log("正在从高速镜像源安装 Cosmic 模型微调工坊组件...")
             self._run_step(
                 [py, "-m", "pip", "install", "--no-cache-dir", "llamafactory>=0.9.2", "-i", TSINGHUA_PYPI],
-                "安装微调训练引擎",
+                "安装 Cosmic 微调训练核心",
             )
             shutil.rmtree(self.venv_dir.parent / ".tmp", ignore_errors=True)
             with self._lock:
                 self._install_progress = 100
                 self._installing = False
                 self._status = "idle"
-                self._append_install_log("LLaMA-Factory 安装完成，可以点击「启动微调 WebUI」立即开始微调！")
+                self._append_install_log("Cosmic 模型微调工坊安装完成，可以点击「启动微调工坊」立即开始微调！")
         except Exception as e:
             shutil.rmtree(self.venv_dir.parent / ".tmp", ignore_errors=True)
             with self._lock:
@@ -304,7 +307,7 @@ class LlamaFactoryManager:
     def start(self, port: int = 7860) -> dict[str, Any]:
         with self._lock:
             if not self.is_installed():
-                raise RuntimeError("LLaMA-Factory 尚未安装，请先点击「一键安装 LLaMA-Factory」。")
+                raise RuntimeError("Cosmic 模型微调工坊尚未安装，请先点击「一键安装微调工坊」。")
             if self._proc is not None and self._proc.poll() is None and self._status == "running":
                 return self.status()
             self._port = int(port)
@@ -345,7 +348,7 @@ class LlamaFactoryManager:
         else:
             popen_kwargs["start_new_session"] = True
 
-        self._append_runtime_log(f"正在端口 {self._port} 启动 LLaMA-Factory WebUI ...")
+        self._append_runtime_log(f"正在端口 {self._port} 启动 Cosmic 模型微调工坊 ...")
         proc = subprocess.Popen(cmd, **popen_kwargs)
         with self._lock:
             self._proc = proc
@@ -372,7 +375,7 @@ class LlamaFactoryManager:
                 with self._lock:
                     if self._proc is proc:
                         self._status = "error"
-                        self._error = f"LLaMA-Factory 启动失败 (exit {proc.returncode})"
+                        self._error = f"Cosmic 模型微调工坊启动失败 (exit {proc.returncode})"
                 return
             try:
                 with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=2) as r:
@@ -380,7 +383,7 @@ class LlamaFactoryManager:
                         with self._lock:
                             if self._proc is proc:
                                 self._status = "running"
-                        self._append_runtime_log("LLaMA-Factory WebUI 已就绪，可以直接在工作台使用！")
+                        self._append_runtime_log("Cosmic 模型微调工坊已就绪，可以直接在工作台使用！")
                         return
             except Exception:
                 pass
@@ -388,7 +391,7 @@ class LlamaFactoryManager:
         with self._lock:
             if self._proc is proc and self._status == "starting":
                 self._status = "error"
-                self._error = "等待 LLaMA-Factory WebUI 响应超时"
+                self._error = "等待 Cosmic 模型微调工坊响应超时"
 
     def stop(self) -> dict[str, Any]:
         with self._lock:
@@ -408,5 +411,5 @@ class LlamaFactoryManager:
                     proc.kill()
                 except Exception:
                     pass
-        self._append_runtime_log("LLaMA-Factory WebUI 已停止。")
+        self._append_runtime_log("Cosmic 模型微调工坊已停止。")
         return self.status()

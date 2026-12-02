@@ -1,5 +1,5 @@
 /* ============================================================================
- * CosmicVLLM V2.8.1 — Warm Alabaster Editorial System (Anthropic / Claude Aesthetic)
+ * CosmicVLLM V2.9.0 — Warm Alabaster Editorial System (Windows / macOS / Linux)
  * Default: Warm Alabaster Light (#FAF9F5) + Warm Charcoal Dark (#1F1E1B)
  * Full-viewport (100dvw × 100dvh), 4K/HiDPI & Windows 125–200% DPI safe
  * ============================================================================ */
@@ -303,6 +303,10 @@ body,
   overflow-y: auto;
   z-index: 10;
   user-select: none;
+}
+
+body.platform-darwin .app-sidebar {
+  padding-top: 38px;
 }
 
 .sidebar-brand {

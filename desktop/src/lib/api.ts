@@ -1,6 +1,7 @@
 import type {
   AddonItem,
   AddonTask,
+  AppEdition,
   BenchmarkResult,
   CloudChannel,
   CosmicAccountStatus,
@@ -61,19 +62,19 @@ export function hubAvatarProxyUrl(url?: string): string {
   return `${getApiBase()}/api/hub/avatar?url=${encodeURIComponent(url)}`;
 }
 
-export function formatEngineLabel(engineId?: string | null): string {
+export function formatEngineLabel(engineId?: string | null, edition?: AppEdition): string {
   if (!engineId) return "未加载";
   switch (engineId.toLowerCase()) {
     case "cosmic_turbo":
-      return "Cosmic 极速狂飙";
+      return edition === "macos" ? "Cosmic 苹果超频引擎" : "Cosmic 极速狂飙";
     case "cosmic_compress":
       return "Cosmic 超级压缩";
     case "cosmic_universe":
       return "压缩宇宙";
     case "vllm":
-      return "vLLM 官方";
+      return "Cosmic 高并发引擎";
     case "standard":
-      return "普通模式";
+      return "Cosmic 通用引擎";
     default:
       return engineId;
   }
@@ -117,8 +118,8 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   hardware: (force = false) => req<HardwareSnapshot>(force ? "/api/hardware?force=true" : "/api/hardware"),
-  engines: (edition?: "windows" | "linux") =>
-    req<{ edition: "windows" | "linux"; engines: EngineInfo[]; modes: PerformanceMode[] }>(
+  engines: (edition?: AppEdition) =>
+    req<{ edition: AppEdition; engines: EngineInfo[]; modes: PerformanceMode[] }>(
       edition ? `/api/engines?edition=${edition}` : "/api/engines",
     ),
   enginesInstall: (engine_id: string) =>
@@ -158,15 +159,15 @@ export const api = {
   config: () => req<Record<string, unknown>>("/api/config"),
   patchConfig: (patch: Record<string, unknown>) =>
     req<Record<string, unknown>>("/api/config", { method: "PATCH", body: JSON.stringify(patch) }),
-  plugins: (edition?: "windows" | "linux") =>
+  plugins: (edition?: AppEdition) =>
     req<PluginsPayload>(edition ? `/api/plugins?edition=${edition}` : "/api/plugins"),
-  addons: (edition?: "windows" | "linux") =>
+  addons: (edition?: AppEdition) =>
     req<{ edition: string; addons: AddonItem[] }>(edition ? `/api/addons?edition=${edition}` : "/api/addons"),
-  checkDriver: (edition?: "windows" | "linux") =>
+  checkDriver: (edition?: AppEdition) =>
     req<DriverCheckResult>(edition ? `/api/addons/check-driver?edition=${edition}` : "/api/addons/check-driver", { method: "POST" }),
   addonTasks: () => req<{ tasks: AddonTask[] }>("/api/addons/tasks"),
   addonTaskDetail: (taskId: string) => req<AddonTask>(`/api/addons/tasks/${encodeURIComponent(taskId)}`),
-  installAddon: (addon_id: string, edition?: "windows" | "linux", sudo_password = "") =>
+  installAddon: (addon_id: string, edition?: AppEdition, sudo_password = "") =>
     req<{
       ok: boolean;
       message: string;
@@ -200,7 +201,7 @@ export const api = {
       message: string;
     }>("/api/integrations/cosmic-bot/import", { method: "POST", body: JSON.stringify({ use_tunnel }) }),
   // CosmicAPI Account Login & Cloud Compute Binding
-  gateInfo: (edition?: "windows" | "linux") =>
+  gateInfo: (edition?: AppEdition) =>
     req<GateInfo>(edition ? `/api/account/gate-info?edition=${edition}` : "/api/account/gate-info"),
   accountStatus: () => req<CosmicAccountStatus>("/api/account/status"),
   accountOAuthStart: (site: "global" | "cn") =>
@@ -294,7 +295,7 @@ export const api = {
     context_k: number;
     context_tier?: "min" | "mid" | "max" | "custom";
     linux_gpu_unlock: boolean;
-    edition?: "windows" | "linux";
+    edition?: AppEdition;
     arch_filter?: "all" | "dense" | "moe";
     inference_mode?: "auto" | "cosmic_turbo" | "cosmic_compress" | "cosmic_universe" | "standard" | "vllm";
     custom_params_b?: number | null;

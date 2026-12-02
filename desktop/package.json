@@ -1,6 +1,6 @@
 {
   "name": "cosmicvllm-desktop",
-  "version": "2.8.1",
+  "version": "2.9.0",
   "description": "Cosmic vLLM - Minimalist Local LLM Inference Workstation",
   "main": "dist/electron/main.js",
   "scripts": {
@@ -11,6 +11,7 @@
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "start": "electron .",
     "package:win": "node build/installer/build-win-installer.mjs",
+    "package:mac": "npm run build && electron-builder --mac dmg --arm64",
     "package:linux": "npm run build && electron-builder --linux AppImage deb --x64"
   },
   "build": {
@@ -23,6 +24,7 @@
       "dist/**/*",
       "build/icon.png",
       "build/icon.ico",
+      "build/icon.icns",
       "package.json"
     ],
     "afterPack": "build/afterPack.cjs",
@@ -94,6 +96,69 @@
       "installerHeader": "build/installerHeader.bmp",
       "installerSidebar": "build/installerSidebar.bmp",
       "uninstallerSidebar": "build/installerSidebar.bmp"
+    },
+    "mac": {
+      "artifactName": "CosmicVLLM-macOS-${version}-${arch}.${ext}",
+      "icon": "build/icon.icns",
+      "category": "public.app-category.developer-tools",
+      "identity": null,
+      "hardenedRuntime": false,
+      "gatekeeperAssess": false,
+      "target": [
+        {
+          "target": "dmg",
+          "arch": [
+            "arm64"
+          ]
+        }
+      ],
+      "extraResources": [
+        {
+          "filter": [
+            "**/*",
+            "!**/__pycache__/**",
+            "!**/*.pyc"
+          ],
+          "from": "../cosmicvllm",
+          "to": "backend/cosmicvllm"
+        },
+        {
+          "from": "dist/renderer",
+          "to": "backend/desktop/dist/renderer"
+        },
+        {
+          "to": "scripts",
+          "from": "../scripts"
+        },
+        {
+          "from": ".py-runtime-cache/mac",
+          "to": "py-runtime"
+        },
+        {
+          "from": ".py-runtime-cache/mac-metal",
+          "to": "metal-core"
+        }
+      ]
+    },
+    "dmg": {
+      "title": "Cosmic vLLM ${version} (Apple Silicon)",
+      "icon": "build/icon.icns",
+      "contents": [
+        {
+          "x": 140,
+          "y": 175
+        },
+        {
+          "x": 410,
+          "y": 175,
+          "type": "link",
+          "path": "/Applications"
+        }
+      ],
+      "window": {
+        "width": 550,
+        "height": 340
+      }
     },
     "linux": {
       "synopsis": "Cosmic vLLM Multi-Engine Local LLM Inference Workstation (Linux Edition)",

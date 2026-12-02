@@ -14,6 +14,8 @@ from typing import Any
 
 IS_WINDOWS = platform.system().lower() == "windows"
 IS_LINUX = platform.system().lower() == "linux"
+IS_MACOS = platform.system().lower() == "darwin"
+IS_APPLE_SILICON = IS_MACOS and platform.machine().lower() in ("arm64", "aarch64")
 _READONLY_SYSTEM_PREFIXES = ("/opt/", "/usr/", "/applications/")
 
 
@@ -110,6 +112,10 @@ def default_model_dirs() -> list[str]:
     ])
     if IS_LINUX:
         candidates.extend(["/data/models", "/mnt/models"])
+    if IS_MACOS:
+        hf_hub = str(Path.home() / ".cache" / "huggingface" / "hub")
+        if os.path.isdir(hf_hub):
+            candidates.append(hf_hub)
 
     dl_dir = _default_download_dir()
     if dl_dir not in candidates:
@@ -263,6 +269,7 @@ class CosmicConfig:
     vllm_python: str = ""
     llamacpp_bin: str = ""
     kt_bin: str = ""
+    cosmic_mlx_bin: str = ""
     # Runtime & add-on settings
     turboquant_enabled: bool = True
     turboquant_preset: str = "iso4"
@@ -312,10 +319,26 @@ class CosmicConfig:
         llama_candidates = [
             str(project_root / "runtime" / "standard" / std_exe),
             str(project_root.parent / "runtime" / "standard" / std_exe),
+            str(project_root.parent / "metal-core" / std_exe),
+            str(project_root / "desktop" / ".py-runtime-cache" / "mac-metal" / std_exe),
             *[str(r / "standard" / std_exe) for r in managed_roots],
+            "/opt/homebrew/bin/llama-server",
             "/usr/local/bin/llama-server",
             "/opt/cosmicvllm/runtime/standard/llama-server",
             *discover_lmstudio_llama_server(),
+        ]
+        mlx_candidates = [
+            *[str(r / "cosmic-mlx-venv" / "bin" / "rapid-mlx") for r in managed_roots],
+            *[str(r / "cosmic-mlx-venv" / "bin" / "vllm-mlx") for r in managed_roots],
+            *[str(r / "cosmic-mlx-venv" / "bin" / "mlx_lm.server") for r in managed_roots],
+            str(Path.home() / ".cosmicvllm" / "runtimes" / "cosmic-mlx-venv" / "bin" / "rapid-mlx"),
+            str(Path.home() / ".cosmicvllm" / "runtimes" / "cosmic-mlx-venv" / "bin" / "vllm-mlx"),
+            str(Path.home() / ".cosmicvllm" / "runtimes" / "cosmic-mlx-venv" / "bin" / "mlx_lm.server"),
+            "/opt/homebrew/bin/rapid-mlx",
+        ]
+        mlx_py_candidates = [
+            *[str(r / "cosmic-mlx-venv" / "bin" / "python3") for r in managed_roots],
+            str(Path.home() / ".cosmicvllm" / "runtimes" / "cosmic-mlx-venv" / "bin" / "python3"),
         ]
         kt_candidates = [
             *[str(r / "universe" / "bin" / "ktransformers") for r in managed_roots],
@@ -354,6 +377,16 @@ class CosmicConfig:
                 llama_candidates,
                 ["llama-server", "llama-server.exe"],
             ),
+            "cosmic_mlx": self.cosmic_mlx_bin or detect_binary(
+                "COSMIC_MLX_BIN",
+                mlx_candidates,
+                ["rapid-mlx", "vllm-mlx"] if IS_MACOS else [],
+            ),
+            "cosmic_mlx_python": detect_binary(
+                "COSMIC_MLX_PYTHON",
+                mlx_py_candidates,
+                [],
+            ) if IS_MACOS else None,
             "kt": self.kt_bin or detect_binary(
                 "COSMIC_UNIVERSE_BIN",
                 kt_candidates,
@@ -361,7 +394,13 @@ class CosmicConfig:
             ),
             "tailscale": detect_binary(
                 "COSMIC_TAILSCALE_BIN",
-                [r"C:\Program Files\Tailscale\tailscale.exe", "/usr/bin/tailscale", "/usr/local/bin/tailscale"],
+                [
+                    r"C:\Program Files\Tailscale\tailscale.exe",
+                    "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+                    "/opt/homebrew/bin/tailscale",
+                    "/usr/bin/tailscale",
+                    "/usr/local/bin/tailscale",
+                ],
                 ["tailscale", "tailscale.exe"],
             ),
         }

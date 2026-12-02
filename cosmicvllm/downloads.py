@@ -13,7 +13,7 @@ from dataclasses import dataclass, asdict
 from pathlib import Path
 from typing import Any
 
-USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) CosmicVLLM/2.8.1"
+USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) CosmicVLLM/2.9.0"
 CHUNK_SIZE = 16 * 1024 * 1024  # 16 MiB per range slice
 READ_SLICE = 256 * 1024        # 256 KiB live-progress read slices (never stuck at 0 KB!)
 WORKERS = 6

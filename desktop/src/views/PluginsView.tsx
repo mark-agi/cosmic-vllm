@@ -5,6 +5,7 @@ import { api } from "../lib/api";
 import type {
   AddonItem,
   AddonTask,
+  AppEdition,
   DriverCheckResult,
   EngineInfo,
   FinetuneStatus,
@@ -35,7 +36,7 @@ interface Props {
   engines: EngineInfo[];
   plugins: PluginsPayload | null;
   runtime?: RuntimeStatus | null;
-  edition: "windows" | "linux";
+  edition: AppEdition;
   onRefresh: () => void;
   onOpenFinetune?: () => void;
 }
@@ -340,7 +341,9 @@ export const PluginsView: React.FC<Props> = ({ hardware, engines, plugins, runti
                 </span>
                 {primaryGpu && (
                   <span className="tag" style={{ fontFamily: "var(--font-mono)" }}>
-                    PCIe Gen{primaryGpu.pcie_gen} ×{primaryGpu.pcie_width}
+                    {hardware?.is_apple_silicon || primaryGpu.unified_memory
+                      ? "Apple Silicon · 统一内存"
+                      : `PCIe Gen${primaryGpu.pcie_gen} ×${primaryGpu.pcie_width}`}
                   </span>
                 )}
               </div>
@@ -350,7 +353,7 @@ export const PluginsView: React.FC<Props> = ({ hardware, engines, plugins, runti
             </div>
           </div>
 
-          {primaryGpu && (
+          {primaryGpu && !(hardware?.is_apple_silicon || primaryGpu.unified_memory) && (
             <div style={{ display: "flex", alignItems: "center", gap: 18, flexWrap: "wrap", fontFamily: "var(--font-mono)", fontSize: 12.5 }}>
               <span>
                 <span style={{ color: "var(--ink-muted)" }}>负载 </span>
@@ -371,13 +374,17 @@ export const PluginsView: React.FC<Props> = ({ hardware, engines, plugins, runti
         {primaryGpu && (
           <div>
             <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12, marginBottom: 6 }}>
-              <span style={{ color: "var(--ink-muted)" }}>显存占用</span>
+              <span style={{ color: "var(--ink-muted)" }}>
+                {hardware?.is_apple_silicon || primaryGpu.unified_memory ? "Apple 统一内存占用" : "显存占用"}
+              </span>
               <span style={{ fontFamily: "var(--font-mono)", fontWeight: 600 }}>
-                {(primaryGpu.vram_used_mib / 1024).toFixed(1)} / {(primaryGpu.vram_total_mib / 1024).toFixed(0)} GiB ({gpuVramPct}%)
+                {hardware?.is_apple_silicon || primaryGpu.unified_memory
+                  ? `${hardware ? hardware.ram.used_gib.toFixed(1) : (primaryGpu.vram_used_mib / 1024).toFixed(1)} / ${hardware ? hardware.ram.total_gib.toFixed(0) : (primaryGpu.vram_total_mib / 1024).toFixed(0)} GiB (${hardware ? Math.round(hardware.ram.used_pct) : gpuVramPct}%)`
+                  : `${(primaryGpu.vram_used_mib / 1024).toFixed(1)} / ${(primaryGpu.vram_total_mib / 1024).toFixed(0)} GiB (${gpuVramPct}%)`}
               </span>
             </div>
             <div className="progress-track">
-              <div className="progress-fill" style={{ width: `${gpuVramPct}%` }} />
+              <div className="progress-fill" style={{ width: `${hardware?.is_apple_silicon || primaryGpu.unified_memory ? (hardware ? Math.round(hardware.ram.used_pct) : gpuVramPct) : gpuVramPct}%` }} />
             </div>
           </div>
         )}
@@ -411,12 +418,18 @@ export const PluginsView: React.FC<Props> = ({ hardware, engines, plugins, runti
           </div>
 
           <div>
-            <div style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>驱动与 CUDA</div>
+            <div style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
+              {hardware?.is_apple_silicon || edition === "macos" ? "图形加速引擎" : "驱动与 CUDA"}
+            </div>
             <div style={{ fontFamily: "var(--font-mono)", fontWeight: 600, fontSize: 13.5, color: "var(--ink)", marginTop: 4 }}>
-              Driver {hardware?.driver_version || "未安装"}
+              {hardware?.is_apple_silicon || edition === "macos"
+                ? hardware?.driver_version || "macOS Metal"
+                : `Driver ${hardware?.driver_version || "未安装"}`}
             </div>
             <div style={{ fontSize: 11.5, color: "var(--ok)", marginTop: 2 }}>
-              CUDA {hardware?.cuda_version || "待安装"}
+              {hardware?.is_apple_silicon || edition === "macos"
+                ? "Metal 原生免驱"
+                : `CUDA ${hardware?.cuda_version || "待安装"}`}
             </div>
           </div>
 
@@ -432,12 +445,14 @@ export const PluginsView: React.FC<Props> = ({ hardware, engines, plugins, runti
         </div>
       </section>
 
-      {/* SECTION 2: 5 Inference Engines + Fine-Tuning Card (255px min width, zero ellipsis truncation!) */}
+      {/* SECTION 2: Inference Engines + Fine-Tuning Card (255px min width, zero ellipsis truncation!) */}
       <section style={{ display: "flex", flexDirection: "column", gap: 12 }}>
         <div className="section-heading">
           <div>
-            <h2 className="section-title">五大推理引擎与模型微调</h2>
-            <p className="section-desc">完整展示全部引擎名称，支持一键部署推理内核与直接启动 LLaMA-Factory 微调工坊</p>
+            <h2 className="section-title">
+              {edition === "macos" ? "Apple Silicon 推理引擎与微调" : "五大推理引擎与模型微调"}
+            </h2>
+            <p className="section-desc">完整展示全部引擎名称，支持一键部署推理内核与直接启动 Cosmic 模型微调工坊</p>
           </div>
           <span className="tag">官方高速源</span>
         </div>
@@ -446,7 +461,7 @@ export const PluginsView: React.FC<Props> = ({ hardware, engines, plugins, runti
           {engines.map((eng) => {
             const inst = eng.install_state;
             const isInstalling = inst?.status === "installing" || installingEngineId === eng.id;
-            const isLinuxOnlyOnWin = eng.available_on_edition === false || (edition === "windows" && eng.linux_exclusive);
+            const isLinuxOnlyOnWin = eng.available_on_edition === false || (edition !== "linux" && eng.linux_exclusive);
             const isRequiredMissing = !eng.available && !isLinuxOnlyOnWin && ["standard", "cosmic_turbo", "cosmic_compress"].includes(eng.id);
             return (
               <div
@@ -471,7 +486,7 @@ export const PluginsView: React.FC<Props> = ({ hardware, engines, plugins, runti
                     }}
                     title={eng.name}
                   >
-                    {eng.id === "standard" ? "llama.cpp 引擎" : eng.name}
+                    {eng.name}
                   </span>
                   <span className={`tag ${eng.available ? "ok" : isLinuxOnlyOnWin ? "indigo" : isInstalling ? "cyan" : "warn"}`} style={{ flexShrink: 0 }}>
                     {isInstalling
@@ -545,7 +560,7 @@ export const PluginsView: React.FC<Props> = ({ hardware, engines, plugins, runti
             );
           })}
 
-          {/* Embedded LLaMA-Factory Fine-Tuning Card right beside the 5 inference engines */}
+          {/* Embedded Cosmic Fine-Tuning Studio Card right beside the inference engines */}
           <div
             onMouseMove={handleCardPointerMove}
             className="glass-card interactive-tile hw-card-anim"
@@ -570,7 +585,7 @@ export const PluginsView: React.FC<Props> = ({ hardware, engines, plugins, runti
                 }}
               >
                 <IconFinetune size={15} />
-                LLaMA-Factory 模型微调
+                Cosmic 模型微调工坊
               </span>
               <span className={`tag ${finetuneSt?.running ? "ok" : finetuneSt?.installed ? "cyan" : ""}`} style={{ flexShrink: 0 }}>
                 {finetuneSt?.running ? `运行中 :${finetuneSt.port}` : finetuneSt?.installed ? "已安装" : "可选工坊"}

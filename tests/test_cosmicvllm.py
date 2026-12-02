@@ -223,7 +223,7 @@ class CosmicVLLMV2Tests(unittest.TestCase):
             },
         ).json()
 
-        self.assertEqual(len(r["catalog"]["gpus"]), 44)
+        self.assertEqual(len(r["catalog"]["gpus"]), 54)
         params = [m["params_b"] for m in r["models"]]
         self.assertEqual(len(params), 26)
         self.assertEqual(params[0], 0.5)
@@ -640,7 +640,7 @@ class CosmicVLLMV2Tests(unittest.TestCase):
 
                     mf = self.client.get("/finetune-ui/manifest.json")
                     self.assertEqual(mf.status_code, 200)
-                    self.assertEqual(mf.json()["short_name"], "LLaMA-Factory")
+                    self.assertEqual(mf.json()["short_name"], "Cosmic 微调工坊")
             finally:
                 srv.shutdown()
                 srv.server_close()
@@ -712,29 +712,30 @@ class CosmicVLLMV2Tests(unittest.TestCase):
             fake_llama.write_text("", encoding="utf-8")
 
             cfg = CosmicConfig(strata_bin=str(fake_strata_py), llamacpp_bin=str(fake_llama), strata_data_dir=str(root / "data"))
-            # Flagship Flash-Next model uses bundled python + strata.py launch
-            spec_moe = resolve_launch_spec(
-                model={"name": "Qwen3.8-Flash-Next-GSQ-RCO-Q2_0", "path": str(root / "m" / "part1.gguf"), "format": "gguf", "shards": 2, "is_moe": True},
-                cfg=cfg,
-                port=18088,
-                engine_override="cosmic_compress",
-            )
-            self.assertEqual(spec_moe.internal_driver, "compress_core")
-            self.assertEqual(spec_moe.command[0], str(fake_py))
-            self.assertEqual(spec_moe.command[1], str(fake_strata_py))
-            self.assertEqual(spec_moe.command[2], "launch")
-            self.assertEqual(spec_moe.stop_command[:3], [str(fake_py), str(fake_strata_py), "launch"])
-            self.assertEqual(spec_moe.env.get("PYTHONNOUSERSITE"), "1")
+            with mock.patch("cosmicvllm.engines.adapters.platform.system", return_value="Windows"):
+                # Flagship Flash-Next model uses bundled python + strata.py launch
+                spec_moe = resolve_launch_spec(
+                    model={"name": "Qwen3.8-Flash-Next-GSQ-RCO-Q2_0", "path": str(root / "m" / "part1.gguf"), "format": "gguf", "shards": 2, "is_moe": True},
+                    cfg=cfg,
+                    port=18088,
+                    engine_override="cosmic_compress",
+                )
+                self.assertEqual(spec_moe.internal_driver, "compress_core")
+                self.assertEqual(spec_moe.command[0], str(fake_py))
+                self.assertEqual(spec_moe.command[1], str(fake_strata_py))
+                self.assertEqual(spec_moe.command[2], "launch")
+                self.assertEqual(spec_moe.stop_command[:3], [str(fake_py), str(fake_strata_py), "launch"])
+                self.assertEqual(spec_moe.env.get("PYTHONNOUSERSITE"), "1")
 
-            # Non-Strata dense model cleanly falls back to native llama.cpp core instead of crashing Strata
-            spec_dense = resolve_launch_spec(
-                model={"name": "gemma-4-E2B_q4_0-it", "path": str(root / "gemma.gguf"), "format": "gguf", "shards": 1, "is_moe": False},
-                cfg=cfg,
-                port=18089,
-                engine_override="cosmic_compress",
-            )
-            self.assertEqual(spec_dense.internal_driver, "native_cuda_core")
-            self.assertEqual(spec_dense.command[0], str(fake_llama))
+                # Non-Strata dense model cleanly falls back to native llama.cpp core instead of crashing Strata
+                spec_dense = resolve_launch_spec(
+                    model={"name": "gemma-4-E2B_q4_0-it", "path": str(root / "gemma.gguf"), "format": "gguf", "shards": 1, "is_moe": False},
+                    cfg=cfg,
+                    port=18089,
+                    engine_override="cosmic_compress",
+                )
+                self.assertEqual(spec_dense.internal_driver, "native_cuda_core")
+                self.assertEqual(spec_dense.command[0], str(fake_llama))
 
     def test_finetune_start_vram_guard(self):
         busy_runtime = {"status": "ready", "served_model_id": "Qwen3.8-27B-UD-Q4_K_M", "model": {"name": "Qwen3.8-27B-UD-Q4_K_M"}}
@@ -1177,6 +1178,100 @@ class CosmicVLLMV2Tests(unittest.TestCase):
         self.assertIn("-tb", cmd)
         self.assertIn("--cache-reuse", cmd)
         self.assertEqual(cmd[cmd.index("--cache-reuse") + 1], "256")
+
+    def test_v290_macos_apple_silicon_mlx_engine_and_zero_leak(self):
+        from cosmicvllm.config import CosmicConfig
+        from cosmicvllm.engines.adapters import _build_apple_mlx_launch_spec, resolve_launch_spec
+        from cosmicvllm.library import scan_library
+        from cosmicvllm.usage import default_hardware_cost_cny
+
+        # 1. macOS edition engines & plugins: zero third-party leak & zero NVIDIA missing-driver nag
+        mac_eng = self.client.get("/api/engines?edition=macos").json()
+        self.assertEqual(mac_eng["edition"], "macos")
+        mac_ids = [e["id"] for e in mac_eng["engines"]]
+        self.assertEqual(mac_ids, ["cosmic_turbo", "cosmic_compress", "vllm", "standard"])
+        turbo = next(e for e in mac_eng["engines"] if e["id"] == "cosmic_turbo")
+        self.assertIn("苹果超频", turbo["name"])
+        self.assertTrue(turbo["supports_anthropic"])
+
+        mac_plg = self.client.get("/api/plugins?edition=macos").json()
+        self.assertEqual(mac_plg["edition"], "macos")
+        drv_chk = next(c for c in mac_plg["doctor"]["checks"] if c["id"] == "driver")
+        self.assertEqual(drv_chk["status"], "ok")
+        self.assertIn("Metal", drv_chk["value"])
+
+        for payload in (mac_eng, mac_plg):
+            blob = json.dumps(payload, ensure_ascii=False).lower()
+            for forbidden in ("rapid-mlx", "vllm-mlx", "omlx", "mlx-lm", "llama.cpp", "llama-factory", "multi-turboquant", "strata", "freetoken", "ktransformers"):
+                self.assertNotIn(forbidden, blob, f"Brand leak found: {forbidden}")
+
+        # 2. Apple Silicon MLX directory discovery & launch spec flags
+        with tempfile.TemporaryDirectory() as tmp:
+            mdir = Path(tmp) / "Qwen3-4B-4bit"
+            mdir.mkdir()
+            (mdir / "config.json").write_text(
+                json.dumps({
+                    "model_type": "qwen3",
+                    "num_hidden_layers": 36,
+                    "num_key_value_heads": 8,
+                    "max_position_embeddings": 40960,
+                    "quantization": {"bits": 4, "group_size": 64},
+                }),
+                encoding="utf-8",
+            )
+            (mdir / "model.safetensors").write_bytes(b"x" * 1024)
+            found = scan_library([tmp], {"is_apple_silicon": True, "total_vram_gib": 16.0, "ram": {"total_gib": 16.0}})
+            self.assertEqual(len(found), 1)
+            self.assertEqual(found[0]["format"], "mlx")
+            self.assertEqual(found[0]["quant"], "4-bit MLX")
+            self.assertIn("cosmic_turbo", found[0]["compatible_engines"])
+
+            spec = _build_apple_mlx_launch_spec(
+                mlx_bin="/opt/cosmic/bin/rapid-mlx",
+                model=found[0],
+                engine_id="cosmic_turbo",
+                port=18190,
+                ctx=32768,
+                kv="q4_0",
+                mode="max_speed",
+                use_spec=True,
+                env=os.environ.copy(),
+            )
+            self.assertEqual(spec.internal_driver, "cosmic_apple_mlx")
+            self.assertTrue(spec.supports_anthropic_native)
+            self.assertIn("serve", spec.command)
+            self.assertIn("--enable-prefix-cache", spec.command)
+            self.assertIn("--force-spec-decode", spec.command)
+            self.assertIn("--kv-cache-dtype", spec.command)
+
+            # Verify resolve_launch_spec on macOS dispatches MLX folder to cosmic_apple_mlx
+            fake_mlx = Path(tmp) / "rapid-mlx"
+            fake_mlx.write_text("#!/bin/sh\n", encoding="utf-8")
+            cfg_mac = CosmicConfig(cosmic_mlx_bin=str(fake_mlx))
+            with mock.patch("cosmicvllm.engines.adapters.platform.system", return_value="Darwin"):
+                dispatched = resolve_launch_spec(model=found[0], cfg=cfg_mac, port=18191, engine_override="cosmic_turbo")
+                self.assertEqual(dispatched.internal_driver, "cosmic_apple_mlx")
+
+        # 3. Apple Silicon Unified Memory calculator (zero double-counting + Apple turbo boost)
+        r_m4 = self.client.post("/api/calculator/estimate", json={
+            "gpu_model": "apple_m4_16g", "ram_gb": 16, "context_tier": "mid", "inference_mode": "cosmic_turbo", "edition": "macos",
+        }).json()
+        r_m4_std = self.client.post("/api/calculator/estimate", json={
+            "gpu_model": "apple_m4_16g", "ram_gb": 16, "context_tier": "mid", "inference_mode": "standard", "edition": "macos",
+        }).json()
+        self.assertLessEqual(r_m4["summary"]["unified_pool_gib"], 16.0)
+        m8_turbo = next(m for m in r_m4["models"] if m["id"] == "m-8b")
+        m8_std = next(m for m in r_m4_std["models"] if m["id"] == "m-8b")
+        self.assertEqual(m8_turbo["status"], "ready")
+        self.assertGreater(m8_turbo["decode_tps"], m8_std["decode_tps"] * 1.5)
+        calc_blob = json.dumps(r_m4, ensure_ascii=False).lower()
+        self.assertNotIn("llama.cpp", calc_blob)
+        self.assertNotIn("turboquant", calc_blob)
+
+        # 4. Apple Silicon default hardware cost for ROI tracker
+        self.assertEqual(default_hardware_cost_cny({"is_apple_silicon": True, "gpus": [{"name": "Apple M4 (8核 Metal GPU)"}], "ram": {"total_gib": 16}}), 8500)
+        self.assertEqual(default_hardware_cost_cny({"is_apple_silicon": True, "gpus": [{"name": "Apple M4 Max"}], "ram": {"total_gib": 128}}), 38000)
+        self.assertEqual(default_hardware_cost_cny({"is_apple_silicon": True, "gpus": [{"name": "Apple M3 Ultra"}], "ram": {"total_gib": 512}}), 72000)
 
 
 if __name__ == "__main__":

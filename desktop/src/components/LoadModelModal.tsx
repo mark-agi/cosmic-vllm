@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import gsap from "gsap";
 import { api, formatEngineLabel } from "../lib/api";
-import type { EngineCustomConfig, EngineInfo, LoadPlanPreview, LocalModel, PerformanceModeId, RuntimeStatus } from "../types";
+import type { AppEdition, EngineCustomConfig, EngineInfo, LoadPlanPreview, LocalModel, PerformanceModeId, RuntimeStatus } from "../types";
 import { IconAlertTriangle, IconBolt, IconLock, IconSliders, IconSparkle, IconStop, IconX, ModelAvatar } from "./Icons";
 
 interface Props {
@@ -10,7 +10,7 @@ interface Props {
   models: LocalModel[];
   engines: EngineInfo[];
   runtime: RuntimeStatus | null;
-  edition: "windows" | "linux";
+  edition: AppEdition;
   initialModelId?: string | null;
   onLoad: (opts: {
     model_id: string;
@@ -47,13 +47,13 @@ const ENGINE_META: Record<string, { badge: string; desc: string; autoLabel: stri
   },
   standard: {
     badge: "可调 Config",
-    desc: "标准 llama.cpp 推理后端，开放完整 CLI/Config 高级参数微调",
+    desc: "Cosmic 通用标准推理核心，兼容全部 GGUF 权重，开放完整高级参数微调",
     autoLabel: "",
     mode: "balanced",
   },
   vllm: {
     badge: "可调 Config",
-    desc: "官方 vLLM PagedAttention 引擎，支持显存占比、TP 并行等高级配置",
+    desc: "Cosmic 高并发连续批处理引擎，支持显存占比、并行调度等高级配置",
     autoLabel: "",
     mode: "balanced",
   },
@@ -315,7 +315,7 @@ export const LoadModelModal: React.FC<Props> = ({
         <div className="modal-head">
           <div>
             <p className="page-eyebrow" style={{ marginBottom: 4 }}>
-              MODEL RUNTIME · {edition === "linux" ? "LINUX EDITION" : "WINDOWS EDITION"}
+              MODEL RUNTIME · {edition === "macos" ? "MACOS APPLE SILICON" : edition === "linux" ? "LINUX EDITION" : "WINDOWS EDITION"}
             </p>
             <h2 id="load-model-title" className="modal-title">
               {isLoading ? "正在加载模型…" : isLocked ? "模型运行中 · 模式已锁定" : "选择要加载的模型与引擎"}
@@ -739,7 +739,7 @@ export const LoadModelModal: React.FC<Props> = ({
                 </div>
               )}
 
-              {/* Step 4B: Power-User Engine Config (Standard llama.cpp or Official vLLM ONLY) */}
+              {/* Step 4B: Power-User Engine Config (Cosmic Standard or High-Concurrency ONLY) */}
               {!isCosmicAuto && (
                 <div
                   className="glass-card"
@@ -755,7 +755,7 @@ export const LoadModelModal: React.FC<Props> = ({
                   <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12.5, fontWeight: 600, color: "var(--ink)" }}>
                     <IconSliders size={14} />
                     <span>
-                      {selectedEngine === "vllm" ? "vLLM 官方引擎高级 Config 配置" : "llama.cpp (普通模式) 高级 Config 配置"}
+                      {selectedEngine === "vllm" ? "Cosmic 高并发引擎高级 Config 配置" : "Cosmic 通用引擎高级 Config 配置"}
                     </span>
                   </div>
 

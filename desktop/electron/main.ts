@@ -4,7 +4,7 @@ import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, un
 import { createServer } from "node:net";
 import { delimiter, dirname, join, resolve } from "node:path";
 
-const APP_VERSION = "2.8.1";
+const APP_VERSION = "2.9.0";
 const IS_DEV = !app.isPackaged;
 const DEFAULT_GATEWAY_PORT = Number(process.env.COSMICVLLM_PORT || "1234");
 
@@ -162,6 +162,9 @@ function buildBackendEnv(isolatedBundled: boolean, pythonCmd?: string): NodeJS.P
     PYTHONUNBUFFERED: "1",
     PYTHONUTF8: "1",
     PYTHONIOENCODING: "utf-8",
+    COSMICVLLM_EDITION:
+      process.env.COSMICVLLM_EDITION ||
+      (process.platform === "darwin" ? "macos" : process.platform === "linux" ? "linux" : "windows"),
   };
   if (isolatedBundled) {
     env.PYTHONNOUSERSITE = "1";
@@ -178,8 +181,13 @@ function buildBackendEnv(isolatedBundled: boolean, pythonCmd?: string): NodeJS.P
       } else {
         const libDir = join(dirname(pyDir), "lib");
         if (existsSync(libDir)) {
-          const curLd = env.LD_LIBRARY_PATH || "";
-          env.LD_LIBRARY_PATH = curLd ? `${libDir}:${curLd}` : libDir;
+          if (process.platform === "darwin") {
+            const curDyld = env.DYLD_LIBRARY_PATH || "";
+            env.DYLD_LIBRARY_PATH = curDyld ? `${libDir}:${curDyld}` : libDir;
+          } else {
+            const curLd = env.LD_LIBRARY_PATH || "";
+            env.LD_LIBRARY_PATH = curLd ? `${libDir}:${curLd}` : libDir;
+          }
         }
       }
     }
@@ -190,6 +198,12 @@ function buildBackendEnv(isolatedBundled: boolean, pythonCmd?: string): NodeJS.P
     }
     if (!env.COSMICVLLM_UI_DIR) {
       env.COSMICVLLM_UI_DIR = join(process.resourcesPath, "backend", "desktop", "dist", "renderer");
+    }
+    if (process.platform === "darwin" && !env.COSMIC_LLAMACPP_BIN) {
+      const metalBin = join(process.resourcesPath, "metal-core", "llama-server");
+      if (existsSync(metalBin)) {
+        env.COSMIC_LLAMACPP_BIN = metalBin;
+      }
     }
   }
   return env;
@@ -713,6 +727,14 @@ if (gotSingleInstanceLock) {
       return;
     }
     createWindow(activeGatewayPort);
+  });
+
+  app.on("activate", () => {
+    if (BrowserWindow.getAllWindows().length === 0 && activeGatewayPort) {
+      createWindow(activeGatewayPort);
+    } else if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.show();
+    }
   });
 
   app.on("window-all-closed", () => {

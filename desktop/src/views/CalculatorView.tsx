@@ -2,12 +2,12 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import gsap from "gsap";
 import { useGSAP } from "@gsap/react";
 import { api } from "../lib/api";
-import type { HardwareCalcPayload, HardwareSnapshot } from "../types";
+import type { AppEdition, HardwareCalcPayload, HardwareSnapshot } from "../types";
 import { IconBolt, IconDownload, IconRefresh, IconSearch } from "../components/Icons";
 
 interface Props {
   hardware: HardwareSnapshot | null;
-  edition: "windows" | "linux";
+  edition: AppEdition;
   onRefreshDownloads?: () => void;
   onNavigateToDiscover?: () => void;
 }
@@ -22,6 +22,15 @@ function parseIntStrict(raw: string, fallback: number, min: number, max: number)
 
 function matchHardwareGpuId(gpuName: string, totalVramGib: number): string {
   const n = gpuName.toLowerCase();
+  if (n.includes("apple")) {
+    if (n.includes("ultra")) return totalVramGib >= 400 ? "apple_m3_ultra_512g" : "apple_m3_ultra_256g";
+    if (n.includes("max")) return totalVramGib >= 96 ? "apple_m4_max_128g" : "apple_m4_max_64g";
+    if (n.includes("pro")) return "apple_m4_pro_48g";
+    if (n.includes("m4") || n.includes("m5")) return totalVramGib >= 20 ? "apple_m4_24g" : "apple_m4_16g";
+    if (n.includes("m3")) return "apple_m3_24g";
+    if (n.includes("m2")) return "apple_m2_24g";
+    return "apple_m1_16g";
+  }
   if (n.includes("b200")) return "b200_192g";
   if (n.includes("h200")) return "h200_141g";
   if (n.includes("h800")) return "h800_80g";
@@ -511,11 +520,11 @@ export const CalculatorView: React.FC<Props> = ({ hardware, edition, onRefreshDo
               {(
                 [
                   { id: "auto", label: "自动推荐" },
-                  { id: "cosmic_turbo", label: "Cosmic 极速狂飙" },
+                  { id: "cosmic_turbo", label: edition === "macos" ? "Cosmic 苹果超频" : "Cosmic 极速狂飙" },
                   { id: "cosmic_compress", label: "Cosmic 超级压缩 (KV省半)" },
                   { id: "cosmic_universe", label: "压缩宇宙 (Linux大MoE)" },
-                  { id: "standard", label: "llama.cpp 普通" },
-                  { id: "vllm", label: "vLLM 官方 (高并发)" },
+                  { id: "standard", label: "Cosmic 通用引擎" },
+                  { id: "vllm", label: "Cosmic 高并发引擎" },
                 ] as const
               ).map((m) => (
                 <button

@@ -22,6 +22,9 @@ _LOG_REDACTIONS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"ktransformers|kt[_-]kernel", re.IGNORECASE), "cosmic-universe"),
     (re.compile(r"strata[-_]q\d+", re.IGNORECASE), "cosmic-compress"),
     (re.compile(r"strata", re.IGNORECASE), "cosmic-compress"),
+    (re.compile(r"rapid[-_]?mlx|vllm[-_]?mlx|\bomlx\b|mlx[-_]?lm", re.IGNORECASE), "cosmic-apple-core"),
+    (re.compile(r"llama[-_]?factory", re.IGNORECASE), "cosmic-finetune"),
+    (re.compile(r"turboquant", re.IGNORECASE), "cosmic-kv"),
     (re.compile(r"ft\.exe", re.IGNORECASE), "cosmic-turbo-core"),
     (re.compile(r"ft-venv-cu\d+", re.IGNORECASE), "cosmic-runtime"),
     (re.compile(r"\x1b\[[0-9;]*m"), ""),
@@ -130,13 +133,13 @@ def parse_load_progress_line(line: str) -> tuple[int | None, str | None]:
     """Extract (progress_pct, stage_label) from an engine startup log line."""
     low = line.lower()
     if "loading model" in low or "load_model: loading" in low:
-        return 14, "正在读取 GGUF 元信息并分配显存/内存分层…"
+        return 14, "正在读取模型元信息并分配显存/统一内存…"
     m_off = _OFFLOAD_RE.search(line)
     if m_off:
         done_l, tot_l = int(m_off.group(1)), max(1, int(m_off.group(2)))
         pct = min(82, max(20, 18 + int(64 * done_l / tot_l)))
         return pct, f"正在将模型层写入 GPU 显存 ({done_l}/{tot_l} 层)…"
-    if "loading safetensors" in low or "loading checkpoint shards" in low:
+    if "loading safetensors" in low or "loading checkpoint shards" in low or "fetching" in low:
         m_pct = _SHARD_PCT_RE.search(line)
         if m_pct:
             p = int(m_pct.group(1))
@@ -144,11 +147,13 @@ def parse_load_progress_line(line: str) -> tuple[int | None, str | None]:
         return 35, "正在载入模型权重分片…"
     if "llama threadpool init" in low:
         return 84, "权重加载完成，正在初始化多线程推理池…"
+    if "prefix cache" in low or "radix" in low or "speculative" in low or "continuous batching" in low:
+        return 86, "正在初始化 Cosmic 苹果超频引擎与 Radix 缓存…"
     if "initializing, n_slots" in low or "kv cache" in low or "kv_unified" in low:
-        return 88, "正在初始化 KV Cache 与 FlashAttention-2…"
+        return 88, "正在初始化 KV Cache 与融合注意力加速…"
     if "capturing cuda graphs" in low or "graph capture" in low:
-        return 90, "正在编译与预热 CUDA 计算图…"
-    if "model loaded" in low or "listening on http" in low or "uvicorn running" in low or "api server is ready to serve" in low:
+        return 90, "正在编译与预热 GPU 计算图…"
+    if "model loaded" in low or "listening on http" in low or "uvicorn running" in low or "application startup complete" in low or "api server is ready to serve" in low:
         return 96, "推理核心已启动，正在完成最终健康检查…"
     return None, None
 
@@ -430,7 +435,8 @@ class RuntimeSupervisor:
             now = time.time()
             if now - last_mem_poll >= 1.0 and cur_pct < 86:
                 last_mem_poll = now
-                vram_g = _sample_proc_vram_gib(proc.pid)
+                is_apple_core = spec.internal_driver in ("cosmic_apple_mlx", "apple_mlx_core", "native_metal_core")
+                vram_g = 0.0 if is_apple_core else _sample_proc_vram_gib(proc.pid)
                 rss_g = _sample_proc_rss_gib(proc.pid)
                 loaded_g = round(min(target_gib, vram_g + max(0.0, rss_g - 0.25)), 2)
                 if loaded_g > 0.15:
@@ -442,10 +448,13 @@ class RuntimeSupervisor:
                                 self._load_progress_pct = mem_pct
                             if self._load_progress_pct < 84:
                                 detail_parts = []
-                                if vram_g > 0.05:
-                                    detail_parts.append(f"显存 {vram_g:.1f}G")
-                                if rss_g > 0.3:
-                                    detail_parts.append(f"内存 {rss_g:.1f}G")
+                                if is_apple_core and rss_g > 0.25:
+                                    detail_parts.append(f"统一内存 {rss_g:.1f}G")
+                                else:
+                                    if vram_g > 0.05:
+                                        detail_parts.append(f"显存 {vram_g:.1f}G")
+                                    if rss_g > 0.3:
+                                        detail_parts.append(f"内存 {rss_g:.1f}G")
                                 detail_txt = f"（{' + '.join(detail_parts)}）" if detail_parts else ""
                                 self._load_stage = f"正在载入权重 {self._loaded_gib:.1f} / {target_gib:.1f} GB {detail_txt}…"
 

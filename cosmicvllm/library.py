@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import platform
 import re
 import struct
 from typing import Any
@@ -224,28 +225,67 @@ def _parse_params(name: str) -> str:
     return f"{m.group(1)}B"
 
 
-def _read_safetensors_max_context(dirpath: str) -> int:
+def _read_safetensors_meta(dirpath: str) -> dict[str, Any]:
     cfg_path = os.path.join(dirpath, "config.json")
     if not os.path.isfile(cfg_path):
-        return 0
+        return {}
+    out: dict[str, Any] = {}
     try:
         with open(cfg_path, "r", encoding="utf-8-sig") as f:
             data = json.load(f)
         if not isinstance(data, dict):
-            return 0
+            return {}
         for key in ("max_position_embeddings", "max_sequence_length", "seq_length", "n_positions", "model_max_length"):
             val = data.get(key)
             if isinstance(val, (int, float)) and int(val) >= 2048:
-                return int(val)
+                out["max_context"] = int(val)
+                break
         text_cfg = data.get("text_config")
-        if isinstance(text_cfg, dict):
+        if "max_context" not in out and isinstance(text_cfg, dict):
             for key in ("max_position_embeddings", "max_sequence_length", "seq_length"):
                 val = text_cfg.get(key)
                 if isinstance(val, (int, float)) and int(val) >= 2048:
-                    return int(val)
+                    out["max_context"] = int(val)
+                    break
+        q_cfg = data.get("quantization") or data.get("quantization_config")
+        if isinstance(q_cfg, dict):
+            bits = q_cfg.get("bits")
+            if isinstance(bits, int) and bits in (2, 3, 4, 6, 8):
+                out["mlx_bits"] = bits
+            # MLX native config.json uses top-level "quantization": {"group_size": ..., "bits": ...}
+            if isinstance(data.get("quantization"), dict) and "bits" in data["quantization"]:
+                out["is_mlx"] = True
+        for k in ("num_local_experts", "num_experts", "n_routed_experts"):
+            ev = data.get(k)
+            if isinstance(ev, int) and ev > 1:
+                out["expert_count"] = ev
+                break
+        layers = data.get("num_hidden_layers") or (text_cfg.get("num_hidden_layers") if isinstance(text_cfg, dict) else None)
+        if isinstance(layers, int) and layers > 0:
+            out["block_count"] = layers
+        mtype = str(data.get("model_type") or "").strip().lower()
+        if mtype:
+            out["architecture"] = mtype
     except Exception:
         pass
-    return 0
+    return out
+
+
+def _read_safetensors_max_context(dirpath: str) -> int:
+    return int(_read_safetensors_meta(dirpath).get("max_context") or 0)
+
+
+def _friendly_dir_name_and_repo(dirpath: str) -> tuple[str, str]:
+    """Turn HF cache path .../models--mlx-community--Qwen3-4B-4bit/snapshots/<sha> into clean (Qwen3-4B-4bit, mlx-community/Qwen3-4B-4bit)."""
+    norm = os.path.abspath(dirpath).replace("\\", "/")
+    m = re.search(r"/models--([^/]+)/snapshots/[^/]+$", norm)
+    if m:
+        raw_slug = m.group(1)
+        parts = raw_slug.split("--", 1)
+        if len(parts) == 2:
+            return parts[1], f"{parts[0]}/{parts[1]}"
+        return raw_slug, raw_slug
+    return os.path.basename(dirpath), ""
 
 
 def _infer_max_context(name: str, gguf_meta: dict[str, Any] | None = None, safetensors_ctx: int = 0) -> int:
@@ -293,8 +333,8 @@ def scan_library(
             dirnames[:] = [d for d in dirnames if not d.startswith(".") and d not in ("__pycache__", "node_modules")]
             folder_meta = _read_folder_meta(dirpath)
             if "config.json" in filenames and any(f.endswith(".safetensors") for f in filenames):
-                folder_name = os.path.basename(dirpath)
-                if "dflash" in folder_name.lower():
+                folder_name, hf_repo_guess = _friendly_dir_name_and_repo(dirpath)
+                if "dflash" in folder_name.lower() or "draft" in folder_name.lower():
                     continue
                 norm = os.path.normcase(os.path.abspath(dirpath))
                 if norm not in seen_paths:
@@ -304,12 +344,24 @@ def scan_library(
                         for f in filenames
                         if os.path.isfile(os.path.join(dirpath, f))
                     )
-                    is_moe = guess_is_moe(folder_name)
-                    fit = evaluate_model_fit(total_bytes, is_moe, folder_name + ".safetensors", hw)
+                    st_meta = _read_safetensors_meta(dirpath)
+                    is_moe = bool(int(st_meta.get("expert_count") or 0) > 1) or guess_is_moe(folder_name + " " + hf_repo_guess)
+                    is_mlx = bool(
+                        st_meta.get("is_mlx")
+                        or "mlx" in (folder_name + " " + hf_repo_guess + " " + dirpath).lower()
+                        or re.search(r"-(?:2|3|4|6|8)bit\b", folder_name.lower())
+                    )
+                    fmt = "mlx" if is_mlx else "safetensors"
+                    fit = evaluate_model_fit(total_bytes, is_moe, folder_name + ("-mlx" if is_mlx else ".safetensors"), hw)
                     avatar_url, repo_id = _lookup_avatar_and_repo(dirpath, folder_name, folder_meta, downloads_index)
+                    if not repo_id and hf_repo_guess:
+                        repo_id = hf_repo_guess
                     vendor = infer_model_vendor(folder_name + " " + repo_id)
                     avatar_url = resolve_official_avatar(repo_id or folder_name, vendor, avatar_url)
-                    st_ctx = _read_safetensors_max_context(dirpath)
+                    st_ctx = int(st_meta.get("max_context") or 0)
+                    quant_label = f"{st_meta['mlx_bits']}-bit MLX" if st_meta.get("mlx_bits") else ("MLX" if is_mlx else parse_quant(folder_name))
+                    is_mac = platform.system().lower() == "darwin"
+                    compat = ["cosmic_turbo", "cosmic_compress", "vllm"] if is_mac else ["vllm", "cosmic_turbo"]
                     models.append({
                         "id": _model_id(dirpath),
                         "name": folder_name,
@@ -317,16 +369,19 @@ def scan_library(
                         "avatar_url": avatar_url,
                         "repo_id": repo_id,
                         "path": dirpath,
-                        "format": "safetensors",
-                        "quant": parse_quant(folder_name),
+                        "format": fmt,
+                        "quant": quant_label,
                         "params": _parse_params(folder_name),
                         "is_moe": is_moe,
+                        "architecture": st_meta.get("architecture", ""),
+                        "block_count": st_meta.get("block_count"),
+                        "expert_count": st_meta.get("expert_count"),
                         "max_context": _infer_max_context(folder_name, safetensors_ctx=st_ctx),
                         "size_bytes": total_bytes,
                         "size_gib": round(total_bytes / (1024 ** 3), 2),
                         "shards": sum(1 for f in filenames if f.endswith(".safetensors")),
                         "has_mtp": "mtp" in folder_name.lower(),
-                        "compatible_engines": ["vllm", "cosmic_turbo"],
+                        "compatible_engines": compat,
                         "fit": fit,
                     })
                 continue
@@ -363,7 +418,7 @@ def scan_library(
                 gmeta = read_gguf_metadata(first_path)
                 is_moe = bool(int(gmeta.get("expert_count") or 0) > 1) or guess_is_moe(prefix + " " + dirpath)
                 low_name = prefix.lower()
-                engines = ["cosmic_turbo", "cosmic_compress", "cosmic_universe", "standard"] if os.name != "nt" else ["cosmic_turbo", "cosmic_compress", "standard"]
+                engines = ["cosmic_turbo", "cosmic_compress", "cosmic_universe", "standard"] if platform.system().lower() == "linux" else ["cosmic_turbo", "cosmic_compress", "standard"]
                 fit = evaluate_model_fit(total_bytes, is_moe, prefix, hw)
                 avatar_url, repo_id = _lookup_avatar_and_repo(dirpath, os.path.basename(first_path), folder_meta, downloads_index)
                 vendor = infer_model_vendor(prefix + " " + dirpath + " " + repo_id)
@@ -407,7 +462,7 @@ def scan_library(
                 gmeta = read_gguf_metadata(full)
                 is_moe = bool(int(gmeta.get("expert_count") or 0) > 1) or guess_is_moe(stem + " " + dirpath)
                 low_name = (stem + " " + dirpath).lower()
-                engines = ["cosmic_turbo", "cosmic_compress", "cosmic_universe", "standard"] if os.name != "nt" else ["cosmic_turbo", "cosmic_compress", "standard"]
+                engines = ["cosmic_turbo", "cosmic_compress", "cosmic_universe", "standard"] if platform.system().lower() == "linux" else ["cosmic_turbo", "cosmic_compress", "standard"]
                 fit = evaluate_model_fit(size_bytes, is_moe, stem, hw)
                 avatar_url, repo_id = _lookup_avatar_and_repo(dirpath, fn, folder_meta, downloads_index)
                 vendor = infer_model_vendor(stem + " " + dirpath + " " + repo_id)

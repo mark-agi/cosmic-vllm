@@ -9,7 +9,7 @@ from typing import Any
 from .downloads import open_url_resilient
 from .hardware import evaluate_model_fit
 
-USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) CosmicVLLM/2.8.1"
+USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) CosmicVLLM/2.9.0"
 
 # Official verified organization/model avatars hosted on ModelScope's fast global/China CDN
 OFFICIAL_ORG_AVATARS: dict[str, str] = {
@@ -116,6 +116,11 @@ def pick_recommended_file(files: list[dict[str, Any]], hw: dict[str, Any], prefe
     budget_bytes = int(max(vram_gib - 2.0, vram_gib + max(ram_gib - 10.0, 0.0), 8.0) * (1024 ** 3))
 
     ggufs = [f for f in files if (f.get("format") == "gguf" or (f.get("name") or "").lower().endswith(".gguf"))]
+    if not ggufs:
+        # Pure safetensors / Apple Silicon MLX model repo: download ALL safetensors weight shards together
+        st_files = [f for f in files if (f.get("format") == "safetensors" or (f.get("name") or "").lower().endswith(".safetensors"))]
+        if st_files:
+            return sorted(st_files, key=lambda x: x.get("path") or x.get("name") or "")
     candidates = ggufs or files
 
     # Group multi-part shards together by prefix + directory so we never download orphan shard 1/N
@@ -151,7 +156,71 @@ def pick_recommended_file(files: list[dict[str, Any]], hw: dict[str, Any], prefe
 
 def get_featured_models(hw: dict[str, Any]) -> list[dict[str, Any]]:
     """Hardware-neutral featured catalog with vendor brand icons and smart one-click recommendations."""
-    picks = [
+    is_apple = bool((hw or {}).get("is_apple_silicon"))
+    apple_picks: list[dict[str, Any]] = [
+        {
+            "id": "mlx-community/Qwen3-4B-4bit",
+            "title": "Qwen3-4B (苹果超频版 4-bit)",
+            "vendor": "qwen",
+            "source": "huggingface",
+            "alt_modelscope_id": "mlx-community/Qwen3-4B-4bit",
+            "category": "max_speed",
+            "params": "4B · Apple 4-bit 专用格式",
+            "recommended_file": "",
+            "size_bytes": 2_450_000_000,
+            "is_moe": False,
+            "benchmark_note": "16G 统一内存 Mac 首选主力 · 配合 Cosmic 苹果超频引擎极速出字",
+            "recommended_engine": "Cosmic 苹果超频引擎",
+            "tags": ["Apple 专用", "4B 极速", "4-bit"],
+        },
+        {
+            "id": "mlx-community/Qwen3-8B-4bit",
+            "title": "Qwen3-8B (苹果超频版 4-bit)",
+            "vendor": "qwen",
+            "source": "huggingface",
+            "alt_modelscope_id": "mlx-community/Qwen3-8B-4bit",
+            "category": "max_speed",
+            "params": "8B · Apple 4-bit 专用格式",
+            "recommended_file": "",
+            "size_bytes": 4_850_000_000,
+            "is_moe": False,
+            "benchmark_note": "全能代码与对话主力 · 16G/24G Mac 满血常驻运行",
+            "recommended_engine": "Cosmic 苹果超频引擎",
+            "tags": ["Apple 专用", "8B 全能", "4-bit"],
+        },
+        {
+            "id": "mlx-community/Qwen3-30B-A3B-4bit",
+            "title": "Qwen3-30B-A3B MoE (苹果超频版)",
+            "vendor": "qwen",
+            "source": "huggingface",
+            "alt_modelscope_id": "mlx-community/Qwen3-30B-A3B-4bit",
+            "category": "balanced",
+            "params": "30B · 3B Active MoE · 4-bit",
+            "recommended_file": "",
+            "size_bytes": 17_200_000_000,
+            "is_moe": True,
+            "benchmark_note": "24G–48G Mac 旗舰 MoE 稀疏模型 · 投机解码极速出字",
+            "recommended_engine": "Cosmic 苹果超频引擎",
+            "tags": ["Apple 专用", "30B MoE", "4-bit"],
+        },
+        {
+            "id": "mlx-community/DeepSeek-R1-Distill-Qwen-14B-4bit",
+            "title": "DeepSeek-R1 14B (苹果超频版)",
+            "vendor": "deepseek",
+            "source": "huggingface",
+            "alt_modelscope_id": "mlx-community/DeepSeek-R1-Distill-Qwen-14B-4bit",
+            "category": "balanced",
+            "params": "14B · 深度推理 · 4-bit",
+            "recommended_file": "",
+            "size_bytes": 8_350_000_000,
+            "is_moe": False,
+            "benchmark_note": "16G–32G Mac 深度推理优选 · 原生支持思考链与工具调用",
+            "recommended_engine": "Cosmic 苹果超频引擎",
+            "tags": ["Apple 专用", "深度思考", "14B"],
+        },
+    ] if is_apple else []
+
+    picks = apple_picks + [
         {
             "id": "unsloth/Qwen3.6-35B-A3B-GGUF",
             "title": "Qwen3.6-35B-A3B (MoE)",
@@ -194,7 +263,7 @@ def get_featured_models(hw: dict[str, Any]) -> list[dict[str, Any]]:
             "size_bytes": 16_564_259_744,
             "is_moe": False,
             "benchmark_note": "通用编程与复杂逻辑推理主力稠密模型",
-            "recommended_engine": "普通模式",
+            "recommended_engine": "Cosmic 通用引擎",
             "tags": ["27B Dense", "GGUF", "ModelScope"],
         },
         {
@@ -223,8 +292,8 @@ def get_featured_models(hw: dict[str, Any]) -> list[dict[str, Any]]:
             "recommended_file": "Qwen3-8B-Q4_K_M.gguf",
             "size_bytes": 5_027_784_704,
             "is_moe": False,
-            "benchmark_note": "入门级极速本地推理主力 · 单卡 8G 以上显存即可满速运行",
-            "recommended_engine": "普通模式",
+            "benchmark_note": "入门级极速本地推理主力 · 单卡 8G 以上显存或 16G Mac 即可满速运行",
+            "recommended_engine": "Cosmic 通用引擎",
             "tags": ["8B Dense", "GGUF", "极速入门"],
         },
         {
@@ -309,6 +378,28 @@ def search_modelscope(query: str, page: int = 1, page_size: int = 20, hw: dict[s
     return {"source": "modelscope", "query": payload["Name"], "page": page, "total": total, "items": items}
 
 
+_COMPANION_NAMES = {
+    "config.json",
+    "generation_config.json",
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "tokenizer.model",
+    "vocab.json",
+    "merges.txt",
+    "special_tokens_map.json",
+    "added_tokens.json",
+    "chat_template.jinja",
+    "chat_template.json",
+    "preprocessor_config.json",
+    "model.safetensors.index.json",
+}
+
+
+def _is_companion_file(path: str) -> bool:
+    name = path.split("/")[-1].lower()
+    return name in _COMPANION_NAMES or name.endswith(".safetensors.index.json") or name.endswith(".jinja")
+
+
 def list_modelscope_files(repo_id: str, hw: dict[str, Any]) -> dict[str, Any]:
     encoded = "/".join(urllib.parse.quote(seg, safe="") for seg in repo_id.strip("/").split("/"))
     url = f"https://modelscope.cn/api/v1/models/{encoded}/repo/files?Recursive=True"
@@ -319,17 +410,28 @@ def list_modelscope_files(repo_id: str, hw: dict[str, Any]) -> dict[str, Any]:
     is_moe = guess_is_moe(repo_id)
 
     files: list[dict[str, Any]] = []
+    companion_files: list[dict[str, Any]] = []
     for f in raw_files:
         if f.get("Type") != "blob":
             continue
         path = f.get("Path") or f.get("Name") or ""
         low = path.lower()
+        size = int(f.get("Size") or 0)
+        dl_url = f"https://modelscope.cn/models/{repo_id}/resolve/master/{urllib.parse.quote(path, safe='/')}"
+        if _is_companion_file(path) and "/" not in path:
+            companion_files.append({
+                "path": path,
+                "name": f.get("Name") or path.split("/")[-1],
+                "size_bytes": size,
+                "sha256": f.get("Sha256") or "",
+                "format": "meta",
+                "download_url": dl_url,
+            })
+            continue
         if not (low.endswith(".gguf") or low.endswith(".safetensors")):
             continue
         if "mmproj" in low:
             continue
-        size = int(f.get("Size") or 0)
-        dl_url = f"https://modelscope.cn/models/{repo_id}/resolve/master/{urllib.parse.quote(path, safe='/')}"
         files.append({
             "path": path,
             "name": f.get("Name") or path.split("/")[-1],
@@ -341,7 +443,7 @@ def list_modelscope_files(repo_id: str, hw: dict[str, Any]) -> dict[str, Any]:
             "fit": evaluate_model_fit(size, is_moe, f"{repo_id}/{path}", hw),
         })
     files.sort(key=lambda x: (x["format"] != "gguf", x["size_bytes"]))
-    return {"source": "modelscope", "repo_id": repo_id, "files": files, "total_files": len(files)}
+    return {"source": "modelscope", "repo_id": repo_id, "files": files, "companion_files": companion_files, "total_files": len(files)}
 
 
 def search_github(query: str, page: int = 1, page_size: int = 18) -> dict[str, Any]:
@@ -587,18 +689,29 @@ def list_huggingface_files(repo_id: str, hw: dict[str, Any], mirror: str = "http
 
     is_moe = guess_is_moe(repo_id)
     files: list[dict[str, Any]] = []
+    companion_files: list[dict[str, Any]] = []
     for f in raw_files:
         if f.get("type") != "file":
             continue
         path = f.get("path") or ""
         low = path.lower()
+        size = int(f.get("size") or (f.get("lfs") or {}).get("size") or 0)
+        sha = (f.get("lfs") or {}).get("oid") or ""
+        dl_url = f"{active_base}/{repo_id}/resolve/main/{urllib.parse.quote(path, safe='/')}"
+        if _is_companion_file(path) and "/" not in path:
+            companion_files.append({
+                "path": path,
+                "name": path.split("/")[-1],
+                "size_bytes": size,
+                "sha256": sha,
+                "format": "meta",
+                "download_url": dl_url,
+            })
+            continue
         if not (low.endswith(".gguf") or low.endswith(".safetensors")):
             continue
         if "mmproj" in low:
             continue
-        size = int(f.get("size") or (f.get("lfs") or {}).get("size") or 0)
-        sha = (f.get("lfs") or {}).get("oid") or ""
-        dl_url = f"{active_base}/{repo_id}/resolve/main/{urllib.parse.quote(path, safe='/')}"
         files.append({
             "path": path,
             "name": path.split("/")[-1],
@@ -610,4 +723,4 @@ def list_huggingface_files(repo_id: str, hw: dict[str, Any], mirror: str = "http
             "fit": evaluate_model_fit(size, is_moe, f"{repo_id}/{path}", hw),
         })
     files.sort(key=lambda x: (x["format"] != "gguf", x["size_bytes"]))
-    return {"source": "huggingface", "repo_id": repo_id, "files": files, "total_files": len(files)}
+    return {"source": "huggingface", "repo_id": repo_id, "files": files, "companion_files": companion_files, "total_files": len(files)}

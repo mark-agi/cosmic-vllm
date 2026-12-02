@@ -61,10 +61,27 @@ def match_price_tier(params_b: float) -> dict[str, Any]:
 
 
 def default_hardware_cost_cny(hw: dict[str, Any] | None) -> int:
-    """Sensible default rig estimate (RMB) based on detected primary GPU so payback ROI works out of the box."""
+    """Sensible default rig estimate (RMB) based on detected primary GPU or Apple Silicon Mac."""
     gpus = (hw or {}).get("gpus") or []
     cnt = max(1, len(gpus))
     name = str(gpus[0].get("name") or "").lower() if gpus else ""
+    ram_gib = float(((hw or {}).get("ram") or {}).get("total_gib") or 0.0)
+    if (hw or {}).get("is_apple_silicon") or "apple" in name:
+        if "ultra" in name:
+            if ram_gib >= 450:
+                return 72000
+            if ram_gib >= 220:
+                return 52000
+            return 38000
+        if "max" in name:
+            if ram_gib >= 110:
+                return 38000
+            if ram_gib >= 56:
+                return 28000
+            return 24000
+        if "pro" in name:
+            return 19000 if ram_gib >= 40 else 16000
+        return 11500 if ram_gib >= 22 else 8500
     if "b200" in name:
         per = 260000
     elif "h200" in name or "h100" in name or "h800" in name:
@@ -94,12 +111,36 @@ def default_hardware_cost_cny(hw: dict[str, Any] | None) -> int:
     return int(per * cnt + base)
 
 
-def estimate_text_tokens(text: str) -> int:
-    """Fast token count approximation when upstream inference server omits prompt_tokens."""
+def estimate_text_tokens(text: Any) -> int:
+    """Fast token count approximation for strings, message lists, or content blocks."""
     if not text:
         return 0
-    cjk = sum(1 for ch in text if "\u4e00" <= ch <= "\u9fff")
-    other = len(text) - cjk
+    if isinstance(text, str):
+        s = text
+    elif isinstance(text, list):
+        parts: list[str] = []
+        for item in text:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict):
+                c = item.get("content") or item.get("text") or ""
+                if isinstance(c, str):
+                    parts.append(c)
+                elif isinstance(c, list):
+                    for blk in c:
+                        if isinstance(blk, dict) and isinstance(blk.get("text"), str):
+                            parts.append(blk["text"])
+                        elif isinstance(blk, str):
+                            parts.append(blk)
+        s = "\n".join(parts)
+    elif isinstance(text, dict):
+        s = str(text.get("text") or text.get("content") or "")
+    else:
+        s = str(text)
+    if not s:
+        return 0
+    cjk = sum(1 for ch in s if "\u4e00" <= ch <= "\u9fff")
+    other = len(s) - cjk
     return max(1, int(round(cjk * 1.15 + other / 3.8)))
 
 

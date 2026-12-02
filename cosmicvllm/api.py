@@ -1575,7 +1575,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
                 req = urllib.request.Request(
                     cand,
                     headers={
-                        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) CosmicVLLM/2.8.1",
+                        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) CosmicVLLM/2.9.0",
                         "Accept": "image/avif,image/webp,image/png,image/jpeg,image/svg+xml,*/*",
                         "Referer": "https://modelscope.cn/",
                     },
@@ -1629,6 +1629,11 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             chosen = pick_recommended_file(files, hw, req.preferred_file)
             if not chosen:
                 raise HTTPException(status_code=404, detail=f"未在 {repo} 找到可直接下载的 GGUF / SafeTensors 权重文件")
+            # For safetensors / Apple MLX folder repos, include config & tokenizer companion files automatically!
+            if chosen and all((f.get("format") == "safetensors" or str(f.get("name") or "").lower().endswith(".safetensors")) for f in chosen):
+                companions = listed.get("companion_files") or []
+                existing_names = {str(x.get("name") or x.get("path") or "") for x in chosen}
+                chosen = [*chosen, *[c for c in companions if str(c.get("name") or c.get("path") or "") not in existing_names]]
             started_tasks = []
             for f in chosen:
                 started_tasks.append(
@@ -2268,8 +2273,8 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
                 f"""<!doctype html><html lang="zh-CN"><meta charset="utf-8">
                 <body style="margin:0;min-height:100dvh;display:grid;place-items:center;background:#0b1120;color:#e2e8f0;font:14px system-ui">
                 <div style="text-align:center;padding:28px;border-radius:16px;border:1px solid rgba(56,189,248,.25);background:rgba(15,23,42,.85)">
-                <h3 style="margin:0 0 8px;color:#38bdf8">LLaMA-Factory WebUI 尚未启动</h3>
-                <p style="margin:0;color:#94a3b8">请点击上方「启动微调 WebUI」按钮后自动加载界面。</p>
+                <h3 style="margin:0 0 8px;color:#38bdf8">Cosmic 模型微调工坊尚未启动</h3>
+                <p style="margin:0;color:#94a3b8">请点击上方「启动微调工坊」按钮后自动加载界面。</p>
                 </div></body></html>""",
                 status_code=200,
                 headers={"Cache-Control": "no-store"},
@@ -2329,7 +2334,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             req_out = client.build_request(request.method, target_url, headers=fwd_headers, content=body)
             resp = await client.send(req_out, stream=True)
         except Exception as e:
-            raise HTTPException(status_code=502, detail=f"LLaMA-Factory WebUI 代理连接失败: {e}")
+            raise HTTPException(status_code=502, detail=f"Cosmic 模型微调工坊代理连接失败: {e}")
 
         ct = (resp.headers.get("content-type") or "").lower()
         out_headers = {k: v for k, v in resp.headers.items() if k.lower() not in drop_hdrs}
@@ -2356,7 +2361,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
 
         if clean_sub == "manifest.json" and resp.status_code == 404:
             return JSONResponse(
-                {"name": "LLaMA-Factory", "short_name": "LLaMA-Factory", "display": "standalone"},
+                {"name": "Cosmic 模型微调工坊", "short_name": "Cosmic 微调工坊", "display": "standalone"},
                 status_code=200,
                 headers={"Cache-Control": "no-store"},
             )

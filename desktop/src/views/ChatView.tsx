@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from "react";
 import gsap from "gsap";
 import { useGSAP } from "@gsap/react";
 import { formatEngineLabel, getApiBase } from "../lib/api";
-import type { ChatMessage, ChatSession, NavTab, PerformanceModeId, RuntimeStatus } from "../types";
+import type { AppEdition, ChatMessage, ChatSession, NavTab, PerformanceModeId, RuntimeStatus } from "../types";
 import {
   CosmicLogo,
   IconCpu,
@@ -23,7 +23,7 @@ gsap.registerPlugin(useGSAP);
 interface Props {
   runtime: RuntimeStatus | null;
   activeMode: PerformanceModeId;
-  edition: "windows" | "linux";
+  edition: AppEdition;
   apiKey?: string;
   onOpenLoadModal: () => void;
   onEject: () => void;
@@ -364,9 +364,11 @@ export const ChatView: React.FC<Props> = ({ runtime, edition, apiKey, onOpenLoad
                     : "本地推理，静谧而迅速"}
                 </h1>
                 <p style={{ margin: 0, color: "var(--ink-muted)", fontSize: 13.5, lineHeight: 1.6 }}>
-                  {edition === "linux"
-                    ? "Linux · 五大推理内核"
-                    : "Windows · 全本地私有运行"}
+                  {edition === "macos"
+                    ? "macOS Apple Silicon · Cosmic 苹果超频引擎"
+                    : edition === "linux"
+                      ? "Linux · 五大推理内核"
+                      : "Windows · 全本地私有运行"}
                 </p>
               </div>
 

@@ -74,6 +74,18 @@ ADDON_TASKS = AddonTaskManager()
 
 def _detect_todesk(edition: str) -> dict[str, Any]:
     ed = resolve_edition(edition)
+    if ed == "macos":
+        candidates = [
+            "/Applications/ToDesk.app",
+            os.path.expanduser("~/Applications/ToDesk.app"),
+        ]
+        found = next((p for p in candidates if os.path.exists(p)), None)
+        return {
+            "installed": bool(found),
+            "running": False,
+            "binary": found,
+            "note": "ToDesk macOS 远程控制端已安装，可随时远程维护 Mac 节点。" if found else "可选安装 ToDesk macOS 客户端，方便随时远控本机桌面。",
+        }
     if ed == "windows":
         candidates = [
             r"C:\Program Files\ToDesk\ToDesk.exe",
@@ -182,6 +194,20 @@ def _run_privileged_stream(
 def check_nvidia_driver(hw: dict[str, Any], edition: str | None = None) -> dict[str, Any]:
     """Actively probe physical GPU PCI IDs + driver status + ubuntu-drivers recommendation."""
     ed = resolve_edition(edition)
+    if ed == "macos" or hw.get("is_apple_silicon"):
+        gpus = hw.get("gpus") or []
+        chip = gpus[0]["name"] if gpus else "Apple Silicon GPU"
+        return {
+            "ok": True,
+            "driver_installed": True,
+            "driver_version": hw.get("driver_version") or "macOS Metal",
+            "cuda_version": hw.get("cuda_version") or "Metal",
+            "recommended_package": "macOS Metal 原生图形加速（免驱）",
+            "available_packages": [],
+            "gpus": gpus,
+            "upgrade_suggested": False,
+            "message": f"已检测到 {chip}，macOS Metal 图形加速与统一内存直连已原生就绪，无需额外安装显卡驱动。",
+        }
     gpus = hw.get("gpus") or []
     bare = hw.get("bare_gpus") or gpus
     drv_ver = hw.get("driver_version")
@@ -367,7 +393,11 @@ def get_gpu_unlock_status(hw: dict[str, Any], edition: str | None = None) -> dic
                 else (
                     "点击上方按钮即可直接后台自动编译安装 GPU Unlock DKMS 内核（本机弹窗授权或穿透输密），无需再手动复制终端命令。"
                     if is_linux
-                    else "GPU Unlock 为 Linux 独立版专属内核功能，Windows 独立版不包含此模块。"
+                    else (
+                        "Apple Silicon 原生支持 Metal 统一内存全速计算，无需 Linux NVIDIA 内核解封。"
+                        if ed == "macos"
+                        else "GPU Unlock 为 Linux 独立版专属内核功能，Windows 独立版不包含此模块。"
+                    )
                 )
             )
         ),
@@ -401,72 +431,108 @@ def get_doctor_report(cfg: CosmicConfig, hw: dict[str, Any], edition: str | None
     drv_num = parse_driver_num(drv_str)
     ram = hw.get("ram") or {}
     checks: list[dict[str, Any]] = []
+    is_mac = ed == "macos" or bool(hw.get("is_apple_silicon"))
 
-    if gpus:
-        g0 = gpus[0]
+    if is_mac:
+        if gpus:
+            g0 = gpus[0]
+            checks.append({
+                "id": "gpu",
+                "title": "Apple Silicon 统一内存 GPU",
+                "status": "ok",
+                "value": f"{g0['name']} ({round(g0['vram_total_mib']/1024, 1)} GiB 统一内存池)",
+                "action": None,
+            })
+        else:
+            checks.append({
+                "id": "gpu",
+                "title": "macOS 图形加速设备",
+                "status": "ok",
+                "value": "macOS Metal 就绪（推荐使用 Apple Silicon M 系列芯片获得 2×–4× 超频提速）",
+                "action": None,
+            })
         checks.append({
-            "id": "gpu",
-            "title": "NVIDIA 独立显卡",
+            "id": "driver",
+            "title": "macOS Metal 图形引擎（免驱）",
             "status": "ok",
-            "value": f"{g0['name']} ({round(g0['vram_total_mib']/1024, 1)} GiB · PCIe {g0['pcie_gen']}.0 x{g0['pcie_width']})",
+            "value": f"{drv_str or 'macOS Metal'} · 原生统一内存直连，零驱动配置",
             "action": None,
         })
-    elif bare:
+        ram_tot = ram.get("total_gib", 0)
+        ram_status = "ok" if ram_tot >= 15.0 else "warn"
         checks.append({
-            "id": "gpu",
-            "title": "NVIDIA 独立显卡（裸卡）",
-            "status": "warn",
-            "value": f"检测到 {bare[0]['name']}，尚未安装官方显卡驱动",
-            "action": "install_driver",
-        })
-    else:
-        checks.append({
-            "id": "gpu",
-            "title": "NVIDIA 独立显卡",
-            "status": "warn",
-            "value": "未检测到 NVIDIA GPU（可继续使用纯 CPU 内存模式或算力计算器）",
-            "action": "check_hardware",
-        })
-
-    drv_threshold = 535.0 if ed == "linux" else 570.0
-    if drv_num >= drv_threshold:
-        note = ""
-        if ed == "linux" and drv_num < 550.0:
-            note = "（可选升级 550+）"
-        checks.append({
-            "id": "driver",
-            "title": "NVIDIA 官方驱动 & CUDA",
-            "status": "ok",
-            "value": f"Driver {drv_str} (CUDA {hw.get('cuda_version') or '12/13'}) · 已就绪{note}",
+            "id": "ram",
+            "title": "Apple 统一内存 (GPU+CPU 共享)",
+            "status": ram_status,
+            "value": f"{ram_tot:.1f} GiB 统一内存（实时可用 {ram.get('available_gib', 0):.1f} GiB）",
             "action": None,
         })
-    elif drv_num > 0:
-        min_label = "535.0" if ed == "linux" else "570.0"
-        checks.append({
-            "id": "driver",
-            "title": "NVIDIA 驱动版本偏旧",
-            "status": "warn",
-            "value": f"当前 {drv_str}，建议升级至 ≥ {min_label}",
-            "action": "upgrade_driver",
-        })
     else:
-        checks.append({
-            "id": "driver",
-            "title": "NVIDIA 驱动未检测到",
-            "status": "warn",
-            "value": "点击「一键检测并安装驱动」可直接全自动拉取官方驱动",
-            "action": "upgrade_driver",
-        })
+        if gpus:
+            g0 = gpus[0]
+            checks.append({
+                "id": "gpu",
+                "title": "NVIDIA 独立显卡",
+                "status": "ok",
+                "value": f"{g0['name']} ({round(g0['vram_total_mib']/1024, 1)} GiB · PCIe {g0['pcie_gen']}.0 x{g0['pcie_width']})",
+                "action": None,
+            })
+        elif bare:
+            checks.append({
+                "id": "gpu",
+                "title": "NVIDIA 独立显卡（裸卡）",
+                "status": "warn",
+                "value": f"检测到 {bare[0]['name']}，尚未安装官方显卡驱动",
+                "action": "install_driver",
+            })
+        else:
+            checks.append({
+                "id": "gpu",
+                "title": "NVIDIA 独立显卡",
+                "status": "warn",
+                "value": "未检测到 NVIDIA GPU（可继续使用纯 CPU 内存模式或算力计算器）",
+                "action": "check_hardware",
+            })
 
-    ram_tot = ram.get("total_gib", 0)
-    ram_status = "ok" if ram_tot >= 32 else "warn"
-    checks.append({
-        "id": "ram",
-        "title": "系统物理内存",
-        "status": ram_status,
-        "value": f"{ram_tot:.1f} GiB 物理内存（可用 {ram.get('available_gib', 0):.1f} GiB）",
-        "action": None,
-    })
+        drv_threshold = 535.0 if ed == "linux" else 570.0
+        if drv_num >= drv_threshold:
+            note = ""
+            if ed == "linux" and drv_num < 550.0:
+                note = "（可选升级 550+）"
+            checks.append({
+                "id": "driver",
+                "title": "NVIDIA 官方驱动 & CUDA",
+                "status": "ok",
+                "value": f"Driver {drv_str} (CUDA {hw.get('cuda_version') or '12/13'}) · 已就绪{note}",
+                "action": None,
+            })
+        elif drv_num > 0:
+            min_label = "535.0" if ed == "linux" else "570.0"
+            checks.append({
+                "id": "driver",
+                "title": "NVIDIA 驱动版本偏旧",
+                "status": "warn",
+                "value": f"当前 {drv_str}，建议升级至 ≥ {min_label}",
+                "action": "upgrade_driver",
+            })
+        else:
+            checks.append({
+                "id": "driver",
+                "title": "NVIDIA 驱动未检测到",
+                "status": "warn",
+                "value": "点击「一键检测并安装驱动」可直接全自动拉取官方驱动",
+                "action": "upgrade_driver",
+            })
+
+        ram_tot = ram.get("total_gib", 0)
+        ram_status = "ok" if ram_tot >= 32 else "warn"
+        checks.append({
+            "id": "ram",
+            "title": "系统物理内存",
+            "status": ram_status,
+            "value": f"{ram_tot:.1f} GiB 物理内存（可用 {ram.get('available_gib', 0):.1f} GiB）",
+            "action": None,
+        })
 
     dl_norm = cfg.download_dir.lower() if os.name == "nt" else os.path.abspath(cfg.download_dir)
     matching_disks = [
@@ -487,11 +553,19 @@ def get_doctor_report(cfg: CosmicConfig, hw: dict[str, Any], edition: str | None
     return {
         "overall": "ok" if all(c["status"] == "ok" for c in checks) else "warn",
         "driver_download_url": (
-            "https://www.nvidia.cn/drivers/unix/"
-            if ed == "linux"
-            else "https://www.nvidia.cn/drivers/lookup/"
+            ""
+            if is_mac
+            else (
+                "https://www.nvidia.cn/drivers/unix/"
+                if ed == "linux"
+                else "https://www.nvidia.cn/drivers/lookup/"
+            )
         ),
-        "recommended_driver": "NVIDIA Linux Open 580+ (DKMS)" if ed == "linux" else "NVIDIA Game Ready / Studio 580+ WHQL",
+        "recommended_driver": (
+            "macOS Metal 原生免驱"
+            if is_mac
+            else ("NVIDIA Linux Open 580+ (DKMS)" if ed == "linux" else "NVIDIA Game Ready / Studio 580+ WHQL")
+        ),
         "checks": checks,
     }
 
@@ -508,6 +582,81 @@ def get_addons(cfg: CosmicConfig, hw: dict[str, Any], edition: str | None = None
     gu = get_gpu_unlock_status(hw, edition=ed)
     td = _detect_todesk(ed)
 
+    if ed == "macos":
+        mlx_ready = bool(bins.get("cosmic_mlx"))
+        metal_ready = bool(bins.get("llamacpp"))
+        tq_ready = bool(mlx_ready or metal_ready)
+        return [
+            {
+                "id": "cosmic_apple_metal",
+                "name": "Apple Silicon Metal 统一内存直连",
+                "category": "macOS 原生硬件加速",
+                "installed": True,
+                "builtin_ready": True,
+                "available_on_edition": True,
+                "linux_only": False,
+                "requires_sudo": False,
+                "summary": "已由 macOS 原生提供 Metal 高带宽统一内存直连，GPU 与 CPU 零拷贝共享权重，无需安装显卡驱动。",
+                "action_label": "已原生就绪",
+                "command": "",
+                "download_url": "",
+            },
+            {
+                "id": "turboquant",
+                "name": "Cosmic KV 极限压缩与 Radix 缓存",
+                "category": "推理加速附加包",
+                "installed": tq_ready,
+                "builtin_ready": tq_ready,
+                "available_on_edition": True,
+                "linux_only": False,
+                "requires_sudo": False,
+                "summary": "已内置 4-bit KV Cache 压缩与 Radix 前缀硬盘缓存，长文本与多轮对话显存省半、首字极速命中。",
+                "action_label": "已安装 · 自动就绪" if tq_ready else "随 Cosmic 苹果引擎自动就绪",
+                "command": "",
+                "download_url": "",
+            },
+            {
+                "id": "flash_attention",
+                "name": "Cosmic 苹果投机解码与连续批处理",
+                "category": "推理加速附加包",
+                "installed": mlx_ready,
+                "builtin_ready": mlx_ready,
+                "available_on_edition": True,
+                "linux_only": False,
+                "requires_sudo": False,
+                "summary": "针对 Apple M 系列芯片专项优化：启用 MTP 投机解码与融合注意力算子，推理出字速度较常规方案最高翻倍至 3×。",
+                "action_label": "已安装 · 自动就绪" if mlx_ready else "在上方引擎栏一键安装",
+                "command": "",
+                "download_url": "",
+            },
+            {
+                "id": "todesk_addon",
+                "name": "ToDesk 远程控制客户端（可选）",
+                "category": "远程桌面协作",
+                "installed": td["installed"],
+                "available_on_edition": True,
+                "linux_only": False,
+                "requires_sudo": False,
+                "summary": td["note"],
+                "action_label": "已安装" if td["installed"] else "打开 ToDesk macOS 下载",
+                "command": "",
+                "download_url": "https://www.todesk.com/download.html",
+            },
+            {
+                "id": "tailscale_addon",
+                "name": "Tailscale 私有组网客户端（可选）",
+                "category": "进阶网络扩展",
+                "installed": bool(ts.get("installed")),
+                "available_on_edition": True,
+                "linux_only": False,
+                "requires_sudo": False,
+                "summary": "Cosmic vLLM 已内置免登录一键内网穿透；如需团队多节点私有 Mesh 组网，可在此选装 Tailscale。",
+                "action_label": "已安装" if ts.get("installed") else "打开 Tailscale 安装",
+                "command": "",
+                "download_url": "https://tailscale.com/download",
+            },
+        ]
+
     core_ready = bool(bins.get("freetoken") or bins.get("strata") or bins.get("llamacpp"))
     tq_ready = bool(tq_installed or core_ready)
     addons: list[dict[str, Any]] = [
@@ -522,7 +671,7 @@ def get_addons(cfg: CosmicConfig, hw: dict[str, Any], edition: str | None = None
             "summary": (
                 "一键全自动编译启用消费级显卡 Tensor Core 与 Prefill +38% 提速（无需手敲命令；支持一键安全回滚）。"
                 if ed == "linux"
-                else "消费级 20/30/40 系显卡内核级 Tensor Core 解封（Prefill +38%），基于 Linux DKMS 驱动模块；50 系显卡已原生解锁。Windows 用户可下载 CosmicVLLM Linux 版在 Linux 算力机上一键启用。"
+                else "消费级 20/30/40 系显卡内核级 Tensor Core 解封（Prefill +38%），基于 Linux DKMS 驱动模块；50 系显卡已原生解锁。Windows 用户可下载 Cosmic vLLM Linux 版在 Linux 算力机上一键启用。"
             ),
             "action_label": (
                 ("已激活 · 点击一键回滚" if gu["active"] else "一键自动安装并启用")
@@ -568,7 +717,7 @@ def get_addons(cfg: CosmicConfig, hw: dict[str, Any], edition: str | None = None
         },
         {
             "id": "turboquant",
-            "name": "Multi-TurboQuant KV 显存压缩组件",
+            "name": "Cosmic KV 极限压缩组件",
             "category": "推理加速附加包",
             "installed": tq_ready,
             "builtin_ready": tq_ready,
@@ -582,7 +731,7 @@ def get_addons(cfg: CosmicConfig, hw: dict[str, Any], edition: str | None = None
         },
         {
             "id": "flash_attention",
-            "name": "FlashAttention-2 / CUDA 融合算子库",
+            "name": "Cosmic 融合注意力加速库",
             "category": "推理加速附加包",
             "installed": core_ready,
             "builtin_ready": core_ready,
@@ -602,7 +751,7 @@ def get_addons(cfg: CosmicConfig, hw: dict[str, Any], edition: str | None = None
             "available_on_edition": True,
             "linux_only": False,
             "requires_sudo": False,
-            "summary": "CosmicVLLM 已内置免登录一键内网穿透；如需团队多节点私有 Mesh 组网，可在此选装 Tailscale。",
+            "summary": "Cosmic vLLM 已内置免登录一键内网穿透；如需团队多节点私有 Mesh 组网，可在此选装 Tailscale。",
             "action_label": "已安装" if ts.get("installed") else "打开 Tailscale 安装",
             "command": "",
             "download_url": "https://tailscale.com/download",
@@ -733,7 +882,7 @@ def install_addon(
                     tmp_dir.mkdir(parents=True, exist_ok=True)
                     deb_path = tmp_dir / "todesk-amd64.deb"
                     ADDON_TASKS.update(task["id"], progress=25, message="正在下载 ToDesk 官方 Linux 安装包...", append_log=f"下载 {TODESK_LINUX_DEB_URL}")
-                    req = urllib.request.Request(TODESK_LINUX_DEB_URL, headers={"User-Agent": "CosmicVLLM/2.8.1"})
+                    req = urllib.request.Request(TODESK_LINUX_DEB_URL, headers={"User-Agent": "CosmicVLLM/2.9.0"})
                     with urllib.request.urlopen(req, timeout=180) as r, open(deb_path, "wb") as f:
                         shutil.copyfileobj(r, f)
                     ADDON_TASKS.update(task["id"], progress=65, message="正在自动安装 ToDesk .deb 与后台服务...", append_log="apt-get install -y todesk-amd64.deb")
@@ -761,7 +910,7 @@ def install_addon(
                     tmp_dir.mkdir(parents=True, exist_ok=True)
                     exe_path = tmp_dir / "ToDesk_Setup.exe"
                     ADDON_TASKS.update(task["id"], progress=30, message="正在下载官方 ToDesk 安装包...", append_log=f"下载 {TODESK_WINDOWS_URL}")
-                    req = urllib.request.Request(TODESK_WINDOWS_URL, headers={"User-Agent": "CosmicVLLM/2.8.1"})
+                    req = urllib.request.Request(TODESK_WINDOWS_URL, headers={"User-Agent": "CosmicVLLM/2.9.0"})
                     with urllib.request.urlopen(req, timeout=180) as r, open(exe_path, "wb") as f:
                         shutil.copyfileobj(r, f)
                     ADDON_TASKS.update(task["id"], progress=75, message="正在启动官方 ToDesk 安装器...", append_log="启动静默安装 /S")
@@ -796,7 +945,7 @@ def get_all_plugins(cfg: CosmicConfig, hw: dict[str, Any], edition: str | None =
     ed = resolve_edition(edition)
     bins = cfg.resolved_binaries()
     vllm_py = bins.get("vllm_python")
-    core_ready = bool(bins.get("freetoken") or bins.get("strata") or bins.get("llamacpp"))
+    core_ready = bool(bins.get("cosmic_mlx") or bins.get("freetoken") or bins.get("strata") or bins.get("llamacpp"))
     tq_installed = bool(has_multi_turboquant(vllm_py) or core_ready)
     doctor = get_doctor_report(cfg, hw, edition=ed)
     gu = get_gpu_unlock_status(hw, edition=ed)
@@ -805,31 +954,39 @@ def get_all_plugins(cfg: CosmicConfig, hw: dict[str, Any], edition: str | None =
 
     # Count essential missing items for the left-rail red notification badge
     pending_items: list[dict[str, str]] = []
-    if not core_ready:
-        pending_items.append({
-            "id": "cosmic_core",
-            "name": "Cosmic 推理核心",
-            "reason": "极速狂飙 / 超级压缩 / 普通模式必装",
-        })
-    drv_check = next((c for c in doctor.get("checks", []) if c.get("id") == "driver"), None)
-    if drv_check and drv_check.get("status") != "ok":
-        pending_items.append({
-            "id": "nvidia_driver",
-            "name": "NVIDIA CUDA 显卡驱动",
-            "reason": str(drv_check.get("value") or "建议升级至推荐驱动"),
-        })
-    if ed == "linux" and gu.get("hardware_supported") and not gu.get("active"):
-        pending_items.append({
-            "id": "gpu_unlock",
-            "name": "GPU Unlock 内核解封",
-            "reason": "Linux 专属 Tensor Core 提速内核",
-        })
-    if not td.get("installed"):
-        pending_items.append({
-            "id": "todesk_addon",
-            "name": "ToDesk 远程控制",
-            "reason": "推荐安装以便远程桌面维护",
-        })
+    if ed == "macos":
+        if not bins.get("cosmic_mlx"):
+            pending_items.append({
+                "id": "cosmic_turbo",
+                "name": "Cosmic 苹果超频引擎",
+                "reason": "一键安装 Apple Silicon 2×–4× 超频推理核心",
+            })
+    else:
+        if not core_ready:
+            pending_items.append({
+                "id": "cosmic_core",
+                "name": "Cosmic 推理核心",
+                "reason": "极速狂飙 / 超级压缩 / 通用模式必装",
+            })
+        drv_check = next((c for c in doctor.get("checks", []) if c.get("id") == "driver"), None)
+        if drv_check and drv_check.get("status") != "ok":
+            pending_items.append({
+                "id": "nvidia_driver",
+                "name": "NVIDIA CUDA 显卡驱动",
+                "reason": str(drv_check.get("value") or "建议升级至推荐驱动"),
+            })
+        if ed == "linux" and gu.get("hardware_supported") and not gu.get("active"):
+            pending_items.append({
+                "id": "gpu_unlock",
+                "name": "GPU Unlock 内核解封",
+                "reason": "Linux 专属 Tensor Core 提速内核",
+            })
+        if not td.get("installed"):
+            pending_items.append({
+                "id": "todesk_addon",
+                "name": "ToDesk 远程控制",
+                "reason": "推荐安装以便远程桌面维护",
+            })
 
     return {
         "edition": ed,

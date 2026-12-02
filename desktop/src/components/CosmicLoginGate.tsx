@@ -2,13 +2,13 @@ import React, { useEffect, useRef, useState } from "react";
 import gsap from "gsap";
 import { useGSAP } from "@gsap/react";
 import { api } from "../lib/api";
-import type { GateInfo } from "../types";
+import type { AppEdition, GateInfo } from "../types";
 import { CosmicLogo, IconCheck, IconCloud, IconLock, IconMoon, IconShield, IconSun } from "./Icons";
 
 gsap.registerPlugin(useGSAP);
 
 interface Props {
-  edition: "windows" | "linux";
+  edition: AppEdition;
   gateInfo: GateInfo | null;
   theme: "light" | "dark";
   onToggleTheme: () => void;
@@ -277,10 +277,10 @@ export const CosmicLoginGate: React.FC<Props> = ({ edition, gateInfo, theme, onT
                   Cosmic vLLM
                 </span>
                 <span className="tag" style={{ height: 20, fontSize: 11, fontFamily: "var(--font-mono)" }}>
-                  v2.7
+                  v2.9
                 </span>
                 <span className="tag" style={{ height: 20, fontSize: 11 }}>
-                  {edition === "linux" ? "Linux" : "Windows"}
+                  {edition === "macos" ? "macOS" : edition === "linux" ? "Linux" : "Windows"}
                 </span>
               </div>
               <h1

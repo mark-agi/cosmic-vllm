@@ -124,27 +124,27 @@ export const FinetuneView: React.FC<Props> = ({ runtime, onEject }) => {
       {/* Page Header */}
       <div className="page-header">
         <div>
-          <p className="page-eyebrow">LLAMA-FACTORY STUDIO</p>
+          <p className="page-eyebrow">COSMIC FINETUNE STUDIO</p>
           <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
-            <h1 className="page-title">模型微调工作台</h1>
+            <h1 className="page-title">Cosmic 模型微调工坊</h1>
             <span
               className={`tag ${
                 status?.running ? "ok" : status?.installing || status?.status === "starting" ? "cyan" : status?.installed ? "indigo" : ""
               }`}
             >
               {status?.running
-                ? "WebUI 运行中"
+                ? "微调工坊运行中"
                 : status?.installing
                   ? `安装中 ${status.install_progress}%`
                   : status?.status === "starting"
-                    ? "正在启动 WebUI…"
+                    ? "正在启动微调工坊…"
                     : status?.installed
                       ? "已安装就绪"
                       : "待初始化环境"}
             </span>
           </div>
           <p className="page-sub">
-            内嵌 LLaMA-Factory 图形微调界面 · 支持 LoRA / QLoRA 与远程微调
+            内嵌 Cosmic 模型微调工坊 · 支持 LoRA / QLoRA 与远程微调
           </p>
         </div>
 
@@ -152,13 +152,13 @@ export const FinetuneView: React.FC<Props> = ({ runtime, onEject }) => {
           {!status?.installed && (
             <button type="button" className="btn btn-primary" disabled={busy || status?.installing} onClick={handleInstall}>
               <IconDownload size={14} />
-              {status?.installing ? `正在安装 ${status.install_progress}%…` : "一键安装 LLaMA-Factory"}
+              {status?.installing ? `正在安装 ${status.install_progress}%…` : "一键安装微调工坊"}
             </button>
           )}
           {status?.installed && !status.running && (
             <button type="button" className="btn btn-primary" disabled={busy || status.status === "starting"} onClick={handleStart}>
               <IconPlay size={14} />
-              {status.status === "starting" ? "正在启动微调界面…" : "启动微调 WebUI"}
+              {status.status === "starting" ? "正在启动微调界面…" : "启动微调工坊"}
             </button>
           )}
           {status?.running && (
@@ -212,7 +212,7 @@ export const FinetuneView: React.FC<Props> = ({ runtime, onEject }) => {
         </div>
       )}
 
-      {/* Embedded Live LLaMA-Factory Gradio WebUI */}
+      {/* Embedded Live Cosmic Fine-Tune Studio */}
       {status?.running ? (
         <div
           className="glass-card"
@@ -228,7 +228,7 @@ export const FinetuneView: React.FC<Props> = ({ runtime, onEject }) => {
           <iframe
             key={iframeTick}
             src={webuiUrl}
-            title="LLaMA-Factory WebUI"
+            title="Cosmic 模型微调工坊"
             style={{ width: "100%", height: "100%", minHeight: "min(76dvh, 780px)", border: "none", background: "var(--surface-panel)" }}
           />
         </div>

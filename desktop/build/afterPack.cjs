@@ -9,6 +9,26 @@ const path = require("node:path");
  * native rcedit handles PE resources; we still verify/normalize VersionInfo safely.
  */
 module.exports = async function afterPack(context) {
+  if (context.electronPlatformName === "darwin") {
+    const appPath = path.join(context.appOutDir, `${context.packager.appInfo.productFilename}.app`);
+    const resDir = path.join(appPath, "Contents", "Resources");
+    const execTargets = [
+      path.join(resDir, "py-runtime", "bin", "python3"),
+      path.join(resDir, "py-runtime", "bin", "python3.12"),
+      path.join(resDir, "metal-core", "llama-server"),
+    ];
+    for (const t of execTargets) {
+      if (fs.existsSync(t)) {
+        try {
+          fs.chmodSync(t, 0o755);
+        } catch {
+          /* noop */
+        }
+      }
+    }
+    console.log(`  • [afterPack] Verified executable permissions inside ${path.basename(appPath)}`);
+    return;
+  }
   if (context.electronPlatformName !== "win32") return;
 
   const exeName = `${context.packager.appInfo.productFilename}.exe`;
@@ -50,10 +70,10 @@ module.exports = async function afterPack(context) {
   const viList = ResEdit.Resource.VersionInfo.fromEntries(res.entries);
   if (viList.length > 0) {
     const vi = viList[0];
-    const verStr = String(context.packager.appInfo.version || "2.8.1");
+    const verStr = String(context.packager.appInfo.version || "2.9.0");
     const parts = verStr.split(".").map((n) => parseInt(n, 10) || 0);
-    vi.setFileVersion(parts[0] || 2, parts[1] || 7, parts[2] || 0, 0, targetLang);
-    vi.setProductVersion(parts[0] || 2, parts[1] || 7, parts[2] || 0, 0, targetLang);
+    vi.setFileVersion(parts[0] || 2, parts[1] || 9, parts[2] || 0, 0, targetLang);
+    vi.setProductVersion(parts[0] || 2, parts[1] || 9, parts[2] || 0, 0, targetLang);
     const langs = vi.getAllLanguagesForStringValues();
     const langTargets = langs.length > 0 ? langs : [{ lang: 1033, codepage: 1200 }];
     for (const langObj of langTargets) {

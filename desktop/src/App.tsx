@@ -3,6 +3,7 @@ import gsap from "gsap";
 import { useGSAP } from "@gsap/react";
 import { api, formatEngineLabel, getApiBase } from "./lib/api";
 import type {
+  AppEdition,
   CosmicAccountStatus,
   DownloadTask,
   EngineCustomConfig,
@@ -48,10 +49,11 @@ import { ProfileView } from "./views/ProfileView";
 
 gsap.registerPlugin(useGSAP);
 
-function initialEditionFromUrl(): "windows" | "linux" {
+function initialEditionFromUrl(): AppEdition {
   if (typeof window !== "undefined") {
     const p = new URLSearchParams(window.location.search).get("edition")?.toLowerCase();
-    if (p === "linux" || p === "windows") return p;
+    if (p === "linux" || p === "windows" || p === "macos") return p;
+    if (window.cosmic?.platform === "darwin") return "macos";
     if (window.cosmic?.platform === "linux") return "linux";
   }
   return "windows";
@@ -61,7 +63,7 @@ export const App: React.FC = () => {
   const shellRef = useRef<HTMLDivElement | null>(null);
   const viewWrapRef = useRef<HTMLDivElement | null>(null);
 
-  const [edition, setEdition] = useState<"windows" | "linux">(initialEditionFromUrl);
+  const [edition, setEdition] = useState<AppEdition>(initialEditionFromUrl);
   const [theme, setTheme] = useState<"light" | "dark">(() => {
     if (typeof window !== "undefined") {
       try {
@@ -98,7 +100,7 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     const queryEd = typeof window !== "undefined" ? new URLSearchParams(window.location.search).get("edition")?.toLowerCase() : null;
-    if (!queryEd && gateInfo?.edition && (gateInfo.edition === "windows" || gateInfo.edition === "linux")) {
+    if (!queryEd && gateInfo?.edition && (gateInfo.edition === "windows" || gateInfo.edition === "linux" || gateInfo.edition === "macos")) {
       setEdition(gateInfo.edition);
     }
   }, [gateInfo?.edition]);
@@ -108,6 +110,8 @@ export const App: React.FC = () => {
       document.documentElement.dataset.theme = theme;
       if (window.cosmic?.platform === "win32") {
         document.body.classList.add("platform-win32");
+      } else if (window.cosmic?.platform === "darwin") {
+        document.body.classList.add("platform-darwin");
       }
     }
     window.cosmic?.setTheme?.(theme);
@@ -129,7 +133,7 @@ export const App: React.FC = () => {
 
   const systemNav: { id: NavTab; label: string; title: string; icon: React.FC<{ size?: number }> }[] = [
     { id: "developer", label: "API 网关", title: "OpenAI 兼容接口 · 内网穿透 · Cosmic Bots 一键接入", icon: IconTerminal },
-    { id: "finetune", label: "模型微调", title: "LLaMA-Factory 本地微调工作台", icon: IconFinetune },
+    { id: "finetune", label: "模型微调", title: "Cosmic 模型微调工坊", icon: IconFinetune },
     { id: "plugins", label: "引擎与组件", title: "推理引擎 · 运行环境 · 硬件速度基准矩阵", icon: IconPlugins },
   ];
 
@@ -256,7 +260,7 @@ export const App: React.FC = () => {
   const ramPct = hardware ? Math.round(hardware.ram.used_pct) : 0;
   const activeDownloadsCount = downloads.filter((d) => ["queued", "downloading", "verifying"].includes(d.status)).length;
   const pendingComponentsCount = plugins?.pending_required_count || 0;
-  const runtimeModeLabel = runtime?.engine_label || formatEngineLabel(runtime?.engine_id);
+  const runtimeModeLabel = runtime?.engine_label || formatEngineLabel(runtime?.engine_id, edition);
   const isModelLoaded = runtime?.status === "ready" && Boolean(runtime.model);
   const accountDisplayName = account?.account?.display_name || account?.account?.username || "Cosmic 用户";
   const accountInitial = (accountDisplayName.trim()[0] || "C").toUpperCase();
@@ -317,12 +321,12 @@ export const App: React.FC = () => {
             type="button"
             className="sidebar-brand-btn"
             onClick={() => setTab("chat")}
-            title={`Cosmic vLLM v2.8.1 · ${edition === "linux" ? "Linux" : "Windows"}`}
+            title={`Cosmic vLLM v2.9.0 · ${edition === "macos" ? "macOS Apple Silicon" : edition === "linux" ? "Linux" : "Windows"}`}
           >
             <CosmicLogo size={28} />
             <span className="sidebar-wordmark">Cosmic vLLM</span>
           </button>
-          <span className="brand-version">2.8</span>
+          <span className="brand-version">2.9</span>
         </div>
 
         <button
@@ -432,7 +436,7 @@ export const App: React.FC = () => {
           <div className="brand-group">
             <span style={{ fontSize: 13.5, fontWeight: 600, color: "var(--ink)" }}>{currentTabTitle[tab]}</span>
             <span className="tag" style={{ height: 21, fontSize: 11 }}>
-              {edition === "linux" ? "Linux" : "Windows"}
+              {edition === "macos" ? "macOS" : edition === "linux" ? "Linux" : "Windows"}
             </span>
           </div>
 
@@ -641,21 +645,34 @@ export const App: React.FC = () => {
         <footer className="statusbar">
           <div className="status-group">
             {primaryGpu ? (
-              <>
-                <span style={{ color: "var(--ink)", fontWeight: 600 }}>{primaryGpu.name}</span>
-                <span className="mini-meter" title="显存占用">
-                  VRAM {(primaryGpu.vram_used_mib / 1024).toFixed(1)}/{(primaryGpu.vram_total_mib / 1024).toFixed(0)}G
-                  <span className="mini-bar">
-                    <div style={{ width: `${vramPct}%` }} />
+              hardware?.is_apple_silicon || primaryGpu.unified_memory ? (
+                <>
+                  <span style={{ color: "var(--ink)", fontWeight: 600 }}>{primaryGpu.name}</span>
+                  <span className="mini-meter" title="Apple 统一内存实时占用">
+                    统一内存 {hardware ? `${hardware.ram.used_gib.toFixed(1)}/${hardware.ram.total_gib.toFixed(0)}G` : `${(primaryGpu.vram_used_mib / 1024).toFixed(1)}/${(primaryGpu.vram_total_mib / 1024).toFixed(0)}G`}
+                    <span className="mini-bar">
+                      <div style={{ width: `${ramPct}%` }} />
+                    </span>
                   </span>
-                </span>
-                <span>GPU {primaryGpu.utilization_pct}%</span>
-                <span>{primaryGpu.temperature_c}°C · {Math.round(primaryGpu.power_draw_w)}W</span>
-              </>
+                  <span>Metal 统一内存直连</span>
+                </>
+              ) : (
+                <>
+                  <span style={{ color: "var(--ink)", fontWeight: 600 }}>{primaryGpu.name}</span>
+                  <span className="mini-meter" title="显存占用">
+                    VRAM {(primaryGpu.vram_used_mib / 1024).toFixed(1)}/{(primaryGpu.vram_total_mib / 1024).toFixed(0)}G
+                    <span className="mini-bar">
+                      <div style={{ width: `${vramPct}%` }} />
+                    </span>
+                  </span>
+                  <span>GPU {primaryGpu.utilization_pct}%</span>
+                  <span>{primaryGpu.temperature_c}°C · {Math.round(primaryGpu.power_draw_w)}W</span>
+                </>
+              )
             ) : (
               <span>{hardware?.cpu_model ? `CPU ${hardware.cpu_model}` : "正在读取硬件遥测…"}</span>
             )}
-            {hardware && (
+            {hardware && !(hardware.is_apple_silicon || primaryGpu?.unified_memory) && (
               <span className="mini-meter" title="系统内存占用">
                 RAM {hardware.ram.used_gib.toFixed(1)}/{hardware.ram.total_gib.toFixed(0)}G
                 <span className="mini-bar">
@@ -667,11 +684,15 @@ export const App: React.FC = () => {
 
           <div className="status-group status-group-right">
             {hardware?.driver_version && (
-              <span className="status-chip">DRV {hardware.driver_version} · CUDA {hardware.cuda_version || "12"}</span>
+              <span className="status-chip">
+                {hardware.is_apple_silicon || edition === "macos"
+                  ? `${hardware.driver_version} · Metal`
+                  : `DRV ${hardware.driver_version} · CUDA ${hardware.cuda_version || "12"}`}
+              </span>
             )}
             {tunnel?.connected && <span className="status-chip ok">穿透在线</span>}
             <span className="status-chip brand">
-              {edition === "linux" ? "Linux 5核 · GPU Unlock" : "Windows 独立版"}
+              {edition === "macos" ? "macOS · 苹果超频引擎" : edition === "linux" ? "Linux 5核 · GPU Unlock" : "Windows 独立版"}
             </span>
           </div>
         </footer>
