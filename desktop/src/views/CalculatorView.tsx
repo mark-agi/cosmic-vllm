@@ -264,6 +264,7 @@ export const CalculatorView: React.FC<Props> = ({ hardware, edition, onRefreshDo
 
   const formatParams = (p: number) => (p >= 1000 ? `${(p / 1000).toFixed(p % 1000 === 0 ? 0 : 1)}T (${p}B)` : `${p}B`);
   const gpuSupportsUnlock = data?.inputs?.gpu_supports_unlock ?? true;
+  const isAppleSelected = gpuModel.startsWith("apple_");
 
   return (
     <div ref={rootRef} className="page-scroll scroll-area">
@@ -272,7 +273,7 @@ export const CalculatorView: React.FC<Props> = ({ hardware, edition, onRefreshDo
           <p className="page-eyebrow">TOKENS & CONCURRENCY ENGINE</p>
           <h1 className="page-title">Tokens 算力与并发计算器</h1>
           <p className="page-sub">
-            内置 44 款主流显卡 · 覆盖 0.5B 至 3000B 速度与并发测算
+            内置 54 款 GPU 与 Apple Silicon 芯片 · 覆盖 0.5B 至 3000B 速度与并发测算
           </p>
         </div>
 
@@ -281,19 +282,21 @@ export const CalculatorView: React.FC<Props> = ({ hardware, edition, onRefreshDo
             <IconRefresh size={14} />
             读取本机硬件
           </button>
-          <button
-            type="button"
-            className={`btn ${gpuUnlock && gpuSupportsUnlock ? "btn-primary" : ""}`}
-            onClick={() => setGpuUnlock((v) => !v)}
-            title={data?.summary?.unlock_effect_note || "切换是否激活 GPU Unlock Prefill 首字算力解封"}
-          >
-            <IconBolt size={14} />
-            {!gpuSupportsUnlock
-              ? "GPU Unlock: 企业/50系免解封"
-              : gpuUnlock
-                ? "GPU Unlock: 已开启 (Prefill +38%)"
-                : "GPU Unlock: 未开启"}
-          </button>
+          {edition !== "macos" && !isAppleSelected && (
+            <button
+              type="button"
+              className={`btn ${gpuUnlock && gpuSupportsUnlock ? "btn-primary" : ""}`}
+              onClick={() => setGpuUnlock((v) => !v)}
+              title={data?.summary?.unlock_effect_note || "切换是否激活 GPU Unlock Prefill 首字算力解封"}
+            >
+              <IconBolt size={14} />
+              {!gpuSupportsUnlock
+                ? "GPU Unlock: 企业/50系免解封"
+                : gpuUnlock
+                  ? "GPU Unlock: 已开启 (Prefill +38%)"
+                  : "GPU Unlock: 未开启"}
+            </button>
+          )}
         </div>
       </div>
 
@@ -520,9 +523,9 @@ export const CalculatorView: React.FC<Props> = ({ hardware, edition, onRefreshDo
               {(
                 [
                   { id: "auto", label: "自动推荐" },
-                  { id: "cosmic_turbo", label: edition === "macos" ? "Cosmic 苹果超频" : "Cosmic 极速狂飙" },
+                  { id: "cosmic_turbo", label: edition === "macos" || isAppleSelected ? "Cosmic 苹果超频" : "Cosmic 极速狂飙" },
                   { id: "cosmic_compress", label: "Cosmic 超级压缩 (KV省半)" },
-                  { id: "cosmic_universe", label: "压缩宇宙 (Linux大MoE)" },
+                  ...(edition === "macos" || isAppleSelected ? [] : [{ id: "cosmic_universe" as const, label: "压缩宇宙 (Linux大MoE)" }]),
                   { id: "standard", label: "Cosmic 通用引擎" },
                   { id: "vllm", label: "Cosmic 高并发引擎" },
                 ] as const

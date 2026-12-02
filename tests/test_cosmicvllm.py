@@ -1273,6 +1273,70 @@ class CosmicVLLMV2Tests(unittest.TestCase):
         self.assertEqual(default_hardware_cost_cny({"is_apple_silicon": True, "gpus": [{"name": "Apple M4 Max"}], "ram": {"total_gib": 128}}), 38000)
         self.assertEqual(default_hardware_cost_cny({"is_apple_silicon": True, "gpus": [{"name": "Apple M3 Ultra"}], "ram": {"total_gib": 512}}), 72000)
 
+    def test_v291_apple_mlx_finetune_manager_and_zero_leak(self):
+        from cosmicvllm.finetune import AppleMlxFinetuneManager, _ITER_TRAIN_RE, _ITER_VAL_RE, _scrub_ft_log
+
+        # 1. Log sanitizer removes all upstream/third-party engine strings
+        cleaned = _scrub_ft_log("Running python -m mlx_lm lora via rapid-mlx & LLaMA-Factory on mlx-lm")
+        for forbidden in ("mlx_lm", "mlx-lm", "rapid-mlx", "llama-factory"):
+            self.assertNotIn(forbidden, cleaned.lower())
+
+        # 2. macOS status endpoint returns apple_mlx backend with zero leaks
+        st = self.client.get("/api/finetune/status?edition=macos").json()
+        self.assertEqual(st["backend"], "apple_mlx")
+        self.assertIn("apple_job", st)
+        blob = json.dumps(st, ensure_ascii=False).lower()
+        for forbidden in ("rapid-mlx", "mlx-lm", "mlx_lm", "omlx", "llama-factory", "llama.cpp"):
+            self.assertNotIn(forbidden, blob)
+
+        # 3. Sample dataset creation writes valid JSONL files
+        with tempfile.TemporaryDirectory() as tmp:
+            mgr = AppleMlxFinetuneManager(data_dir=Path(tmp) / "apple-ft")
+            ds = mgr.create_sample_dataset()
+            self.assertTrue(ds["ok"])
+            self.assertGreaterEqual(ds["train_samples"], 10)
+            self.assertGreaterEqual(ds["valid_samples"], 2)
+            self.assertTrue((Path(ds["data_dir"]) / "train.jsonl").is_file())
+            self.assertTrue((Path(ds["data_dir"]) / "valid.jsonl").is_file())
+
+            # 4. Loss regex captures both Train loss & Val loss accurately
+            mt = _ITER_TRAIN_RE.search("Iter 10: Train loss 2.410, Learning Rate 1.000e-04, It/sec 1.85")
+            mv = _ITER_VAL_RE.search("Iter 20: Val loss 1.980, Val took 0.42s")
+            self.assertIsNotNone(mt)
+            self.assertIsNotNone(mv)
+            self.assertEqual(int(mt.group(1)), 10)
+            self.assertAlmostEqual(float(mt.group(2)), 2.410, places=3)
+            self.assertEqual(int(mv.group(1)), 20)
+            self.assertAlmostEqual(float(mv.group(2)), 1.980, places=3)
+
+        # 5. Unified memory guard on /api/finetune/apple/train
+        busy_rt = {"status": "ready", "model": {"name": "Qwen3-4B-4bit"}}
+        with (
+            mock.patch("cosmicvllm.supervisor.RuntimeSupervisor.status", return_value=busy_rt),
+            mock.patch("cosmicvllm.supervisor.RuntimeSupervisor.eject") as mock_eject,
+            mock.patch("cosmicvllm.finetune.AppleMlxFinetuneManager.start_train", return_value={"backend": "apple_mlx", "running": True, "status": "running"}) as mock_train,
+        ):
+            r409 = self.client.post(
+                "/api/finetune/apple/train",
+                json={"model_path": "/tmp/m", "data_dir": "/tmp/d", "auto_eject_runtime": False},
+            )
+            self.assertEqual(r409.status_code, 409)
+            self.assertIn("MEMORY_OCCUPIED", r409.json()["detail"])
+            mock_eject.assert_not_called()
+
+            r200 = self.client.post(
+                "/api/finetune/apple/train",
+                json={"model_path": "/tmp/m", "data_dir": "/tmp/d", "auto_eject_runtime": True},
+            )
+            self.assertEqual(r200.status_code, 200)
+            mock_eject.assert_called_once()
+            mock_train.assert_called_once()
+
+        # 6. macOS plugins payload has NO gpu_unlock addon
+        mac_plg = self.client.get("/api/plugins?edition=macos").json()
+        addon_ids = [a["id"] for a in mac_plg.get("addons", [])]
+        self.assertNotIn("gpu_unlock", addon_ids)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -344,10 +344,40 @@ export const api = {
     }),
   deleteGatewayKey: (id: string) =>
     req<{ ok: boolean; keys: GatewayApiKeyItem[] }>(`/api/gateway/keys/${encodeURIComponent(id)}`, { method: "DELETE" }),
-  finetuneStatus: () => req<FinetuneStatus>("/api/finetune/status"),
-  finetuneInstall: () => req<{ ok: boolean; already_running?: boolean; status: FinetuneStatus }>("/api/finetune/install", { method: "POST" }),
+  finetuneStatus: (edition?: AppEdition) =>
+    req<FinetuneStatus>(edition ? `/api/finetune/status?edition=${edition}` : "/api/finetune/status"),
+  finetuneInstall: (edition?: AppEdition) =>
+    req<{ ok: boolean; already_running?: boolean; status: FinetuneStatus }>(
+      edition ? `/api/finetune/install?edition=${edition}` : "/api/finetune/install",
+      { method: "POST" },
+    ),
   finetuneStart: (port = 7860) => req<FinetuneStatus>("/api/finetune/start", { method: "POST", body: JSON.stringify({ port }) }),
-  finetuneStop: () => req<FinetuneStatus>("/api/finetune/stop", { method: "POST" }),
+  finetuneStop: (edition?: AppEdition) =>
+    req<FinetuneStatus>(edition ? `/api/finetune/stop?edition=${edition}` : "/api/finetune/stop", { method: "POST" }),
+  finetuneAppleSampleDataset: () =>
+    req<{ ok: boolean; data_dir: string; train_samples: number; valid_samples: number; message: string }>(
+      "/api/finetune/apple/sample-dataset",
+      { method: "POST" },
+    ),
+  finetuneAppleTrain: (payload: {
+    model_path: string;
+    model_name?: string;
+    data_dir: string;
+    fine_tune_type?: string;
+    iters?: number;
+    batch_size?: number;
+    learning_rate?: number;
+    num_layers?: number;
+    max_seq_length?: number;
+    grad_checkpoint?: boolean;
+    auto_eject_runtime?: boolean;
+  }) =>
+    req<FinetuneStatus>("/api/finetune/apple/train", { method: "POST", body: JSON.stringify(payload) }),
+  finetuneAppleFuse: (output_name = "") =>
+    req<{ ok: boolean; fused_path: string; model_name: string; status: FinetuneStatus }>(
+      "/api/finetune/apple/fuse",
+      { method: "POST", body: JSON.stringify({ output_name }) },
+    ),
 };
 
 export function fmtBytes(bytes: number): string {

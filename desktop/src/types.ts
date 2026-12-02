@@ -379,12 +379,38 @@ export interface DriverCheckResult {
   message: string;
 }
 
+export interface AppleFinetuneLossPoint {
+  iter: number;
+  train_loss: number | null;
+  val_loss: number | null;
+}
+
+export interface AppleFinetuneJob {
+  model_path: string;
+  model_name: string;
+  data_dir: string;
+  adapter_path: string;
+  fused_path: string;
+  fine_tune_type: string;
+  current_iter: number;
+  total_iters: number;
+  progress_pct: number;
+  train_loss: number | null;
+  val_loss: number | null;
+  loss_history: AppleFinetuneLossPoint[];
+  started_at: number | null;
+  finished_at: number | null;
+  can_fuse: boolean;
+}
+
 export interface FinetuneStatus {
+  backend?: "apple_mlx" | "webui";
   installed: boolean;
   installing: boolean;
   install_progress: number;
   running: boolean;
-  status: "idle" | "installing" | "starting" | "running" | "error";
+  fusing?: boolean;
+  status: "idle" | "installing" | "starting" | "running" | "completed" | "fusing" | "error";
   port: number;
   url_path: string;
   error: string;
@@ -392,6 +418,7 @@ export interface FinetuneStatus {
   work_dir: string;
   install_logs: string[];
   runtime_logs: string[];
+  apple_job?: AppleFinetuneJob;
 }
 
 export interface PluginsPayload {

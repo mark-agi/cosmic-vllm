@@ -70,10 +70,10 @@ module.exports = async function afterPack(context) {
   const viList = ResEdit.Resource.VersionInfo.fromEntries(res.entries);
   if (viList.length > 0) {
     const vi = viList[0];
-    const verStr = String(context.packager.appInfo.version || "2.9.0");
+    const verStr = String(context.packager.appInfo.version || "2.9.1");
     const parts = verStr.split(".").map((n) => parseInt(n, 10) || 0);
-    vi.setFileVersion(parts[0] || 2, parts[1] || 9, parts[2] || 0, 0, targetLang);
-    vi.setProductVersion(parts[0] || 2, parts[1] || 9, parts[2] || 0, 0, targetLang);
+    vi.setFileVersion(parts[0] || 2, parts[1] || 9, parts[2] || 1, 0, targetLang);
+    vi.setProductVersion(parts[0] || 2, parts[1] || 9, parts[2] || 1, 0, targetLang);
     const langs = vi.getAllLanguagesForStringValues();
     const langTargets = langs.length > 0 ? langs : [{ lang: 1033, codepage: 1200 }];
     for (const langObj of langTargets) {

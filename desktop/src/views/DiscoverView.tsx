@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from "react";
 import gsap from "gsap";
 import { useGSAP } from "@gsap/react";
 import { api, fmtBytes, fmtCount } from "../lib/api";
-import type { DownloadTask, FeaturedModel, HubFileItem, HubModelItem } from "../types";
+import type { AppEdition, DownloadTask, FeaturedModel, HubFileItem, HubModelItem } from "../types";
 import {
   IconBolt,
   IconDownload,
@@ -18,19 +18,36 @@ import {
 } from "../components/Icons";
 
 interface Props {
+  edition: AppEdition;
   downloads: DownloadTask[];
   onRefreshDownloads: () => void;
 }
 
 type HubSource = "modelscope" | "huggingface";
 
-const QUICK_QUERIES = ["Qwen3", "DeepSeek", "Llama", "GGUF", "MoE", "Gemma"];
+const QUICK_QUERIES_DEFAULT: { label: string; q: string; source?: HubSource }[] = [
+  { label: "Qwen3", q: "Qwen3" },
+  { label: "DeepSeek", q: "DeepSeek" },
+  { label: "Llama", q: "Llama" },
+  { label: "GGUF", q: "GGUF" },
+  { label: "MoE", q: "MoE" },
+  { label: "Gemma", q: "Gemma" },
+];
+
+const QUICK_QUERIES_MAC: { label: string; q: string; source?: HubSource }[] = [
+  { label: "Apple 4-bit Qwen3", q: "mlx-community Qwen3 4bit", source: "huggingface" },
+  { label: "Apple 4-bit DeepSeek", q: "mlx-community DeepSeek 4bit", source: "huggingface" },
+  { label: "Apple 4-bit Gemma", q: "mlx-community gemma 4bit", source: "huggingface" },
+  { label: "Qwen3 GGUF", q: "Qwen3 GGUF", source: "modelscope" },
+  { label: "DeepSeek", q: "DeepSeek" },
+  { label: "Llama", q: "Llama" },
+];
 
 const HubAvatar: React.FC<{ avatarUrl?: string; vendor?: string; name: string }> = ({ avatarUrl, vendor, name }) => (
   <ModelAvatar avatarUrl={avatarUrl} vendor={vendor} name={name} size={54} />
 );
 
-export const DiscoverView: React.FC<Props> = ({ downloads, onRefreshDownloads }) => {
+export const DiscoverView: React.FC<Props> = ({ edition, downloads, onRefreshDownloads }) => {
   const rootRef = useRef<HTMLDivElement | null>(null);
   const filesDialogRef = useRef<HTMLDialogElement | null>(null);
 
@@ -287,18 +304,22 @@ export const DiscoverView: React.FC<Props> = ({ downloads, onRefreshDownloads })
         </div>
 
         <div style={{ display: "flex", gap: 7, flexWrap: "wrap", alignItems: "center" }}>
-          <span style={{ fontSize: 12, color: "var(--ink-muted)" }}>热门检索:</span>
-          {QUICK_QUERIES.map((tag) => (
+          <span style={{ fontSize: 12, color: "var(--ink-muted)" }}>
+            {edition === "macos" ? "Apple 热门检索:" : "热门检索:"}
+          </span>
+          {(edition === "macos" ? QUICK_QUERIES_MAC : QUICK_QUERIES_DEFAULT).map((item) => (
             <button
-              key={tag}
+              key={item.label}
               type="button"
               className="btn btn-sm"
               onClick={() => {
-                setQuery(tag);
-                doSearch(tag, source);
+                const nextSrc = item.source ?? source;
+                if (nextSrc !== source) setSource(nextSrc);
+                setQuery(item.q);
+                doSearch(item.q, nextSrc);
               }}
             >
-              {tag}
+              {item.label}
             </button>
           ))}
         </div>
@@ -633,6 +654,37 @@ export const DiscoverView: React.FC<Props> = ({ downloads, onRefreshDownloads })
           {!filesLoading && !filesErr && files.length === 0 && (
             <div style={{ padding: 28, textAlign: "center", color: "var(--ink-muted)" }}>
               该仓库暂未发现可直接下载的 GGUF / SafeTensors 权重文件。
+            </div>
+          )}
+          {!filesLoading && !filesErr && files.length > 0 && files.every((f) => f.format !== "gguf") && selectedRepo && (
+            <div
+              style={{
+                padding: "12px 14px",
+                borderRadius: 12,
+                background: "var(--accent-soft)",
+                border: "1px solid var(--accent-border)",
+                display: "flex",
+                justifyContent: "space-between",
+                alignItems: "center",
+                gap: 12,
+                flexWrap: "wrap",
+              }}
+            >
+              <div style={{ fontSize: 12.5, color: "var(--ink)", lineHeight: 1.5 }}>
+                <strong>Apple 超频 / 完整权重目录</strong> · 需同时下载全部权重分片与词表配置方可加载推理
+              </div>
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                disabled={quickBusyId === selectedRepo.repoId}
+                onClick={async () => {
+                  await quickInstallModel(selectedRepo.source, selectedRepo.repoId, "", selectedRepo.avatarUrl || "");
+                  closeFilesDialog();
+                }}
+              >
+                <IconBolt size={13} />
+                {quickBusyId === selectedRepo.repoId ? "加入队列..." : "一键完整下载此模型"}
+              </button>
             </div>
           )}
           {files.map((file) => (

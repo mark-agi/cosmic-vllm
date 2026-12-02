@@ -90,12 +90,16 @@ export const PluginsView: React.FC<Props> = ({ hardware, engines, plugins, runti
 
   useEffect(() => {
     api
-      .finetuneStatus()
+      .finetuneStatus(edition)
       .then((st) => setFinetuneSt(st))
       .catch(() => {});
   }, [edition, runtime?.status]);
 
   const handleOpenOrStartFinetune = async () => {
+    if (edition === "macos" || finetuneSt?.backend === "apple_mlx") {
+      onOpenFinetune?.();
+      return;
+    }
     if (!finetuneSt?.installed) {
       onOpenFinetune?.();
       return;
@@ -225,14 +229,20 @@ export const PluginsView: React.FC<Props> = ({ hardware, engines, plugins, runti
         <div>
           <p className="page-eyebrow">ENGINES & HARDWARE</p>
           <h1 className="page-title">引擎与硬件</h1>
-          <p className="page-sub">本机硬件概览、五大推理引擎、模型微调与速度预估</p>
+          <p className="page-sub">
+            {edition === "macos"
+              ? "Apple Silicon 统一内存概览、苹果超频引擎、本地微调与速度预估"
+              : "本机硬件概览、五大推理引擎、模型微调与速度预估"}
+          </p>
         </div>
 
         <div style={{ display: "flex", gap: 8 }}>
-          <button type="button" className="btn btn-primary" onClick={handleCheckDriver} disabled={driverCheckBusy}>
-            <IconShield size={14} />
-            {driverCheckBusy ? "检测中…" : "检查驱动"}
-          </button>
+          {edition !== "macos" && (
+            <button type="button" className="btn btn-primary" onClick={handleCheckDriver} disabled={driverCheckBusy}>
+              <IconShield size={14} />
+              {driverCheckBusy ? "检测中…" : "检查驱动"}
+            </button>
+          )}
           <button type="button" className="btn" onClick={onRefresh}>
             <IconRefresh size={14} />
             刷新
@@ -585,21 +595,29 @@ export const PluginsView: React.FC<Props> = ({ hardware, engines, plugins, runti
                 }}
               >
                 <IconFinetune size={15} />
-                Cosmic 模型微调工坊
+                {edition === "macos" ? "Cosmic 苹果微调工坊" : "Cosmic 模型微调工坊"}
               </span>
               <span className={`tag ${finetuneSt?.running ? "ok" : finetuneSt?.installed ? "cyan" : ""}`} style={{ flexShrink: 0 }}>
-                {finetuneSt?.running ? `运行中 :${finetuneSt.port}` : finetuneSt?.installed ? "已安装" : "可选工坊"}
+                {finetuneSt?.running
+                  ? edition === "macos"
+                    ? "微调训练中"
+                    : `运行中 :${finetuneSt.port}`
+                  : finetuneSt?.installed
+                    ? "已就绪"
+                    : "可选工坊"}
               </span>
             </div>
 
             <div style={{ fontSize: 12, color: "var(--ink-secondary)", lineHeight: 1.55 }}>
-              内置可视化微调工作台，支持 LoRA / QLoRA / 全参训练与本地数据集微调，启动后直接在软件内打开。
+              {edition === "macos"
+                ? "Apple Silicon 原生统一内存 LoRA / DoRA 微调，16G Mac 也能开启梯度检查点本地训练，支持一键合并权重入库。"
+                : "内置可视化微调工作台，支持 LoRA / QLoRA / 全参训练与本地数据集微调，启动后直接在软件内打开。"}
             </div>
 
             <div style={{ display: "flex", gap: 5, flexWrap: "wrap" }}>
-              <span className="tag" style={{ height: 20, fontSize: 10.5 }}>LoRA</span>
-              <span className="tag" style={{ height: 20, fontSize: 10.5 }}>QLoRA</span>
-              <span className="tag cyan" style={{ height: 20, fontSize: 10.5 }}>内置 WebUI</span>
+              <span className="tag" style={{ height: 20, fontSize: 10.5 }}>{edition === "macos" ? "Apple LoRA" : "LoRA"}</span>
+              <span className="tag" style={{ height: 20, fontSize: 10.5 }}>{edition === "macos" ? "DoRA" : "QLoRA"}</span>
+              <span className="tag cyan" style={{ height: 20, fontSize: 10.5 }}>{edition === "macos" ? "4-bit 省内存" : "内置 WebUI"}</span>
             </div>
 
             <button
@@ -607,16 +625,18 @@ export const PluginsView: React.FC<Props> = ({ hardware, engines, plugins, runti
               className={`btn btn-sm ${finetuneSt?.running ? "" : "btn-primary"}`}
               style={{ marginTop: "auto" }}
               disabled={finetuneBusy}
-              onClick={handleOpenOrStartFinetune}
+              onClick={edition === "macos" ? () => onOpenFinetune?.() : handleOpenOrStartFinetune}
             >
-              {finetuneSt?.running ? <IconArrowUpRight size={13} /> : <IconPlay size={13} />}
-              {finetuneBusy
-                ? "正在启动微调界面…"
-                : finetuneSt?.running
-                  ? "进入微调界面"
-                  : finetuneSt?.installed
-                    ? "启动微调 UI"
-                    : "部署并打开微调"}
+              {finetuneSt?.running || edition === "macos" ? <IconArrowUpRight size={13} /> : <IconPlay size={13} />}
+              {edition === "macos"
+                ? "打开苹果微调工坊"
+                : finetuneBusy
+                  ? "正在启动微调界面…"
+                  : finetuneSt?.running
+                    ? "进入微调界面"
+                    : finetuneSt?.installed
+                      ? "启动微调 UI"
+                      : "部署并打开微调"}
             </button>
           </div>
         </div>
@@ -655,7 +675,9 @@ export const PluginsView: React.FC<Props> = ({ hardware, engines, plugins, runti
             <div>
               <h2 className="section-title">本机速度预估</h2>
               <p className="section-desc">
-                基于本机实时探测硬件（{speedMatrix.gpu_name} · {Math.round(speedMatrix.total_vram_gib)}G 显存 / {Math.round(speedMatrix.total_ram_gib)}G 内存）动态计算 · {speedMatrix.model_name}（{Math.round(speedMatrix.context_length / 1024)}K 上下文）
+                {edition === "macos" || hardware?.is_apple_silicon
+                  ? `基于本机实时探测硬件（${speedMatrix.gpu_name} · ${Math.round(speedMatrix.total_ram_gib)}G 统一内存）动态计算 · ${speedMatrix.model_name}（${Math.round(speedMatrix.context_length / 1024)}K 上下文）`
+                  : `基于本机实时探测硬件（${speedMatrix.gpu_name} · ${Math.round(speedMatrix.total_vram_gib)}G 显存 / ${Math.round(speedMatrix.total_ram_gib)}G 内存）动态计算 · ${speedMatrix.model_name}（${Math.round(speedMatrix.context_length / 1024)}K 上下文）`}
               </p>
             </div>
             <span className="tag cyan">每台设备自动适配</span>
@@ -667,7 +689,7 @@ export const PluginsView: React.FC<Props> = ({ hardware, engines, plugins, runti
                 <tr>
                   <th>推理模式</th>
                   <th>本机预估速度</th>
-                  <th>预计显存 / 内存</th>
+                  <th>{edition === "macos" || hardware?.is_apple_silicon ? "预计统一内存" : "预计显存 / 内存"}</th>
                   <th>分层说明</th>
                 </tr>
               </thead>
@@ -681,7 +703,9 @@ export const PluginsView: React.FC<Props> = ({ hardware, engines, plugins, runti
                         {m.estimated_tps_range}
                       </td>
                       <td style={{ fontFamily: "var(--font-mono)", color: "var(--ink-secondary)" }}>
-                        {m.vram_est_gib.toFixed(1)}G 显存 · {m.ram_est_gib.toFixed(1)}G 内存
+                        {edition === "macos" || hardware?.is_apple_silicon
+                          ? `${Math.max(m.vram_est_gib, m.ram_est_gib).toFixed(1)}G 统一内存`
+                          : `${m.vram_est_gib.toFixed(1)}G 显存 · ${m.ram_est_gib.toFixed(1)}G 内存`}
                       </td>
                       <td style={{ color: "var(--ink-secondary)" }}>{m.speed_note}</td>
                     </tr>
@@ -698,7 +722,11 @@ export const PluginsView: React.FC<Props> = ({ hardware, engines, plugins, runti
         <div className="section-heading">
           <div>
             <h2 className="section-title">加速组件与工具</h2>
-            <p className="section-desc">驱动、FlashAttention、GPU Unlock 与远程运维伴侣</p>
+            <p className="section-desc">
+              {edition === "macos"
+                ? "Apple Silicon Metal 统一内存加速、KV 压缩与远程运维伴侣"
+                : "驱动、融合注意力加速、GPU Unlock 与远程运维伴侣"}
+            </p>
           </div>
         </div>
 

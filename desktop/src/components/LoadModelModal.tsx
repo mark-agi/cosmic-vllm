@@ -473,14 +473,18 @@ export const LoadModelModal: React.FC<Props> = ({
                 </div>
                 {runtime.plan_summary && (
                   <div style={{ fontSize: 12.5, color: "var(--ink-secondary)", lineHeight: 1.55 }}>
-                    <strong style={{ color: "var(--ink)" }}>当前显存/内存分层：</strong>
+                    <strong style={{ color: "var(--ink)" }}>
+                      {edition === "macos" ? "当前统一内存分配：" : "当前显存/内存分层："}
+                    </strong>
                     {runtime.plan_summary}
                   </div>
                 )}
               </div>
 
               <p style={{ margin: 0, fontSize: 12.5, color: "var(--ink-muted)", lineHeight: 1.6 }}>
-                如需切换模型、调整上下文长度或更换加速模式，请点击下方「卸载模型并释放显存」。
+                {edition === "macos"
+                  ? "如需切换模型、调整上下文长度或更换加速模式，请点击下方「卸载模型并释放内存」。"
+                  : "如需切换模型、调整上下文长度或更换加速模式，请点击下方「卸载模型并释放显存」。"}
               </p>
             </div>
           ) : models.length === 0 ? (
@@ -686,7 +690,9 @@ export const LoadModelModal: React.FC<Props> = ({
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
                     <span style={{ fontSize: 12.5, fontWeight: 600, color: "var(--ok)", display: "inline-flex", alignItems: "center", gap: 6 }}>
                       <IconSparkle size={14} />
-                      Cosmic 全自动显存 / 内存规划（免手动调参）
+                      {edition === "macos"
+                        ? "Cosmic Apple Silicon 统一内存规划（免手动调参）"
+                        : "Cosmic 全自动显存 / 内存规划（免手动调参）"}
                     </span>
                     {planLoading && <span style={{ fontSize: 11, color: "var(--ink-muted)" }}>计算最优方案中…</span>}
                   </div>
@@ -701,9 +707,11 @@ export const LoadModelModal: React.FC<Props> = ({
                         </span>
                       )}
                       <span className="tag cyan">
-                        预计显存 {plan.vram_est_gib.toFixed(1)} / {plan.total_vram_gib.toFixed(0)} GB
+                        {edition === "macos"
+                          ? `预计统一内存 ${plan.vram_est_gib.toFixed(1)} / ${plan.total_vram_gib.toFixed(0)} GB`
+                          : `预计显存 ${plan.vram_est_gib.toFixed(1)} / ${plan.total_vram_gib.toFixed(0)} GB`}
                       </span>
-                      <span className="tag">预计系统内存 {plan.ram_est_gib.toFixed(1)} GB</span>
+                      {edition !== "macos" && <span className="tag">预计系统内存 {plan.ram_est_gib.toFixed(1)} GB</span>}
                       <span className="tag">KV 缓存 {plan.kv_type.toUpperCase()} ({plan.kv_gib.toFixed(2)} GB)</span>
                       <span className="tag">并发槽 {plan.parallel_slots}</span>
                       {plan.n_cpu_moe != null && plan.n_cpu_moe > 0 && (
@@ -847,7 +855,9 @@ export const LoadModelModal: React.FC<Props> = ({
 
                   {plan && (
                     <div style={{ fontSize: 11.5, color: "var(--ink-muted)", borderTop: "1px dashed var(--line-soft)", paddingTop: 6 }}>
-                      预计占用：显存 {plan.vram_est_gib.toFixed(1)} GB · 内存 {plan.ram_est_gib.toFixed(1)} GB
+                      {edition === "macos"
+                        ? `预计统一内存占用：${plan.vram_est_gib.toFixed(1)} GB`
+                        : `预计占用：显存 ${plan.vram_est_gib.toFixed(1)} GB · 内存 ${plan.ram_est_gib.toFixed(1)} GB`}
                     </div>
                   )}
                 </div>
@@ -889,7 +899,13 @@ export const LoadModelModal: React.FC<Props> = ({
               </button>
               <button type="button" className="btn btn-danger" disabled={busy} onClick={handleEjectNow}>
                 <IconStop size={13} />
-                {busy ? "正在卸载释放显存..." : "卸载模型并释放显存"}
+                {busy
+                  ? edition === "macos"
+                    ? "正在卸载释放内存..."
+                    : "正在卸载释放显存..."
+                  : edition === "macos"
+                    ? "卸载模型并释放内存"
+                    : "卸载模型并释放显存"}
               </button>
             </>
           ) : (

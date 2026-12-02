@@ -38,7 +38,7 @@ from .engines.adapters import (
     preview_load_plan,
     resolve_edition,
 )
-from .finetune import LlamaFactoryManager
+from .finetune import AppleMlxFinetuneManager, LlamaFactoryManager
 from .hardware import get_hardware_snapshot
 from .hub import (
     get_featured_models,
@@ -173,6 +173,24 @@ class FinetuneStartRequest(BaseModel):
     auto_eject_runtime: bool = True
 
 
+class AppleFinetuneTrainRequest(BaseModel):
+    model_path: str
+    model_name: str = ""
+    data_dir: str
+    fine_tune_type: str = "lora"
+    iters: int = 60
+    batch_size: int = 1
+    learning_rate: float = 1e-4
+    num_layers: int = 8
+    max_seq_length: int = 1024
+    grad_checkpoint: bool = True
+    auto_eject_runtime: bool = True
+
+
+class AppleFinetuneFuseRequest(BaseModel):
+    output_name: str = ""
+
+
 class CosmicBotImportRequest(BaseModel):
     use_tunnel: bool = False
 
@@ -247,6 +265,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
     downloads = DownloadManager(store.data_dir)
     tunnel = CosmicTunnelManager(lambda: store.config, store.update, on_registered=_auto_sync_cloud_channel)
     finetune = LlamaFactoryManager(store.data_dir)
+    apple_finetune = AppleMlxFinetuneManager(store.data_dir, download_dir_getter=lambda: store.config.download_dir)
     usage_ledger = UsageLedger(store.data_dir / "usage_ledger.json")
     _usage_sync_lock = threading.Lock()
     _last_usage_sync_ts = 0.0
@@ -669,14 +688,20 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             is_remote=_is_remote_request(request),
         )
 
-    # ---------------- Embedded LLaMA-Factory Finetune WebUI ----------------
+    # ---------------- Embedded Fine-Tune Studio (Win/Linux WebUI + Apple Silicon Native MLX LoRA) ----------------
 
     @app.get("/api/finetune/status")
-    def api_finetune_status():
-        return finetune.status()
+    def api_finetune_status(edition: str | None = None):
+        if resolve_edition(edition) == "macos":
+            return apple_finetune.status()
+        st = finetune.status()
+        st.setdefault("backend", "webui")
+        return st
 
     @app.post("/api/finetune/install")
-    def api_finetune_install():
+    def api_finetune_install(edition: str | None = None):
+        if resolve_edition(edition) == "macos":
+            return apple_finetune.install()
         return finetune.install()
 
     @app.post("/api/finetune/start")
@@ -701,8 +726,53 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             raise HTTPException(status_code=400, detail=str(e))
 
     @app.post("/api/finetune/stop")
-    def api_finetune_stop():
+    def api_finetune_stop(edition: str | None = None):
+        if resolve_edition(edition) == "macos":
+            return apple_finetune.stop()
         return finetune.stop()
+
+    @app.post("/api/finetune/apple/sample-dataset")
+    def api_apple_finetune_sample():
+        return apple_finetune.create_sample_dataset()
+
+    @app.post("/api/finetune/apple/train")
+    def api_apple_finetune_train(req: AppleFinetuneTrainRequest):
+        ejected_model: str | None = None
+        rt_st = supervisor.status()
+        if rt_st.get("status") in ("loading", "ready"):
+            active_name = str(rt_st.get("served_model_id") or (rt_st.get("model") or {}).get("name") or "当前推理模型")
+            if not req.auto_eject_runtime:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"MEMORY_OCCUPIED: 当前推理模型「{active_name}」正在占用统一内存，请先卸载模型后再启动微调。",
+                )
+            supervisor.eject()
+            ejected_model = active_name
+        try:
+            res = apple_finetune.start_train(
+                model_path=req.model_path,
+                data_dir=req.data_dir,
+                fine_tune_type=req.fine_tune_type,
+                iters=req.iters,
+                batch_size=req.batch_size,
+                learning_rate=req.learning_rate,
+                num_layers=req.num_layers,
+                max_seq_length=req.max_seq_length,
+                grad_checkpoint=req.grad_checkpoint,
+                model_name=req.model_name,
+            )
+            if ejected_model:
+                res["ejected_runtime_model"] = ejected_model
+            return res
+        except Exception as e:
+            raise HTTPException(status_code=400, detail=str(e))
+
+    @app.post("/api/finetune/apple/fuse")
+    def api_apple_finetune_fuse(req: AppleFinetuneFuseRequest):
+        try:
+            return apple_finetune.fuse_model(output_name=req.output_name)
+        except Exception as e:
+            raise HTTPException(status_code=400, detail=str(e))
 
     @app.post("/api/plugins/turboquant/calc")
     def api_tq_calc(req: TurboQuantCalcRequest):
@@ -1575,7 +1645,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
                 req = urllib.request.Request(
                     cand,
                     headers={
-                        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) CosmicVLLM/2.9.0",
+                        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) CosmicVLLM/2.9.1",
                         "Accept": "image/avif,image/webp,image/png,image/jpeg,image/svg+xml,*/*",
                         "Referer": "https://modelscope.cn/",
                     },

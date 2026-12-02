@@ -2,10 +2,10 @@
 !include "FileFunc.nsh"
 
 !ifndef APP_VERSION
-  !define APP_VERSION "2.9.0"
+  !define APP_VERSION "2.9.1"
 !endif
 !ifndef OUT_FILE
-  !define OUT_FILE "../../release/CosmicVLLM-Windows-2.9.0-x64-Setup.exe"
+  !define OUT_FILE "../../release/CosmicVLLM-Windows-2.9.1-x64-Setup.exe"
 !endif
 !ifndef STAGE_DIR
   !define STAGE_DIR "../../release/.installer-stage"

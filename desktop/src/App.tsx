@@ -321,7 +321,7 @@ export const App: React.FC = () => {
             type="button"
             className="sidebar-brand-btn"
             onClick={() => setTab("chat")}
-            title={`Cosmic vLLM v2.9.0 · ${edition === "macos" ? "macOS Apple Silicon" : edition === "linux" ? "Linux" : "Windows"}`}
+            title={`Cosmic vLLM v2.9.1 · ${edition === "macos" ? "macOS Apple Silicon" : edition === "linux" ? "Linux" : "Windows"}`}
           >
             <CosmicLogo size={28} />
             <span className="sidebar-wordmark">Cosmic vLLM</span>
@@ -587,6 +587,7 @@ export const App: React.FC = () => {
             )}
             {tab === "discover" && (
               <DiscoverView
+                edition={edition}
                 downloads={downloads}
                 onRefreshDownloads={() => {
                   refreshLive();
@@ -621,8 +622,11 @@ export const App: React.FC = () => {
             )}
             {tab === "finetune" && (
               <FinetuneView
+                edition={edition}
                 runtime={runtime}
+                models={models}
                 onEject={handleEject}
+                onRefreshLibrary={refreshStatic}
               />
             )}
             {tab === "profile" && (

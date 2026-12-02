@@ -882,7 +882,7 @@ def install_addon(
                     tmp_dir.mkdir(parents=True, exist_ok=True)
                     deb_path = tmp_dir / "todesk-amd64.deb"
                     ADDON_TASKS.update(task["id"], progress=25, message="正在下载 ToDesk 官方 Linux 安装包...", append_log=f"下载 {TODESK_LINUX_DEB_URL}")
-                    req = urllib.request.Request(TODESK_LINUX_DEB_URL, headers={"User-Agent": "CosmicVLLM/2.9.0"})
+                    req = urllib.request.Request(TODESK_LINUX_DEB_URL, headers={"User-Agent": "CosmicVLLM/2.9.1"})
                     with urllib.request.urlopen(req, timeout=180) as r, open(deb_path, "wb") as f:
                         shutil.copyfileobj(r, f)
                     ADDON_TASKS.update(task["id"], progress=65, message="正在自动安装 ToDesk .deb 与后台服务...", append_log="apt-get install -y todesk-amd64.deb")
@@ -910,7 +910,7 @@ def install_addon(
                     tmp_dir.mkdir(parents=True, exist_ok=True)
                     exe_path = tmp_dir / "ToDesk_Setup.exe"
                     ADDON_TASKS.update(task["id"], progress=30, message="正在下载官方 ToDesk 安装包...", append_log=f"下载 {TODESK_WINDOWS_URL}")
-                    req = urllib.request.Request(TODESK_WINDOWS_URL, headers={"User-Agent": "CosmicVLLM/2.9.0"})
+                    req = urllib.request.Request(TODESK_WINDOWS_URL, headers={"User-Agent": "CosmicVLLM/2.9.1"})
                     with urllib.request.urlopen(req, timeout=180) as r, open(exe_path, "wb") as f:
                         shutil.copyfileobj(r, f)
                     ADDON_TASKS.update(task["id"], progress=75, message="正在启动官方 ToDesk 安装器...", append_log="启动静默安装 /S")
