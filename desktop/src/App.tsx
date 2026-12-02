@@ -35,10 +35,12 @@ import {
   IconStop,
   IconSun,
   IconTerminal,
+  IconVideo,
 } from "./components/Icons";
 import { LoadModelModal } from "./components/LoadModelModal";
 import { CosmicLoginGate } from "./components/CosmicLoginGate";
 import { ChatView } from "./views/ChatView";
+import { MediaStudioView } from "./views/MediaStudioView";
 import { DeveloperView } from "./views/DeveloperView";
 import { ModelsView } from "./views/ModelsView";
 import { DiscoverView } from "./views/DiscoverView";
@@ -126,6 +128,7 @@ export const App: React.FC = () => {
 
   const workspaceNav: { id: NavTab; label: string; title: string; icon: React.FC<{ size?: number }> }[] = [
     { id: "chat", label: "对话", title: "本地大模型对话工作台", icon: IconChat },
+    { id: "media", label: "多模态工坊", title: "口播数字人 · 视频生成 · 语音合成与克隆本地部署", icon: IconVideo },
     { id: "models", label: "模型库", title: "已下载的本地模型库", icon: IconModels },
     { id: "discover", label: "模型广场", title: "ModelScope · GitHub · HuggingFace 模型广场", icon: IconDiscover },
     { id: "calculator", label: "算力计算器", title: "显存占用、Tokens 速度与并发测算", icon: IconCalculator },
@@ -272,6 +275,7 @@ export const App: React.FC = () => {
 
   const currentTabTitle: Record<NavTab, string> = {
     chat: "对话工作台",
+    media: "多模态工坊",
     models: "本地模型库",
     discover: "模型广场",
     calculator: "算力计算器",
@@ -321,7 +325,7 @@ export const App: React.FC = () => {
             type="button"
             className="sidebar-brand-btn"
             onClick={() => setTab("chat")}
-            title={`Cosmic vLLM v2.9.1 · ${edition === "macos" ? "macOS Apple Silicon" : edition === "linux" ? "Linux" : "Windows"}`}
+            title={`Cosmic vLLM v3.0.0 · ${edition === "macos" ? "macOS Apple Silicon" : edition === "linux" ? "Linux" : "Windows"}`}
           >
             <CosmicLogo size={28} />
             <span className="sidebar-wordmark">Cosmic vLLM</span>
@@ -556,6 +560,13 @@ export const App: React.FC = () => {
                 onOpenLoadModal={() => handleOpenLoadModal()}
                 onEject={handleEject}
                 onNavigate={(t) => setTab(t)}
+              />
+            )}
+            {tab === "media" && (
+              <MediaStudioView
+                edition={edition}
+                tunnel={tunnel}
+                onNavigateDeveloper={() => setTab("developer")}
               />
             )}
             {tab === "developer" && (

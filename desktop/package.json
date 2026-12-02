@@ -1,6 +1,6 @@
 {
   "name": "cosmicvllm-desktop",
-  "version": "2.9.1",
+  "version": "3.0.0",
   "description": "Cosmic vLLM - Minimalist Local LLM Inference Workstation",
   "main": "dist/electron/main.js",
   "scripts": {

@@ -2,6 +2,7 @@ export type AppEdition = "windows" | "linux" | "macos";
 
 export type NavTab =
   | "chat"
+  | "media"
   | "developer"
   | "models"
   | "discover"
@@ -850,4 +851,98 @@ export interface ChatSession {
   title: string;
   messages: ChatMessage[];
   updatedAt: number;
+}
+
+export interface MediaEngineItem {
+  id: "speech" | "video" | "digital_human";
+  name: string;
+  subtitle: string;
+  capabilities: string[];
+  api_endpoints: string[];
+  min_vram_gib: number;
+  min_mac_ram_gib: number;
+  installed: boolean;
+  installing: boolean;
+  progress: number;
+  message: string;
+  error: string;
+  logs: string[];
+  venv_dir: string;
+}
+
+export interface MediaModelItem {
+  id: string;
+  engine_id: "speech" | "video" | "digital_human";
+  capability: "tts" | "asr" | "video" | "digital_human";
+  name: string;
+  vendor: string;
+  size_gib: number;
+  min_vram_gib: number;
+  min_mac_ram_gib: number;
+  license: string;
+  tags: string[];
+  summary: string;
+  builtin?: boolean;
+  modes?: string[];
+  default_size?: string;
+  downloaded: boolean;
+  downloading: boolean;
+  download_progress: number;
+  download_error: string;
+  local_path: string;
+  fit: "ready" | "tight" | "heavy";
+  fit_note: string;
+}
+
+export interface MediaVoiceItem {
+  id: string;
+  name: string;
+  lang: string;
+  gender: string;
+  kind: "builtin" | "cloned";
+  ref_text?: string;
+  size_bytes?: number;
+  created_at?: number;
+}
+
+export interface MediaAvatarItem {
+  id: string;
+  name: string;
+  media_kind: "image" | "video";
+  default_voice: string;
+  size_bytes: number;
+  created_at: number;
+}
+
+export interface MediaTaskItem {
+  id: string;
+  object: string;
+  kind: "video" | "digital_human";
+  mode?: string;
+  model: string;
+  model_name: string;
+  prompt: string;
+  size: string;
+  seconds: number;
+  status: "queued" | "in_progress" | "completed" | "failed";
+  progress: number;
+  stage: string;
+  error: string;
+  created_at: number;
+  finished_at: number | null;
+  size_bytes: number;
+  content_url: string;
+  logs: string[];
+}
+
+export interface MediaStudioStatus {
+  edition: AppEdition;
+  is_apple_silicon: boolean;
+  ffmpeg_ready: boolean;
+  ffmpeg_path: string;
+  engines: MediaEngineItem[];
+  models: MediaModelItem[];
+  voices: MediaVoiceItem[];
+  avatars: MediaAvatarItem[];
+  tasks: MediaTaskItem[];
 }

@@ -261,6 +261,30 @@ export const IconBot: React.FC<IconProps> = (p) => (
   </Base>
 );
 
+export const IconVideo: React.FC<IconProps> = (p) => (
+  <Base {...p}>
+    <rect x="2.5" y="5.5" width="13.5" height="13" rx="2.5" />
+    <path d="m16 10 5.5-3v10L16 14" />
+  </Base>
+);
+
+export const IconMic: React.FC<IconProps> = (p) => (
+  <Base {...p}>
+    <rect x="9" y="2.5" width="6" height="11" rx="3" />
+    <path d="M5.5 10.5a6.5 6.5 0 0 0 13 0" />
+    <line x1="12" y1="17" x2="12" y2="21.5" />
+    <line x1="8.5" y1="21.5" x2="15.5" y2="21.5" />
+  </Base>
+);
+
+export const IconAvatar: React.FC<IconProps> = (p) => (
+  <Base {...p}>
+    <rect x="3" y="3" width="18" height="18" rx="4" />
+    <circle cx="12" cy="9.5" r="3" />
+    <path d="M6.8 18.5a5.5 5.5 0 0 1 10.4 0" />
+  </Base>
+);
+
 export const IconSliders: React.FC<IconProps> = (p) => (
   <Base {...p}>
     <line x1="4" y1="6" x2="20" y2="6" />

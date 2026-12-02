@@ -51,6 +51,7 @@ from .hub import (
     search_modelscope,
 )
 from .library import SHARD_RE, scan_library
+from .media_studio import MediaStudioManager
 from .plugins import ADDON_TASKS, calc_turboquant_vram, check_nvidia_driver, get_addons, get_all_plugins, get_doctor_report, install_addon
 from .runtimes import get_install_states, install_engine_async
 from .supervisor import RuntimeSupervisor
@@ -266,6 +267,11 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
     tunnel = CosmicTunnelManager(lambda: store.config, store.update, on_registered=_auto_sync_cloud_channel)
     finetune = LlamaFactoryManager(store.data_dir)
     apple_finetune = AppleMlxFinetuneManager(store.data_dir, download_dir_getter=lambda: store.config.download_dir)
+    media_studio = MediaStudioManager(
+        store.data_dir,
+        on_eject_llm=lambda: supervisor.eject(),
+        on_models_change=_auto_sync_cloud_channel,
+    )
     usage_ledger = UsageLedger(store.data_dir / "usage_ledger.json")
     _usage_sync_lock = threading.Lock()
     _last_usage_sync_ts = 0.0
@@ -540,7 +546,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
     def _is_api_key_controllable_path(path: str, method: str) -> bool:
         """Allow trusted programmatic Cosmic Bot / API callers holding this node's secret API key
         to inspect hardware/library and remotely mount/switch/eject models without browser PIN cookies."""
-        if path.startswith("/api/runtime/") or path.startswith("/api/models/"):
+        if path.startswith("/api/runtime/") or path.startswith("/api/models/") or path.startswith("/api/media/"):
             return True
         if path.startswith("/api/gateway/"):
             return method == "GET"
@@ -841,6 +847,10 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
         model_names = [m["name"] for m in items]
         if active_id and active_id not in model_names:
             model_names.insert(0, active_id)
+        for mm in media_studio.get_ready_model_entries():
+            mid = mm.get("id")
+            if mid and mid not in model_names:
+                model_names.append(mid)
         key = tunnel.ensure_api_key()
         gpus = hw.get("gpus") or []
         gpu_summary = f"{len(gpus)}× {gpus[0]['name']} ({round(hw.get('total_vram_gib', 0))}G VRAM)" if gpus else f"CPU ({round((hw.get('ram') or {}).get('total_gib', 0))}G RAM)"
@@ -1645,7 +1655,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
                 req = urllib.request.Request(
                     cand,
                     headers={
-                        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) CosmicVLLM/2.9.1",
+                        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) CosmicVLLM/3.0.0",
                         "Accept": "image/avif,image/webp,image/png,image/jpeg,image/svg+xml,*/*",
                         "Referer": "https://modelscope.cn/",
                     },
@@ -1871,10 +1881,16 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
                 "object": "model",
                 "created": int(st.get("ready_at") or time.time()),
                 "owned_by": f"cosmicvllm:{st['engine_id']}",
+                "capability": "chat",
                 "context_length": ctx,
                 "max_model_len": ctx,
                 "context_window": ctx,
             })
+        seen_ids = {d["id"] for d in data}
+        for mm in media_studio.get_ready_model_entries():
+            if mm["id"] not in seen_ids:
+                data.append(mm)
+                seen_ids.add(mm["id"])
         return {"object": "list", "data": data}
 
     @app.post("/v1/chat/completions")
@@ -2270,6 +2286,405 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
                 "output_tokens": usage.get("completion_tokens", 0),
             },
         }
+
+    # ---------------- Multimodal Studio (Speech · Video · Digital Human) ----------------
+
+    async def _parse_multipart_or_json(request: Request) -> tuple[dict[str, Any], dict[str, tuple[str, bytes]]]:
+        """Parse either application/json or multipart/form-data without requiring python-multipart."""
+        ctype = (request.headers.get("content-type") or "").lower()
+        if "multipart/form-data" in ctype:
+            from email.parser import BytesParser
+            from email.policy import default as email_default
+
+            raw_body = await request.body()
+            header_block = f"Content-Type: {request.headers.get('content-type')}\r\nMIME-Version: 1.0\r\n\r\n".encode("utf-8")
+            msg = BytesParser(policy=email_default).parsebytes(header_block + raw_body)
+            fields: dict[str, Any] = {}
+            files: dict[str, tuple[str, bytes]] = {}
+            if msg.is_multipart():
+                for part in msg.iter_parts():
+                    name = part.get_param("name", header="content-disposition")
+                    if not name:
+                        continue
+                    fname = part.get_filename()
+                    payload = part.get_payload(decode=True) or b""
+                    if fname:
+                        files[str(name)] = (str(fname), payload)
+                    else:
+                        fields[str(name)] = payload.decode("utf-8", errors="replace")
+            return fields, files
+        try:
+            body = await request.json()
+            return (body if isinstance(body, dict) else {}), {}
+        except Exception:
+            return {}, {}
+
+    @app.get("/api/media/status")
+    def api_media_status(edition: str | None = None):
+        ed = resolve_edition(edition)
+        return media_studio.status(edition=ed, hw=_hw())
+
+    @app.post("/api/media/engines/{engine_id}/install")
+    def api_media_install_engine(engine_id: str, edition: str | None = None):
+        ed = resolve_edition(edition)
+        try:
+            res = media_studio.install_engine(engine_id, edition=ed)
+            return {**res, "status": media_studio.status(edition=ed, hw=_hw())}
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+
+    @app.post("/api/media/models/{model_id}/download")
+    def api_media_download_model(model_id: str, edition: str | None = None):
+        ed = resolve_edition(edition)
+        try:
+            res = media_studio.download_model(model_id, edition=ed)
+            return {**res, "status": media_studio.status(edition=ed, hw=_hw())}
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+
+    @app.get("/api/media/voices")
+    def api_media_voices():
+        return {"voices": media_studio.list_voices()}
+
+    @app.post("/api/media/voices")
+    async def api_media_add_voice(request: Request):
+        fields, files = await _parse_multipart_or_json(request)
+        name = str(fields.get("name") or "自定义音色")
+        ref_text = str(fields.get("ref_text") or "")
+        lang = str(fields.get("lang") or "zh")
+        if "file" in files:
+            fname, raw = files["file"]
+        else:
+            b64 = str(fields.get("audio_base64") or fields.get("data_url") or "")
+            if not b64:
+                raise HTTPException(status_code=400, detail="请上传参考音频文件 (3–15 秒清晰人声)")
+            if "," in b64 and b64.startswith("data:"):
+                b64 = b64.split(",", 1)[1]
+            raw = base64.b64decode(b64)
+            fname = str(fields.get("filename") or "ref.wav")
+        try:
+            item = media_studio.add_voice(name=name, audio_bytes=raw, filename=fname, ref_text=ref_text, lang=lang)
+            return {"ok": True, "voice": item, "voices": media_studio.list_voices()}
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+
+    @app.delete("/api/media/voices/{voice_id}")
+    def api_media_delete_voice(voice_id: str):
+        ok = media_studio.delete_voice(voice_id)
+        if not ok:
+            raise HTTPException(status_code=404, detail="Voice profile not found")
+        return {"ok": True, "voices": media_studio.list_voices()}
+
+    @app.get("/api/media/avatars")
+    def api_media_avatars():
+        return {"avatars": media_studio.list_avatars()}
+
+    @app.post("/api/media/avatars")
+    async def api_media_add_avatar(request: Request):
+        fields, files = await _parse_multipart_or_json(request)
+        name = str(fields.get("name") or "数字人主播")
+        default_voice = str(fields.get("default_voice") or "zh-female-warm")
+        if "file" in files:
+            fname, raw = files["file"]
+        else:
+            b64 = str(fields.get("media_base64") or fields.get("data_url") or "")
+            if not b64:
+                raise HTTPException(status_code=400, detail="请上传数字人正面照片或循环底片视频")
+            if "," in b64 and b64.startswith("data:"):
+                b64 = b64.split(",", 1)[1]
+            raw = base64.b64decode(b64)
+            fname = str(fields.get("filename") or "avatar.png")
+        try:
+            item = media_studio.add_avatar(name=name, media_bytes=raw, filename=fname, default_voice=default_voice)
+            return {"ok": True, "avatar": item, "avatars": media_studio.list_avatars()}
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+
+    @app.get("/api/media/avatars/{avatar_id}/preview")
+    def api_media_avatar_preview(avatar_id: str):
+        p = media_studio.get_avatar_path(avatar_id)
+        if not p:
+            raise HTTPException(status_code=404, detail="Avatar not found")
+        ext = p.suffix.lower()
+        mime = "video/mp4" if ext in (".mp4", ".mov") else ("image/jpeg" if ext in (".jpg", ".jpeg") else ("image/webp" if ext == ".webp" else "image/png"))
+        return FileResponse(str(p), media_type=mime)
+
+    @app.delete("/api/media/avatars/{avatar_id}")
+    def api_media_delete_avatar(avatar_id: str):
+        ok = media_studio.delete_avatar(avatar_id)
+        if not ok:
+            raise HTTPException(status_code=404, detail="Avatar not found")
+        return {"ok": True, "avatars": media_studio.list_avatars()}
+
+    @app.get("/api/media/tasks")
+    def api_media_tasks(kind: str | None = None):
+        return {"tasks": media_studio.list_tasks(kind=kind)}
+
+    @app.post("/api/media/tasks/{task_id}/cancel")
+    def api_media_cancel_task(task_id: str):
+        t = media_studio.cancel_task(task_id)
+        if not t:
+            raise HTTPException(status_code=404, detail="Task not found")
+        return {"ok": True, "task": t}
+
+    @app.delete("/api/media/tasks/{task_id}")
+    def api_media_delete_task(task_id: str):
+        ok = media_studio.delete_task(task_id)
+        if not ok:
+            raise HTTPException(status_code=404, detail="Task not found")
+        return {"ok": True}
+
+    # --- OpenAI-Compatible Audio APIs (/v1/audio/speech, /v1/audio/transcriptions, /v1/audio/voices) ---
+
+    @app.get("/v1/audio/voices")
+    def v1_audio_voices(request: Request):
+        _require_api_key(request)
+        return {"object": "list", "data": media_studio.list_voices()}
+
+    @app.post("/v1/audio/speech")
+    async def v1_audio_speech(request: Request):
+        _require_api_key(request)
+        fields, _files = await _parse_multipart_or_json(request)
+        text = str(fields.get("input") or fields.get("text") or "").strip()
+        model = str(fields.get("model") or "cosmic-speech-kokoro")
+        voice = str(fields.get("voice") or "zh-female-warm")
+        fmt = str(fields.get("response_format") or "wav")
+        speed = float(fields.get("speed") or 1.0)
+        ref_b64 = str(fields.get("ref_audio_base64") or "")
+        ref_text = str(fields.get("ref_text") or "")
+        instruct = str(fields.get("instruct") or "")
+        if not text:
+            raise HTTPException(status_code=400, detail="Missing 'input' text for speech synthesis.")
+
+        tid = uuid.uuid4().hex[:8]
+        _task_start(tid, _detect_call_source(request), "/v1/audio/speech", model, "Cosmic 语音引擎", False, 1)
+        t0 = time.perf_counter()
+        try:
+            audio_bytes, media_type, meta = await asyncio.to_thread(
+                media_studio.synthesize_speech,
+                text=text,
+                model=model,
+                voice=voice,
+                response_format=fmt,
+                speed=speed,
+                ref_audio_base64=ref_b64,
+                ref_text=ref_text,
+                instruct=instruct,
+            )
+            dt_ms = round((time.perf_counter() - t0) * 1000, 1)
+            _task_finish(tid, 200, dt_ms, tokens=max(1, len(text)))
+            return Response(
+                content=audio_bytes,
+                media_type=media_type,
+                headers={
+                    "X-Cosmic-Media-Engine": str(meta.get("engine") or "cosmic-speech"),
+                    "X-Cosmic-Audio-Duration": str(meta.get("duration_s") or 0),
+                    "Content-Disposition": f'inline; filename="cosmic-speech.{meta.get("format", "wav")}"',
+                },
+            )
+        except Exception as e:
+            dt_ms = round((time.perf_counter() - t0) * 1000, 1)
+            _task_finish(tid, 400, dt_ms, error=str(e))
+            raise HTTPException(status_code=400, detail=str(e))
+
+    @app.post("/v1/audio/transcriptions")
+    async def v1_audio_transcriptions(request: Request):
+        _require_api_key(request)
+        fields, files = await _parse_multipart_or_json(request)
+        model = str(fields.get("model") or "cosmic-asr-whisper-turbo")
+        language = str(fields.get("language") or "")
+        prompt = str(fields.get("prompt") or "")
+        resp_fmt = str(fields.get("response_format") or "json")
+        if "file" in files:
+            fname, raw = files["file"]
+        else:
+            b64 = str(fields.get("audio_base64") or fields.get("data_url") or "")
+            if not b64:
+                raise HTTPException(status_code=400, detail="Missing audio 'file' or 'audio_base64'.")
+            if "," in b64 and b64.startswith("data:"):
+                b64 = b64.split(",", 1)[1]
+            raw = base64.b64decode(b64)
+            fname = str(fields.get("filename") or "audio.wav")
+
+        tid = uuid.uuid4().hex[:8]
+        _task_start(tid, _detect_call_source(request), "/v1/audio/transcriptions", model, "Cosmic 语音识别", False, 1)
+        t0 = time.perf_counter()
+        try:
+            res = await asyncio.to_thread(
+                media_studio.transcribe_audio,
+                audio_bytes=raw,
+                filename=fname,
+                model=model,
+                language=language,
+                prompt=prompt,
+                response_format=resp_fmt,
+            )
+            dt_ms = round((time.perf_counter() - t0) * 1000, 1)
+            _task_finish(tid, 200, dt_ms, tokens=max(1, len(str(res.get("text") or ""))))
+            if resp_fmt == "text":
+                return Response(content=str(res.get("text") or ""), media_type="text/plain; charset=utf-8")
+            if resp_fmt == "srt":
+                return Response(content=str(res.get("srt") or ""), media_type="text/plain; charset=utf-8")
+            return res
+        except Exception as e:
+            dt_ms = round((time.perf_counter() - t0) * 1000, 1)
+            _task_finish(tid, 400, dt_ms, error=str(e))
+            raise HTTPException(status_code=400, detail=str(e))
+
+    # --- OpenAI & CosmicAPI-Compatible Async Video APIs (/v1/videos, /v1/videos/generations, /v1/videos/{id}/content) ---
+
+    async def _handle_video_submit(request: Request):
+        _require_api_key(request)
+        fields, files = await _parse_multipart_or_json(request)
+        prompt = str(fields.get("prompt") or "").strip()
+        model = str(fields.get("model") or "cosmic-video-wan21-1.3b")
+        neg = str(fields.get("negative_prompt") or "")
+        size = str(fields.get("size") or "832x480")
+        seconds = int(float(fields.get("seconds") or 3))
+        fps = int(float(fields.get("fps") or 16))
+        steps = int(float(fields.get("steps") or 24))
+        guidance = float(fields.get("guidance_scale") or 5.0)
+        seed = int(fields["seed"]) if fields.get("seed") not in (None, "") else None
+        auto_eject = str(fields.get("auto_eject_llm", "true")).lower() not in ("false", "0", "no")
+        img_b64 = str(fields.get("image_base64") or fields.get("input_reference") or "")
+        if not img_b64 and "input_reference" in files:
+            img_b64 = base64.b64encode(files["input_reference"][1]).decode("ascii")
+        if not img_b64 and "image" in files:
+            img_b64 = base64.b64encode(files["image"][1]).decode("ascii")
+
+        tid = uuid.uuid4().hex[:8]
+        _task_start(tid, _detect_call_source(request), "/v1/videos", model, "Cosmic 视频引擎", False, 1)
+        t0 = time.perf_counter()
+        try:
+            job = media_studio.submit_video_job(
+                prompt=prompt,
+                model=model,
+                negative_prompt=neg,
+                image_base64=img_b64,
+                size=size,
+                seconds=seconds,
+                fps=fps,
+                steps=steps,
+                guidance_scale=guidance,
+                seed=seed,
+                auto_eject_llm=auto_eject,
+            )
+            _task_finish(tid, 200, round((time.perf_counter() - t0) * 1000, 1))
+            return job
+        except ValueError as e:
+            _task_finish(tid, 400, round((time.perf_counter() - t0) * 1000, 1), error=str(e))
+            raise HTTPException(status_code=400, detail=str(e))
+
+    @app.post("/v1/videos")
+    async def v1_videos_create(request: Request):
+        return await _handle_video_submit(request)
+
+    @app.post("/v1/videos/generations")
+    async def v1_videos_generations(request: Request):
+        return await _handle_video_submit(request)
+
+    @app.post("/v1/video/generations")
+    async def v1_video_generations_alias(request: Request):
+        return await _handle_video_submit(request)
+
+    @app.get("/v1/videos")
+    def v1_videos_list(request: Request):
+        _require_api_key(request)
+        return {"object": "list", "data": media_studio.list_tasks(kind="video")}
+
+    @app.get("/v1/videos/{task_id}")
+    def v1_videos_get(task_id: str, request: Request):
+        _require_api_key(request)
+        t = media_studio.get_task(task_id)
+        if not t:
+            raise HTTPException(status_code=404, detail="Video task not found")
+        return t
+
+    @app.get("/v1/video/generations/{task_id}")
+    def v1_video_generations_get(task_id: str, request: Request):
+        _require_api_key(request)
+        t = media_studio.get_task(task_id)
+        if not t:
+            raise HTTPException(status_code=404, detail="Video task not found")
+        return t
+
+    @app.get("/v1/videos/{task_id}/content")
+    def v1_videos_content(task_id: str, request: Request):
+        _require_api_key(request)
+        out = media_studio.get_task_output_path(task_id)
+        if not out:
+            raise HTTPException(status_code=404, detail="Video content not ready or not found")
+        return FileResponse(str(out), media_type="video/mp4", filename=f"{task_id}.mp4")
+
+    # --- Cosmic Koubo Digital Human APIs (/v1/digital-human/*) ---
+
+    @app.get("/v1/digital-human/avatars")
+    def v1_dh_avatars(request: Request):
+        _require_api_key(request)
+        return {"object": "list", "data": media_studio.list_avatars()}
+
+    @app.post("/v1/digital-human/generations")
+    async def v1_dh_generate(request: Request):
+        _require_api_key(request)
+        fields, files = await _parse_multipart_or_json(request)
+        model = str(fields.get("model") or "cosmic-avatar-studio")
+        avatar_id = str(fields.get("avatar_id") or "")
+        avatar_img_b64 = str(fields.get("avatar_image_base64") or "")
+        avatar_vid_b64 = str(fields.get("avatar_video_base64") or "")
+        audio_b64 = str(fields.get("audio_base64") or "")
+        if "avatar_image" in files and not avatar_img_b64:
+            avatar_img_b64 = base64.b64encode(files["avatar_image"][1]).decode("ascii")
+        if "avatar_video" in files and not avatar_vid_b64:
+            avatar_vid_b64 = base64.b64encode(files["avatar_video"][1]).decode("ascii")
+        if "audio" in files and not audio_b64:
+            audio_b64 = base64.b64encode(files["audio"][1]).decode("ascii")
+
+        tid = uuid.uuid4().hex[:8]
+        _task_start(tid, _detect_call_source(request), "/v1/digital-human/generations", model, "Cosmic 口播数字人", False, 1)
+        t0 = time.perf_counter()
+        try:
+            job = media_studio.submit_digital_human_job(
+                model=model,
+                avatar_id=avatar_id,
+                avatar_image_base64=avatar_img_b64,
+                avatar_video_base64=avatar_vid_b64,
+                text=str(fields.get("text") or fields.get("script") or ""),
+                voice=str(fields.get("voice") or "zh-female-warm"),
+                tts_model=str(fields.get("tts_model") or "cosmic-speech-kokoro"),
+                audio_base64=audio_b64,
+                aspect_ratio=str(fields.get("aspect_ratio") or "9:16"),
+                resolution=str(fields.get("resolution") or "720p"),
+                subtitle=str(fields.get("subtitle", "true")).lower() not in ("false", "0", "no"),
+                fps=int(float(fields.get("fps") or 25)),
+                title_badge=str(fields.get("title_badge") or ""),
+                auto_eject_llm=str(fields.get("auto_eject_llm", "false")).lower() in ("true", "1", "yes"),
+            )
+            _task_finish(tid, 200, round((time.perf_counter() - t0) * 1000, 1))
+            return job
+        except ValueError as e:
+            _task_finish(tid, 400, round((time.perf_counter() - t0) * 1000, 1), error=str(e))
+            raise HTTPException(status_code=400, detail=str(e))
+
+    @app.get("/v1/digital-human")
+    def v1_dh_list(request: Request):
+        _require_api_key(request)
+        return {"object": "list", "data": media_studio.list_tasks(kind="digital_human")}
+
+    @app.get("/v1/digital-human/{task_id}")
+    def v1_dh_get(task_id: str, request: Request):
+        _require_api_key(request)
+        t = media_studio.get_task(task_id)
+        if not t:
+            raise HTTPException(status_code=404, detail="Digital human task not found")
+        return t
+
+    @app.get("/v1/digital-human/{task_id}/content")
+    def v1_dh_content(task_id: str, request: Request):
+        _require_api_key(request)
+        out = media_studio.get_task_output_path(task_id)
+        if not out:
+            raise HTTPException(status_code=404, detail="Digital human video not ready or not found")
+        return FileResponse(str(out), media_type="video/mp4", filename=f"{task_id}.mp4")
 
     # ---------------- Serve Built Desktop / Web UI (Tunnel Prefix Aware!) ----------------
 

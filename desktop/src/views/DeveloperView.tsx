@@ -46,7 +46,7 @@ interface Props {
   onRefreshAll: () => void;
 }
 
-type SnippetTab = "curl" | "python" | "claude" | "codex";
+type SnippetTab = "curl" | "python" | "speech" | "video" | "avatar" | "claude" | "codex";
 
 export const DeveloperView: React.FC<Props> = ({
   runtime,
@@ -296,7 +296,7 @@ export const DeveloperView: React.FC<Props> = ({
   }'`,
     },
     python: {
-      label: "Python",
+      label: "Python 对话",
       code: `from openai import OpenAI
 
 client = OpenAI(base_url="${activeApiUrl}", api_key="${keyText}")
@@ -305,6 +305,56 @@ resp = client.chat.completions.create(
     messages=[{"role": "user", "content": "你好"}],
 )
 print(resp.choices[0].message.content)`,
+    },
+    speech: {
+      label: "语音 TTS / ASR",
+      code: `# 1. 文字转语音 / 声音克隆 (OpenAI 标准接口)
+curl ${activeApiUrl}/audio/speech \\
+  -H "Content-Type: application/json" \\
+  -H "Authorization: Bearer ${keyText}" \\
+  -d '{"model":"cosmic-speech-kokoro","voice":"zh-female-warm","input":"你好，这是 Cosmic vLLM 本地语音合成！","response_format":"wav"}' \\
+  --output cosmic-speech.wav
+
+# 2. 语音转文字 / 自动 SRT 字幕
+curl ${activeApiUrl}/audio/transcriptions \\
+  -H "Authorization: Bearer ${keyText}" \\
+  -F "model=cosmic-asr-whisper-turbo" \\
+  -F "file=@cosmic-speech.wav"`,
+    },
+    video: {
+      label: "视频生成 API",
+      code: `# 1. 提交本地文生视频 / 图生视频异步任务 (与 CosmicAPI / OpenAI 协议兼容)
+curl ${activeApiUrl}/videos \\
+  -H "Content-Type: application/json" \\
+  -H "Authorization: Bearer ${keyText}" \\
+  -d '{
+    "model": "cosmic-video-wan21-1.3b",
+    "prompt": "赛博朋克雨夜霓虹街道，电影级航拍推进镜头",
+    "size": "832x480",
+    "seconds": 3
+  }'
+
+# 2. 轮询进度 & 下载 MP4 成片
+curl -H "Authorization: Bearer ${keyText}" ${activeApiUrl}/videos/<task_id>
+curl -H "Authorization: Bearer ${keyText}" ${activeApiUrl}/videos/<task_id>/content -o output.mp4`,
+    },
+    avatar: {
+      label: "口播数字人 API",
+      code: `# 一键「文本 → 本地语音合成 → 口播数字人 MP4 成片」(支持人像照/循环底片)
+curl ${activeApiUrl}/digital-human/generations \\
+  -H "Content-Type: application/json" \\
+  -H "Authorization: Bearer ${keyText}" \\
+  -d '{
+    "model": "cosmic-avatar-studio",
+    "avatar_id": "<your_avatar_id>",
+    "text": "大家好，今天带你实测本地私有化部署的 Cosmic vLLM 多模态工作台！",
+    "voice": "zh-female-warm",
+    "aspect_ratio": "9:16",
+    "subtitle": true
+  }'
+
+# 下载成片 MP4
+curl -H "Authorization: Bearer ${keyText}" ${activeApiUrl}/digital-human/<task_id>/content -o koubo.mp4`,
     },
     claude: {
       label: "Claude Code",
@@ -820,7 +870,7 @@ MODEL=${modelId}`,
         <div className="grid-2">
           <div className="glass-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
-              <div className="seg-pills">
+              <div className="seg-pills" style={{ flexWrap: "wrap" }}>
                 {(Object.keys(snippets) as SnippetTab[]).map((k) => (
                   <button key={k} type="button" className={`seg-btn ${snippetTab === k ? "active" : ""}`} onClick={() => setSnippetTab(k)}>
                     {snippets[k].label}

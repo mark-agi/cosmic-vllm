@@ -1,0 +1,1130 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import gsap from "gsap";
+import { useGSAP } from "@gsap/react";
+import { api, fmtBytes, getApiBase } from "../lib/api";
+import type {
+  AppEdition,
+  MediaStudioStatus,
+  MediaTaskItem,
+  TunnelStatus,
+} from "../types";
+import {
+  IconAlertTriangle,
+  IconAvatar,
+  IconBolt,
+  IconCheck,
+  IconCopy,
+  IconDownload,
+  IconFileText,
+  IconMic,
+  IconPlay,
+  IconPlus,
+  IconRefresh,
+  IconSparkle,
+  IconStop,
+  IconTrash,
+  IconVideo,
+} from "../components/Icons";
+
+interface Props {
+  edition: AppEdition;
+  tunnel: TunnelStatus | null;
+  onNavigateDeveloper?: () => void;
+}
+
+type StudioTab = "avatar" | "video" | "speech" | "engines";
+
+function fileToDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ""));
+    reader.onerror = () => reject(new Error("读取本地文件失败"));
+    reader.readAsDataURL(file);
+  });
+}
+
+export const MediaStudioView: React.FC<Props> = ({ edition, tunnel, onNavigateDeveloper }) => {
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const [subTab, setSubTab] = useState<StudioTab>("avatar");
+  const [status, setStatus] = useState<MediaStudioStatus | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [toast, setToast] = useState<{ ok: boolean; msg: string } | null>(null);
+  const [copiedId, setCopiedId] = useState("");
+
+  // --- Speech TTS / Clone / ASR state ---
+  const [ttsModel, setTtsModel] = useState("cosmic-speech-kokoro");
+  const [ttsVoice, setTtsVoice] = useState("zh-female-warm");
+  const [ttsSpeed, setTtsSpeed] = useState(1.0);
+  const [ttsFormat, setTtsFormat] = useState<"wav" | "mp3">("wav");
+  const [ttsText, setTtsText] = useState("你好，欢迎使用 Cosmic vLLM 全模态本地工作台，现在你可以在自己电脑上离线生成语音、视频和口播数字人，并一键导出标准 API！");
+  const [ttsResult, setTtsResult] = useState<{ blobUrl: string; engine: string; duration: string; mime: string } | null>(null);
+  const [voiceName, setVoiceName] = useState("");
+  const [voiceRefText, setVoiceRefText] = useState("");
+  const [asrLang, setAsrLang] = useState("zh");
+  const [asrFormat, setAsrFormat] = useState<"json" | "srt">("json");
+  const [asrResult, setAsrResult] = useState("");
+
+  // --- Video T2V / I2V state ---
+  const [vidMode, setVidMode] = useState<"t2v" | "i2v">("t2v");
+  const [vidModel, setVidModel] = useState("cosmic-video-wan21-1.3b");
+  const [vidPrompt, setVidPrompt] = useState("赛博朋克雨夜广州珠江新城，霓虹倒影在湿润路面上闪烁，电影级广角慢推镜头，超清画质");
+  const [vidNeg, setVidNeg] = useState("模糊，低画质，变形，文字水印");
+  const [vidSize, setVidSize] = useState("832x480");
+  const [vidSeconds, setVidSeconds] = useState(3);
+  const [vidSteps, setVidSteps] = useState(24);
+  const [vidAutoEject, setVidAutoEject] = useState(true);
+  const [vidImageDataUrl, setVidImageDataUrl] = useState("");
+  const [vidImageName, setVidImageName] = useState("");
+
+  // --- Digital Human Koubo state ---
+  const [dhModel, setDhModel] = useState("cosmic-avatar-studio");
+  const [dhAvatarId, setDhAvatarId] = useState("");
+  const [dhInputMode, setDhInputMode] = useState<"text" | "audio">("text");
+  const [dhText, setDhText] = useState("大家好！今天带你实测本地私有化部署的 Cosmic vLLM 多模态引擎，语音、视频和口播数字人全部一台机器跑通！");
+  const [dhVoice, setDhVoice] = useState("zh-female-warm");
+  const [dhTtsModel, setDhTtsModel] = useState("cosmic-speech-kokoro");
+  const [dhAudioDataUrl, setDhAudioDataUrl] = useState("");
+  const [dhAudioName, setDhAudioName] = useState("");
+  const [dhAspect, setDhAspect] = useState<"9:16" | "16:9" | "1:1">("9:16");
+  const [dhResolution, setDhResolution] = useState<"480p" | "720p" | "1080p">("720p");
+  const [dhSubtitle, setDhSubtitle] = useState(true);
+  const [dhBadge, setDhBadge] = useState("AI 数字人口播");
+  const [newAvatarName, setNewAvatarName] = useState("");
+
+  const notify = (msg: string, ok = true) => {
+    setToast({ ok, msg });
+    window.setTimeout(() => setToast(null), 4600);
+  };
+
+  const fetchStatus = useCallback(() => {
+    api
+      .mediaStatus(edition)
+      .then((res) => setStatus(res))
+      .catch(() => {});
+  }, [edition]);
+
+  useEffect(() => {
+    fetchStatus();
+  }, [fetchStatus]);
+
+  useEffect(() => {
+    const active =
+      status?.engines.some((e) => e.installing) ||
+      status?.models.some((m) => m.downloading) ||
+      status?.tasks.some((t) => t.status === "queued" || t.status === "in_progress");
+    const timer = window.setInterval(fetchStatus, active ? 1600 : 5000);
+    return () => window.clearInterval(timer);
+  }, [status, fetchStatus]);
+
+  useEffect(() => {
+    if (!dhAvatarId && status?.avatars && status.avatars.length > 0) {
+      setDhAvatarId(status.avatars[0].id);
+    }
+  }, [dhAvatarId, status?.avatars]);
+
+  useGSAP(
+    () => {
+      const mm = gsap.matchMedia();
+      mm.add("(prefers-reduced-motion: no-preference)", () => {
+        gsap.from(".ms-card", {
+          y: 8,
+          opacity: 0,
+          duration: 0.25,
+          stagger: 0.035,
+          ease: "power2.out",
+          clearProps: "transform,opacity",
+        });
+      });
+    },
+    { scope: rootRef, dependencies: [subTab] },
+  );
+
+  const apiBase = getApiBase();
+  const publicApiUrl = tunnel?.connected && tunnel.api_url ? tunnel.api_url : tunnel?.lan_api_url || "http://127.0.0.1:1234/v1";
+
+  const copyText = async (id: string, text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedId(id);
+      window.setTimeout(() => setCopiedId(""), 1800);
+      notify("已复制到剪贴板");
+    } catch {
+      notify("复制失败，请手动复制", false);
+    }
+  };
+
+  const speechModels = useMemo(() => (status?.models || []).filter((m) => m.engine_id === "speech" && m.capability === "tts"), [status]);
+  const videoModels = useMemo(() => (status?.models || []).filter((m) => m.engine_id === "video"), [status]);
+  const avatarModels = useMemo(() => (status?.models || []).filter((m) => m.engine_id === "digital_human"), [status]);
+  const videoTasks = useMemo(() => (status?.tasks || []).filter((t) => t.kind === "video"), [status]);
+  const dhTasks = useMemo(() => (status?.tasks || []).filter((t) => t.kind === "digital_human"), [status]);
+
+  // --- Handlers ---
+
+  const handleInstallEngine = async (engineId: string) => {
+    setBusy(true);
+    try {
+      const res = await api.mediaInstallEngine(engineId, edition);
+      setStatus(res.status);
+      notify("已启动独立隔离环境初始化，日志实时更新中");
+    } catch (e) {
+      notify(e instanceof Error ? e.message : String(e), false);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDownloadModel = async (modelId: string) => {
+    setBusy(true);
+    try {
+      const res = await api.mediaDownloadModel(modelId, edition);
+      setStatus(res.status);
+      notify("已开始后台拉取多模态模型权重");
+    } catch (e) {
+      notify(e instanceof Error ? e.message : String(e), false);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSynthesize = async () => {
+    if (!ttsText.trim()) {
+      notify("请输入要合成的文字", false);
+      return;
+    }
+    setBusy(true);
+    try {
+      if (ttsResult?.blobUrl) URL.revokeObjectURL(ttsResult.blobUrl);
+      const res = await api.mediaSynthesizeSpeech({
+        input: ttsText.trim(),
+        model: ttsModel,
+        voice: ttsVoice,
+        response_format: ttsFormat,
+        speed: ttsSpeed,
+      });
+      setTtsResult(res);
+      notify(`语音合成完成（${res.duration}s）`);
+    } catch (e) {
+      notify(e instanceof Error ? e.message : String(e), false);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleUploadVoice = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const f = e.target.files?.[0];
+    e.target.value = "";
+    if (!f) return;
+    setBusy(true);
+    try {
+      const dataUrl = await fileToDataUrl(f);
+      const res = await api.mediaAddVoice({
+        name: voiceName.trim() || f.name.replace(/\.[^.]+$/, ""),
+        data_url: dataUrl,
+        filename: f.name,
+        ref_text: voiceRefText.trim(),
+      });
+      setVoiceName("");
+      setVoiceRefText("");
+      setTtsVoice(res.voice.id);
+      setDhVoice(res.voice.id);
+      fetchStatus();
+      notify(`已保存克隆音色「${res.voice.name}」`);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), false);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleUploadAsr = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const f = e.target.files?.[0];
+    e.target.value = "";
+    if (!f) return;
+    setBusy(true);
+    try {
+      const dataUrl = await fileToDataUrl(f);
+      const res = await api.mediaTranscribeAudio({
+        audio_base64: dataUrl,
+        filename: f.name,
+        language: asrLang,
+        response_format: asrFormat,
+      });
+      setAsrResult(asrFormat === "srt" && res.srt ? res.srt : res.text || "");
+      notify("语音识别转写完成");
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), false);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleUploadVideoStartImage = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const f = e.target.files?.[0];
+    e.target.value = "";
+    if (!f) return;
+    try {
+      const dataUrl = await fileToDataUrl(f);
+      setVidImageDataUrl(dataUrl);
+      setVidImageName(f.name);
+      setVidMode("i2v");
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), false);
+    }
+  };
+
+  const handleSubmitVideo = async () => {
+    if (!vidPrompt.trim()) {
+      notify("请输入视频提示词", false);
+      return;
+    }
+    setBusy(true);
+    try {
+      await api.mediaCreateVideo({
+        prompt: vidPrompt.trim(),
+        model: vidModel,
+        negative_prompt: vidNeg.trim(),
+        image_base64: vidMode === "i2v" ? vidImageDataUrl : "",
+        size: vidSize,
+        seconds: vidSeconds,
+        steps: vidSteps,
+        auto_eject_llm: vidAutoEject,
+      });
+      fetchStatus();
+      notify("视频生成任务已入队，实时进度刷新中");
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), false);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleUploadAvatar = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const f = e.target.files?.[0];
+    e.target.value = "";
+    if (!f) return;
+    setBusy(true);
+    try {
+      const dataUrl = await fileToDataUrl(f);
+      const res = await api.mediaAddAvatar({
+        name: newAvatarName.trim() || f.name.replace(/\.[^.]+$/, ""),
+        data_url: dataUrl,
+        filename: f.name,
+        default_voice: dhVoice,
+      });
+      setNewAvatarName("");
+      setDhAvatarId(res.avatar.id);
+      fetchStatus();
+      notify(`已添加数字人形象「${res.avatar.name}」`);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), false);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleUploadDhAudio = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const f = e.target.files?.[0];
+    e.target.value = "";
+    if (!f) return;
+    try {
+      const dataUrl = await fileToDataUrl(f);
+      setDhAudioDataUrl(dataUrl);
+      setDhAudioName(f.name);
+      setDhInputMode("audio");
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), false);
+    }
+  };
+
+  const handleSubmitDigitalHuman = async () => {
+    if (!dhAvatarId) {
+      notify("请先上传或选择一个数字人形象（照片或底片视频）", false);
+      return;
+    }
+    if (dhInputMode === "text" && !dhText.trim()) {
+      notify("请输入口播台词", false);
+      return;
+    }
+    if (dhInputMode === "audio" && !dhAudioDataUrl) {
+      notify("请上传驱动音频文件", false);
+      return;
+    }
+    setBusy(true);
+    try {
+      await api.mediaCreateDigitalHuman({
+        model: dhModel,
+        avatar_id: dhAvatarId,
+        text: dhInputMode === "text" ? dhText.trim() : "",
+        voice: dhVoice,
+        tts_model: dhTtsModel,
+        audio_base64: dhInputMode === "audio" ? dhAudioDataUrl : "",
+        aspect_ratio: dhAspect,
+        resolution: dhResolution,
+        subtitle: dhSubtitle,
+        title_badge: dhBadge.trim(),
+        auto_eject_llm: dhModel !== "cosmic-avatar-studio",
+      });
+      fetchStatus();
+      notify("口播数字人任务已启动，完成后可直接预览和通过 API 拉取 MP4");
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), false);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const renderTaskList = (items: MediaTaskItem[], emptyHint: string) => {
+    if (items.length === 0) {
+      return (
+        <div
+          style={{
+            padding: "28px 16px",
+            borderRadius: 11,
+            border: "1px dashed var(--line)",
+            textAlign: "center",
+            color: "var(--ink-muted)",
+            fontSize: 12.5,
+          }}
+        >
+          {emptyHint}
+        </div>
+      );
+    }
+    return (
+      <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+        {items.map((t) => {
+          const mediaUrl = `${apiBase}${t.content_url}`;
+          return (
+            <div
+              key={t.id}
+              style={{
+                padding: 14,
+                borderRadius: 12,
+                border: "1px solid var(--line)",
+                background: "var(--surface-subtle)",
+                display: "flex",
+                flexDirection: "column",
+                gap: 10,
+              }}
+            >
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 10, flexWrap: "wrap" }}>
+                <div style={{ minWidth: 0, flex: 1 }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap" }}>
+                    <span className={`tag ${t.status === "completed" ? "ok" : t.status === "failed" ? "danger" : "cyan"}`}>
+                      {t.status === "completed" ? "已出片" : t.status === "failed" ? "失败" : `${t.progress}%`}
+                    </span>
+                    <span style={{ fontWeight: 600, fontSize: 13, color: "var(--ink)" }}>{t.model_name}</span>
+                    {t.size && <span className="tag">{t.size}</span>}
+                    {t.size_bytes > 0 && <span className="tag">{fmtBytes(t.size_bytes)}</span>}
+                  </div>
+                  {t.prompt && (
+                    <p style={{ margin: "6px 0 0", fontSize: 12, color: "var(--ink-secondary)", lineHeight: 1.5 }}>
+                      {t.prompt.slice(0, 110)}{t.prompt.length > 110 ? "…" : ""}
+                    </p>
+                  )}
+                </div>
+                <div style={{ display: "flex", gap: 6 }}>
+                  {(t.status === "queued" || t.status === "in_progress") && (
+                    <button type="button" className="btn btn-sm btn-danger" onClick={() => void api.mediaCancelTask(t.id).then(fetchStatus)}>
+                      <IconStop size={11} /> 取消
+                    </button>
+                  )}
+                  {t.status === "completed" && (
+                    <a href={mediaUrl} download={`${t.id}.mp4`} className="btn btn-sm btn-primary" style={{ textDecoration: "none" }}>
+                      <IconDownload size={12} /> 下载 MP4
+                    </a>
+                  )}
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    title="复制该成片 API 链接"
+                    onClick={() => void copyText(t.id, `${publicApiUrl.replace(/\/v1$/, "")}${t.content_url}`)}
+                  >
+                    {copiedId === t.id ? <IconCheck size={12} /> : <IconCopy size={12} />}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    title="删除记录"
+                    onClick={() => void api.mediaDeleteTask(t.id).then(fetchStatus)}
+                  >
+                    <IconTrash size={12} />
+                  </button>
+                </div>
+              </div>
+
+              {(t.status === "queued" || t.status === "in_progress") && (
+                <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
+                  <div style={{ fontSize: 11.5, color: "var(--ink-secondary)" }}>{t.stage || "处理中…"}</div>
+                  <div className="progress-track">
+                    <div className="progress-fill" style={{ width: `${Math.max(4, t.progress)}%` }} />
+                  </div>
+                </div>
+              )}
+
+              {t.error && (
+                <div style={{ fontSize: 12, color: "var(--danger)", lineHeight: 1.5 }}>
+                  <IconAlertTriangle size={12} /> {t.error}
+                </div>
+              )}
+
+              {t.status === "completed" && (
+                <video
+                  src={mediaUrl}
+                  controls
+                  playsInline
+                  style={{
+                    width: "100%",
+                    maxHeight: 340,
+                    borderRadius: 10,
+                    background: "#121210",
+                    border: "1px solid var(--line)",
+                  }}
+                />
+              )}
+            </div>
+          );
+        })}
+      </div>
+    );
+  };
+
+  return (
+    <div ref={rootRef} className="page-scroll scroll-area" style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+      {/* Header */}
+      <div className="page-header">
+        <div>
+          <p className="page-eyebrow">COSMIC MULTIMODAL STUDIO</p>
+          <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+            <h1 className="page-title">多模态工坊</h1>
+            <span className="tag cyan">本地部署 · 自动导出标准 API</span>
+            {status && (
+              <span className={`tag ${status.ffmpeg_ready ? "ok" : ""}`}>
+                {status.ffmpeg_ready ? "音视频编码器就绪" : "首次初始化将自动内置 FFmpeg"}
+              </span>
+            )}
+          </div>
+          <p className="page-sub">
+            一站式本地部署口播数字人、视频生成与语音合成克隆，全部同步导出 OpenAI / CosmicAPI 兼容接口
+          </p>
+        </div>
+
+        <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+          {onNavigateDeveloper && (
+            <button type="button" className="btn" onClick={onNavigateDeveloper}>
+              查看多模态 API 网关
+            </button>
+          )}
+          <button type="button" className="btn" onClick={fetchStatus} title="刷新状态">
+            <IconRefresh size={14} />
+          </button>
+        </div>
+      </div>
+
+      {/* Segmented Workspace Tabs */}
+      <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+        {(
+          [
+            { id: "avatar", label: "口播数字人", icon: IconAvatar },
+            { id: "video", label: "视频生成", icon: IconVideo },
+            { id: "speech", label: "语音与克隆", icon: IconMic },
+            { id: "engines", label: "引擎与模型部署", icon: IconBolt },
+          ] as { id: StudioTab; label: string; icon: React.FC<{ size?: number }> }[]
+        ).map((t) => {
+          const Icon = t.icon;
+          const active = subTab === t.id;
+          return (
+            <button
+              key={t.id}
+              type="button"
+              className={`btn ${active ? "btn-primary" : ""}`}
+              onClick={() => setSubTab(t.id)}
+            >
+              <Icon size={14} />
+              {t.label}
+            </button>
+          );
+        })}
+      </div>
+
+      {toast && (
+        <div className={`tag ${toast.ok ? "ok" : "danger"}`} style={{ alignSelf: "flex-start" }}>
+          {toast.ok ? <IconCheck size={13} /> : <IconAlertTriangle size={13} />}
+          {toast.msg}
+        </div>
+      )}
+
+      {/* ==================== TAB 1: KOUBO DIGITAL HUMAN ==================== */}
+      {subTab === "avatar" && (
+        <div className="grid-2" style={{ alignItems: "start" }}>
+          <section className="glass-card ms-card" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+              <span style={{ fontWeight: 600, fontSize: 14.5, display: "inline-flex", alignItems: "center", gap: 7 }}>
+                <IconAvatar size={15} />
+                1. 数字人主播与口播配置
+              </span>
+              <span className="tag ok">API: /v1/digital-human/generations</span>
+            </div>
+
+            {/* Avatar Selector + Upload */}
+            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+              <div style={{ fontSize: 12, fontWeight: 600, color: "var(--ink-secondary)" }}>选择或上传数字人形象（正面照片或底片视频）</div>
+              {(status?.avatars || []).length > 0 && (
+                <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(112px, 1fr))", gap: 8 }}>
+                  {(status?.avatars || []).map((av) => {
+                    const selected = dhAvatarId === av.id;
+                    const previewUrl = `${apiBase}/api/media/avatars/${av.id}/preview`;
+                    return (
+                      <div
+                        key={av.id}
+                        onClick={() => setDhAvatarId(av.id)}
+                        style={{
+                          cursor: "pointer",
+                          borderRadius: 10,
+                          padding: 6,
+                          border: selected ? "2px solid var(--accent)" : "1px solid var(--line)",
+                          background: selected ? "var(--accent-soft)" : "var(--surface-subtle)",
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: 5,
+                          position: "relative",
+                        }}
+                      >
+                        {av.media_kind === "video" ? (
+                          <video src={previewUrl} muted style={{ width: "100%", height: 78, objectFit: "cover", borderRadius: 7 }} />
+                        ) : (
+                          <img src={previewUrl} alt={av.name} style={{ width: "100%", height: 78, objectFit: "cover", borderRadius: 7 }} />
+                        )}
+                        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 4 }}>
+                          <span style={{ fontSize: 11.5, fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                            {av.name}
+                          </span>
+                          <button
+                            type="button"
+                            className="icon-btn"
+                            style={{ width: 20, height: 20 }}
+                            title="删除形象"
+                            onClick={(ev) => {
+                              ev.stopPropagation();
+                              void api.mediaDeleteAvatar(av.id).then(fetchStatus);
+                            }}
+                          >
+                            <IconTrash size={11} />
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+              <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                <input
+                  type="text"
+                  className="input"
+                  style={{ flex: 1, minWidth: 140 }}
+                  placeholder="新主播名称（如：白背心主播 / Mark 本人）"
+                  value={newAvatarName}
+                  onChange={(e) => setNewAvatarName(e.target.value)}
+                />
+                <label className="btn" style={{ cursor: "pointer" }}>
+                  <IconPlus size={13} /> 上传人像照 / MP4底片
+                  <input type="file" accept="image/*,video/mp4,video/quicktime" style={{ display: "none" }} onChange={handleUploadAvatar} />
+                </label>
+              </div>
+            </div>
+
+            {/* Engine Selection */}
+            <label style={{ display: "flex", flexDirection: "column", gap: 5, fontSize: 12, fontWeight: 600, color: "var(--ink-secondary)" }}>
+              口播驱动引擎
+              <select className="select" value={dhModel} onChange={(e) => setDhModel(e.target.value)}>
+                {avatarModels.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.name} {m.downloaded ? "（已就绪）" : "（需先在引擎页下载）"}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            {/* Input Mode Toggle */}
+            <div style={{ display: "flex", gap: 8 }}>
+              <button
+                type="button"
+                className={`btn btn-sm ${dhInputMode === "text" ? "btn-primary" : ""}`}
+                onClick={() => setDhInputMode("text")}
+              >
+                文本直出（自动配音+口播）
+              </button>
+              <button
+                type="button"
+                className={`btn btn-sm ${dhInputMode === "audio" ? "btn-primary" : ""}`}
+                onClick={() => setDhInputMode("audio")}
+              >
+                上传真实录音驱动
+              </button>
+            </div>
+
+            {dhInputMode === "text" ? (
+              <>
+                <textarea
+                  className="input"
+                  rows={4}
+                  placeholder="输入数字人要讲的口播台词…"
+                  value={dhText}
+                  onChange={(e) => setDhText(e.target.value)}
+                  style={{ resize: "vertical", lineHeight: 1.6 }}
+                />
+                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+                  <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11.5, color: "var(--ink-secondary)" }}>
+                    播报音色（支持克隆音）
+                    <select className="select" value={dhVoice} onChange={(e) => setDhVoice(e.target.value)}>
+                      {(status?.voices || []).map((v) => (
+                        <option key={v.id} value={v.id}>
+                          {v.kind === "cloned" ? "★ " : ""}{v.name}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11.5, color: "var(--ink-secondary)" }}>
+                    底层配音模型
+                    <select className="select" value={dhTtsModel} onChange={(e) => setDhTtsModel(e.target.value)}>
+                      {speechModels.map((m) => (
+                        <option key={m.id} value={m.id}>{m.name}</option>
+                      ))}
+                    </select>
+                  </label>
+                </div>
+              </>
+            ) : (
+              <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                <label className="btn" style={{ cursor: "pointer" }}>
+                  <IconMic size={13} /> 选择驱动音频 (.wav / .mp3)
+                  <input type="file" accept="audio/*" style={{ display: "none" }} onChange={handleUploadDhAudio} />
+                </label>
+                <span style={{ fontSize: 12, color: "var(--ink-secondary)" }}>{dhAudioName || "尚未选择音频"}</span>
+              </div>
+            )}
+
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 10 }}>
+              <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11.5, color: "var(--ink-secondary)" }}>
+                画面比例
+                <select className="select" value={dhAspect} onChange={(e) => setDhAspect(e.target.value as "9:16" | "16:9" | "1:1")}>
+                  <option value="9:16">9:16 竖屏口播</option>
+                  <option value="16:9">16:9 横屏解说</option>
+                  <option value="1:1">1:1 方形</option>
+                </select>
+              </label>
+              <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11.5, color: "var(--ink-secondary)" }}>
+                清晰度
+                <select className="select" value={dhResolution} onChange={(e) => setDhResolution(e.target.value as "480p" | "720p" | "1080p")}>
+                  <option value="720p">720p 高清</option>
+                  <option value="1080p">1080p 超清</option>
+                  <option value="480p">480p 极速</option>
+                </select>
+              </label>
+              <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11.5, color: "var(--ink-secondary)" }}>
+                角标（选填）
+                <input className="input" value={dhBadge} onChange={(e) => setDhBadge(e.target.value)} placeholder="AI 数字人口播" />
+              </label>
+            </div>
+
+            <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12.5, cursor: "pointer" }}>
+              <input type="checkbox" checked={dhSubtitle} onChange={(e) => setDhSubtitle(e.target.checked)} style={{ accentColor: "var(--accent)" }} />
+              <span>自动压制口播中文字幕与实时语音声浪条</span>
+            </label>
+
+            <button type="button" className="btn btn-primary" disabled={busy} onClick={handleSubmitDigitalHuman}>
+              <IconPlay size={14} />
+              一键生成口播数字人视频
+            </button>
+          </section>
+
+          <section className="glass-card ms-card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+              <span style={{ fontWeight: 600, fontSize: 14.5 }}>2. 口播成片与 API 导出</span>
+              <span className="tag">{dhTasks.length} 条记录</span>
+            </div>
+            {renderTaskList(dhTasks, "上传主播照片并点击左侧「一键生成口播数字人视频」，成片将在此实时预览并开放 /v1/digital-human API 拉取。")}
+          </section>
+        </div>
+      )}
+
+      {/* ==================== TAB 2: VIDEO GENERATION ==================== */}
+      {subTab === "video" && (
+        <div className="grid-2" style={{ alignItems: "start" }}>
+          <section className="glass-card ms-card" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+              <span style={{ fontWeight: 600, fontSize: 14.5, display: "inline-flex", alignItems: "center", gap: 7 }}>
+                <IconVideo size={15} />
+                1. 视频生成参数
+              </span>
+              <span className="tag ok">API: /v1/videos</span>
+            </div>
+
+            <div style={{ display: "flex", gap: 8 }}>
+              <button type="button" className={`btn btn-sm ${vidMode === "t2v" ? "btn-primary" : ""}`} onClick={() => setVidMode("t2v")}>
+                文生视频 (T2V)
+              </button>
+              <button type="button" className={`btn btn-sm ${vidMode === "i2v" ? "btn-primary" : ""}`} onClick={() => setVidMode("i2v")}>
+                图生视频 (I2V)
+              </button>
+            </div>
+
+            <label style={{ display: "flex", flexDirection: "column", gap: 5, fontSize: 12, fontWeight: 600, color: "var(--ink-secondary)" }}>
+              本地视频模型
+              <select className="select" value={vidModel} onChange={(e) => setVidModel(e.target.value)}>
+                {videoModels.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.name} · {m.fit_note} {m.downloaded ? "✓ 已下载" : "（待下载）"}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            {vidMode === "i2v" && (
+              <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
+                <label className="btn" style={{ cursor: "pointer" }}>
+                  <IconPlus size={13} /> 上传首帧参考图
+                  <input type="file" accept="image/*" style={{ display: "none" }} onChange={handleUploadVideoStartImage} />
+                </label>
+                <span style={{ fontSize: 12, color: "var(--ink-secondary)" }}>{vidImageName || "请选择首帧参考图 (.png / .jpg)"}</span>
+              </div>
+            )}
+
+            <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12, fontWeight: 600, color: "var(--ink-secondary)" }}>
+              画面提示词 (Prompt)
+              <textarea
+                className="input"
+                rows={4}
+                value={vidPrompt}
+                onChange={(e) => setVidPrompt(e.target.value)}
+                style={{ resize: "vertical", lineHeight: 1.6 }}
+              />
+            </label>
+
+            <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12, color: "var(--ink-secondary)" }}>
+              反向提示词（可选）
+              <input className="input" value={vidNeg} onChange={(e) => setVidNeg(e.target.value)} />
+            </label>
+
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 10 }}>
+              <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11.5, color: "var(--ink-secondary)" }}>
+                分辨率
+                <select className="select" value={vidSize} onChange={(e) => setVidSize(e.target.value)}>
+                  <option value="832x480">832×480 (16:9 轻量)</option>
+                  <option value="480x832">480×832 (9:16 竖屏)</option>
+                  <option value="1280x704">1280×704 (720p)</option>
+                  <option value="1280x720">1280×720 (HD)</option>
+                  <option value="768x512">768×512 (LTX 极速)</option>
+                </select>
+              </label>
+              <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11.5, color: "var(--ink-secondary)" }}>
+                时长（秒）
+                <input type="number" className="input" min={1} max={10} value={vidSeconds} onChange={(e) => setVidSeconds(Number(e.target.value))} />
+              </label>
+              <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11.5, color: "var(--ink-secondary)" }}>
+                采样步数
+                <input type="number" className="input" min={4} max={60} value={vidSteps} onChange={(e) => setVidSteps(Number(e.target.value))} />
+              </label>
+            </div>
+
+            <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12.5, cursor: "pointer" }}>
+              <input type="checkbox" checked={vidAutoEject} onChange={(e) => setVidAutoEject(e.target.checked)} style={{ accentColor: "var(--accent)" }} />
+              <span>生成前自动卸载文本大模型以腾出完整{edition === "macos" ? "统一内存" : "显存"}</span>
+            </label>
+
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+              <button type="button" className="btn btn-primary" style={{ flex: 1 }} disabled={busy} onClick={handleSubmitVideo}>
+                <IconSparkle size={14} />
+                提交本地视频生成任务
+              </button>
+              <button type="button" className="btn" onClick={() => setSubTab("engines")}>
+                管理视频引擎与模型
+              </button>
+            </div>
+          </section>
+
+          <section className="glass-card ms-card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+              <span style={{ fontWeight: 600, fontSize: 14.5 }}>2. 视频生成队列与成片</span>
+              <span className="tag">{videoTasks.length} 条记录</span>
+            </div>
+            {renderTaskList(videoTasks, "尚未提交视频生成任务。安装「Cosmic 视频生成引擎」并下载 Wan2.1 / Wan2.2 / LTX 权重后，即可本地渲染 MP4 并通过 /v1/videos 导出 API。")}
+          </section>
+        </div>
+      )}
+
+      {/* ==================== TAB 3: SPEECH TTS / CLONE / ASR ==================== */}
+      {subTab === "speech" && (
+        <div className="grid-2" style={{ alignItems: "start" }}>
+          <section className="glass-card ms-card" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+              <span style={{ fontWeight: 600, fontSize: 14.5, display: "inline-flex", alignItems: "center", gap: 7 }}>
+                <IconMic size={15} />
+                文字转语音与声音克隆 (TTS)
+              </span>
+              <span className="tag ok">API: /v1/audio/speech</span>
+            </div>
+
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+              <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12, color: "var(--ink-secondary)" }}>
+                语音模型
+                <select className="select" value={ttsModel} onChange={(e) => setTtsModel(e.target.value)}>
+                  {speechModels.map((m) => (
+                    <option key={m.id} value={m.id}>{m.name}</option>
+                  ))}
+                </select>
+              </label>
+              <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12, color: "var(--ink-secondary)" }}>
+                音色选择
+                <select className="select" value={ttsVoice} onChange={(e) => setTtsVoice(e.target.value)}>
+                  {(status?.voices || []).map((v) => (
+                    <option key={v.id} value={v.id}>
+                      {v.kind === "cloned" ? "★ " : ""}{v.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
+
+            <textarea
+              className="input"
+              rows={5}
+              value={ttsText}
+              onChange={(e) => setTtsText(e.target.value)}
+              placeholder="输入任意中英文文案，本地即时合成自然语音…"
+              style={{ resize: "vertical", lineHeight: 1.65 }}
+            />
+
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+              <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12, color: "var(--ink-secondary)" }}>
+                语速：{ttsSpeed.toFixed(2)}×
+                <input
+                  type="range"
+                  min={0.6}
+                  max={1.6}
+                  step={0.05}
+                  value={ttsSpeed}
+                  onChange={(e) => setTtsSpeed(Number(e.target.value))}
+                />
+              </label>
+              <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12, color: "var(--ink-secondary)" }}>
+                输出格式
+                <select className="select" value={ttsFormat} onChange={(e) => setTtsFormat(e.target.value as "wav" | "mp3")}>
+                  <option value="wav">WAV 无损音质</option>
+                  <option value="mp3">MP3 轻量流媒体</option>
+                </select>
+              </label>
+            </div>
+
+            <button type="button" className="btn btn-primary" disabled={busy} onClick={handleSynthesize}>
+              <IconPlay size={14} />
+              {busy ? "正在本地合成语音…" : "立即合成并试听"}
+            </button>
+
+            {ttsResult && (
+              <div
+                style={{
+                  padding: 12,
+                  borderRadius: 11,
+                  background: "var(--ok-soft)",
+                  border: "1px solid rgba(63, 115, 84, 0.25)",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 8,
+                }}
+              >
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 12 }}>
+                  <span style={{ color: "var(--ok)", fontWeight: 600 }}>合成就绪 · 时长 {ttsResult.duration}s</span>
+                  <a href={ttsResult.blobUrl} download={`cosmic-speech.${ttsFormat}`} className="btn btn-sm" style={{ textDecoration: "none" }}>
+                    <IconDownload size={12} /> 下载音频
+                  </a>
+                </div>
+                <audio src={ttsResult.blobUrl} controls style={{ width: "100%" }} />
+              </div>
+            )}
+          </section>
+
+          <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+            {/* Custom Voice Clone Library */}
+            <section className="glass-card ms-card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                <span style={{ fontWeight: 600, fontSize: 14.5 }}>3 秒零样本克隆音色库</span>
+                <span className="tag cyan">TTS 与口播通用</span>
+              </div>
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
+                <input className="input" placeholder="音色名称（如：Mark 个人原声）" value={voiceName} onChange={(e) => setVoiceName(e.target.value)} />
+                <input className="input" placeholder="参考音频对应台词（可选，提纯克隆度）" value={voiceRefText} onChange={(e) => setVoiceRefText(e.target.value)} />
+              </div>
+              <label className="btn" style={{ cursor: "pointer", alignSelf: "flex-start" }}>
+                <IconPlus size={13} /> 上传 3–15 秒清晰参考人声 (.wav / .mp3)
+                <input type="file" accept="audio/*" style={{ display: "none" }} onChange={handleUploadVoice} />
+              </label>
+
+              {(status?.voices || []).filter((v) => v.kind === "cloned").length > 0 && (
+                <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                  {(status?.voices || []).filter((v) => v.kind === "cloned").map((v) => (
+                    <div
+                      key={v.id}
+                      style={{
+                        display: "flex",
+                        justifyContent: "space-between",
+                        alignItems: "center",
+                        padding: "8px 10px",
+                        borderRadius: 9,
+                        background: "var(--surface-subtle)",
+                        border: "1px solid var(--line)",
+                        fontSize: 12.5,
+                      }}
+                    >
+                      <span>
+                        <strong>{v.name}</strong> <span style={{ color: "var(--ink-muted)", fontFamily: "var(--font-mono)", fontSize: 11 }}>({v.id})</span>
+                      </span>
+                      <button type="button" className="btn btn-sm" onClick={() => void api.mediaDeleteVoice(v.id).then(fetchStatus)}>
+                        <IconTrash size={12} />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+
+            {/* ASR Speech-to-Text */}
+            <section className="glass-card ms-card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                <span style={{ fontWeight: 600, fontSize: 14.5 }}>语音识别转文字 / SRT 字幕 (ASR)</span>
+                <span className="tag ok">API: /v1/audio/transcriptions</span>
+              </div>
+              <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+                <select className="select" style={{ width: 120 }} value={asrLang} onChange={(e) => setAsrLang(e.target.value)}>
+                  <option value="zh">中文</option>
+                  <option value="en">English</option>
+                  <option value="">自动识别</option>
+                </select>
+                <select className="select" style={{ width: 130 }} value={asrFormat} onChange={(e) => setAsrFormat(e.target.value as "json" | "srt")}>
+                  <option value="json">纯文本 JSON</option>
+                  <option value="srt">SRT 时间轴字幕</option>
+                </select>
+                <label className="btn btn-primary" style={{ cursor: "pointer" }}>
+                  <IconMic size={13} /> 上传音频开始转写
+                  <input type="file" accept="audio/*,video/*" style={{ display: "none" }} onChange={handleUploadAsr} />
+                </label>
+              </div>
+              {asrResult && (
+                <pre className="code-block scroll-area" style={{ maxHeight: 180, fontSize: 12, whiteSpace: "pre-wrap" }}>
+                  {asrResult}
+                </pre>
+              )}
+            </section>
+          </div>
+        </div>
+      )}
+
+      {/* ==================== TAB 4: ENGINES & MODEL DEPLOYMENT ==================== */}
+      {subTab === "engines" && (
+        <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
+          {/* 3 Isolated Multimodal Engines */}
+          <div className="grid-3">
+            {(status?.engines || []).map((eng) => (
+              <article key={eng.id} className="glass-card ms-card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 8 }}>
+                  <div>
+                    <div style={{ fontWeight: 600, fontSize: 15, color: "var(--ink)" }}>{eng.name}</div>
+                    <p style={{ margin: "4px 0 0", fontSize: 12, color: "var(--ink-secondary)", lineHeight: 1.5 }}>{eng.subtitle}</p>
+                  </div>
+                  <span className={`tag ${eng.installed ? "ok" : eng.installing ? "cyan" : ""}`}>
+                    {eng.installed ? "已就绪" : eng.installing ? `${eng.progress}%` : "待安装"}
+                  </span>
+                </div>
+
+                <div style={{ display: "flex", gap: 5, flexWrap: "wrap" }}>
+                  {eng.api_endpoints.slice(0, 3).map((ep) => (
+                    <span key={ep} className="tag" style={{ fontFamily: "var(--font-mono)", fontSize: 10.5 }}>
+                      {ep}
+                    </span>
+                  ))}
+                </div>
+
+                {eng.installing && (
+                  <div className="progress-track">
+                    <div className="progress-fill" style={{ width: `${Math.max(6, eng.progress)}%` }} />
+                  </div>
+                )}
+
+                {eng.error && <div style={{ fontSize: 11.5, color: "var(--danger)" }}>{eng.error}</div>}
+
+                <div style={{ marginTop: "auto", paddingTop: 4 }}>
+                  <button
+                    type="button"
+                    className={`btn btn-sm ${eng.installed ? "" : "btn-primary"}`}
+                    style={{ width: "100%" }}
+                    disabled={busy || eng.installing}
+                    onClick={() => handleInstallEngine(eng.id)}
+                  >
+                    <IconDownload size={13} />
+                    {eng.installing ? `正在初始化 ${eng.progress}%…` : eng.installed ? "重新校验 / 修复环境" : "一键初始化独立引擎"}
+                  </button>
+                </div>
+
+                {eng.logs.length > 0 && (
+                  <pre className="code-block scroll-area" style={{ maxHeight: 100, fontSize: 10.5 }}>
+                    {eng.logs.slice(-6).join("\n")}
+                  </pre>
+                )}
+              </article>
+            ))}
+          </div>
+
+          {/* All Multimodal Models Grid */}
+          <section style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+              <span style={{ fontWeight: 600, fontSize: 15, display: "inline-flex", alignItems: "center", gap: 7 }}>
+                <IconFileText size={15} />
+                精选开源多模态模型库（一键下载即自动挂载至 /v1/models）
+              </span>
+            </div>
+
+            <div className="grid-3">
+              {(status?.models || []).map((m) => (
+                <article key={m.id} className="glass-card ms-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 8 }}>
+                    <div style={{ fontWeight: 600, fontSize: 13.5, color: "var(--ink)", lineHeight: 1.4 }}>{m.name}</div>
+                    <span className={`tag ${m.downloaded ? "ok" : m.downloading ? "cyan" : m.fit === "ready" ? "indigo" : ""}`}>
+                      {m.downloaded ? "已就绪" : m.downloading ? "下载中…" : `${m.size_gib} GB`}
+                    </span>
+                  </div>
+                  <p style={{ margin: 0, fontSize: 12, color: "var(--ink-secondary)", lineHeight: 1.55 }}>{m.summary}</p>
+                  <div style={{ display: "flex", gap: 5, flexWrap: "wrap" }}>
+                    <span className={`tag ${m.fit === "ready" ? "ok" : m.fit === "tight" ? "cyan" : ""}`}>{m.fit_note}</span>
+                    {m.tags.map((tg) => (
+                      <span key={tg} className="tag">{tg}</span>
+                    ))}
+                  </div>
+                  {m.download_error && <div style={{ fontSize: 11.5, color: "var(--danger)" }}>{m.download_error}</div>}
+                  <div style={{ marginTop: "auto", paddingTop: 4 }}>
+                    {m.builtin || m.downloaded ? (
+                      <div className="tag ok" style={{ width: "100%", justifyContent: "center", padding: "6px 0" }}>
+                        <IconCheck size={12} /> {m.builtin ? "内置开箱即用" : "权重已就绪 · API 可调用"}
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-primary"
+                        style={{ width: "100%" }}
+                        disabled={busy || m.downloading}
+                        onClick={() => handleDownloadModel(m.id)}
+                      >
+                        <IconDownload size={12} />
+                        {m.downloading ? "后台拉取权重中…" : `一键下载模型 (${m.size_gib} GB)`}
+                      </button>
+                    )}
+                  </div>
+                </article>
+              ))}
+            </div>
+          </section>
+        </div>
+      )}
+    </div>
+  );
+};

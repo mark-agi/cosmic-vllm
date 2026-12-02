@@ -378,6 +378,126 @@ export const api = {
       "/api/finetune/apple/fuse",
       { method: "POST", body: JSON.stringify({ output_name }) },
     ),
+  // Multimodal Studio (Speech · Video · Digital Human)
+  mediaStatus: (edition?: AppEdition) =>
+    req<import("../types").MediaStudioStatus>(edition ? `/api/media/status?edition=${edition}` : "/api/media/status"),
+  mediaInstallEngine: (engine_id: string, edition?: AppEdition) =>
+    req<{ ok: boolean; already_running?: boolean; status: import("../types").MediaStudioStatus }>(
+      `/api/media/engines/${encodeURIComponent(engine_id)}/install${edition ? `?edition=${edition}` : ""}`,
+      { method: "POST" },
+    ),
+  mediaDownloadModel: (model_id: string, edition?: AppEdition) =>
+    req<{ ok: boolean; already_running?: boolean; status: import("../types").MediaStudioStatus }>(
+      `/api/media/models/${encodeURIComponent(model_id)}/download${edition ? `?edition=${edition}` : ""}`,
+      { method: "POST" },
+    ),
+  mediaAddVoice: (payload: { name: string; data_url: string; filename: string; ref_text?: string; lang?: string }) =>
+    req<{ ok: boolean; voice: import("../types").MediaVoiceItem; voices: import("../types").MediaVoiceItem[] }>(
+      "/api/media/voices",
+      { method: "POST", body: JSON.stringify(payload) },
+    ),
+  mediaDeleteVoice: (voice_id: string) =>
+    req<{ ok: boolean; voices: import("../types").MediaVoiceItem[] }>(
+      `/api/media/voices/${encodeURIComponent(voice_id)}`,
+      { method: "DELETE" },
+    ),
+  mediaAddAvatar: (payload: { name: string; data_url: string; filename: string; default_voice?: string }) =>
+    req<{ ok: boolean; avatar: import("../types").MediaAvatarItem; avatars: import("../types").MediaAvatarItem[] }>(
+      "/api/media/avatars",
+      { method: "POST", body: JSON.stringify(payload) },
+    ),
+  mediaDeleteAvatar: (avatar_id: string) =>
+    req<{ ok: boolean; avatars: import("../types").MediaAvatarItem[] }>(
+      `/api/media/avatars/${encodeURIComponent(avatar_id)}`,
+      { method: "DELETE" },
+    ),
+  mediaCancelTask: (task_id: string) =>
+    req<{ ok: boolean; task: import("../types").MediaTaskItem }>(
+      `/api/media/tasks/${encodeURIComponent(task_id)}/cancel`,
+      { method: "POST" },
+    ),
+  mediaDeleteTask: (task_id: string) =>
+    req<{ ok: boolean }>(`/api/media/tasks/${encodeURIComponent(task_id)}`, { method: "DELETE" }),
+  mediaSynthesizeSpeech: async (payload: {
+    input: string;
+    model?: string;
+    voice?: string;
+    response_format?: "wav" | "mp3";
+    speed?: number;
+    ref_audio_base64?: string;
+    ref_text?: string;
+  }): Promise<{ blobUrl: string; engine: string; duration: string; mime: string }> => {
+    const res = await fetch(`${getApiBase()}/v1/audio/speech`, {
+      method: "POST",
+      credentials: "include",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) {
+      let msg = `HTTP ${res.status}`;
+      try {
+        const j = await res.json();
+        msg = j.detail || j.error?.message || msg;
+      } catch {
+        /* noop */
+      }
+      throw new Error(msg);
+    }
+    const blob = await res.blob();
+    return {
+      blobUrl: URL.createObjectURL(blob),
+      engine: res.headers.get("x-cosmic-media-engine") || "cosmic-speech",
+      duration: res.headers.get("x-cosmic-audio-duration") || "0",
+      mime: blob.type || "audio/wav",
+    };
+  },
+  mediaTranscribeAudio: (payload: {
+    audio_base64: string;
+    filename: string;
+    model?: string;
+    language?: string;
+    response_format?: "json" | "srt";
+  }) =>
+    req<{ text: string; language?: string; duration?: number; srt?: string; segments?: { start: number; end: number; text: string }[] }>(
+      "/v1/audio/transcriptions",
+      { method: "POST", body: JSON.stringify(payload) },
+    ),
+  mediaCreateVideo: (payload: {
+    prompt: string;
+    model: string;
+    negative_prompt?: string;
+    image_base64?: string;
+    size?: string;
+    seconds?: number;
+    fps?: number;
+    steps?: number;
+    guidance_scale?: number;
+    auto_eject_llm?: boolean;
+  }) =>
+    req<import("../types").MediaTaskItem>("/v1/videos", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  mediaCreateDigitalHuman: (payload: {
+    model: string;
+    avatar_id?: string;
+    avatar_image_base64?: string;
+    avatar_video_base64?: string;
+    text?: string;
+    voice?: string;
+    tts_model?: string;
+    audio_base64?: string;
+    aspect_ratio?: "9:16" | "16:9" | "1:1";
+    resolution?: "480p" | "720p" | "1080p";
+    subtitle?: boolean;
+    fps?: number;
+    title_badge?: string;
+    auto_eject_llm?: boolean;
+  }) =>
+    req<import("../types").MediaTaskItem>("/v1/digital-human/generations", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
 };
 
 export function fmtBytes(bytes: number): string {
