@@ -16,6 +16,7 @@ import {
   IconCopy,
   IconDownload,
   IconFileText,
+  IconImage,
   IconMic,
   IconPlay,
   IconPlus,
@@ -26,13 +27,14 @@ import {
   IconVideo,
 } from "../components/Icons";
 
+export type MediaStudioSubTab = "image" | "video" | "speech" | "avatar" | "engines";
+
 interface Props {
   edition: AppEdition;
   tunnel: TunnelStatus | null;
+  initialSubTab?: MediaStudioSubTab;
   onNavigateDeveloper?: () => void;
 }
-
-type StudioTab = "avatar" | "video" | "speech" | "engines";
 
 function fileToDataUrl(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -43,31 +45,34 @@ function fileToDataUrl(file: File): Promise<string> {
   });
 }
 
-export const MediaStudioView: React.FC<Props> = ({ edition, tunnel, onNavigateDeveloper }) => {
+export const MediaStudioView: React.FC<Props> = ({ edition, tunnel, initialSubTab = "image", onNavigateDeveloper }) => {
   const rootRef = useRef<HTMLDivElement | null>(null);
-  const [subTab, setSubTab] = useState<StudioTab>("avatar");
+  const [subTab, setSubTab] = useState<MediaStudioSubTab>(initialSubTab);
   const [status, setStatus] = useState<MediaStudioStatus | null>(null);
   const [busy, setBusy] = useState(false);
   const [toast, setToast] = useState<{ ok: boolean; msg: string } | null>(null);
   const [copiedId, setCopiedId] = useState("");
 
-  // --- Speech TTS / Clone / ASR state ---
-  const [ttsModel, setTtsModel] = useState("cosmic-speech-kokoro");
-  const [ttsVoice, setTtsVoice] = useState("zh-female-warm");
-  const [ttsSpeed, setTtsSpeed] = useState(1.0);
-  const [ttsFormat, setTtsFormat] = useState<"wav" | "mp3">("wav");
-  const [ttsText, setTtsText] = useState("你好，欢迎使用 Cosmic vLLM 全模态本地工作台，现在你可以在自己电脑上离线生成语音、视频和口播数字人，并一键导出标准 API！");
-  const [ttsResult, setTtsResult] = useState<{ blobUrl: string; engine: string; duration: string; mime: string } | null>(null);
-  const [voiceName, setVoiceName] = useState("");
-  const [voiceRefText, setVoiceRefText] = useState("");
-  const [asrLang, setAsrLang] = useState("zh");
-  const [asrFormat, setAsrFormat] = useState<"json" | "srt">("json");
-  const [asrResult, setAsrResult] = useState("");
+  useEffect(() => {
+    setSubTab(initialSubTab);
+  }, [initialSubTab]);
+
+  // --- Image T2I / I2I state ---
+  const [imgMode, setImgMode] = useState<"t2i" | "i2i">("t2i");
+  const [imgModel, setImgModel] = useState("cosmic-image-flux2-klein-4b");
+  const [imgPrompt, setImgPrompt] = useState("极简暖白工业设计风格的高性能本地 AI 算力工作站，自然柔和窗光，摄影棚级微距产品摄影");
+  const [imgNeg, setImgNeg] = useState("低分辨率，模糊，畸变，水印");
+  const [imgSize, setImgSize] = useState("1024x1024");
+  const [imgSteps, setImgSteps] = useState(8);
+  const [imgGuidance, setImgGuidance] = useState(3.5);
+  const [imgAutoEject, setImgAutoEject] = useState(true);
+  const [imgRefDataUrl, setImgRefDataUrl] = useState("");
+  const [imgRefName, setImgRefName] = useState("");
 
   // --- Video T2V / I2V state ---
   const [vidMode, setVidMode] = useState<"t2v" | "i2v">("t2v");
   const [vidModel, setVidModel] = useState("cosmic-video-wan21-1.3b");
-  const [vidPrompt, setVidPrompt] = useState("赛博朋克雨夜广州珠江新城，霓虹倒影在湿润路面上闪烁，电影级广角慢推镜头，超清画质");
+  const [vidPrompt, setVidPrompt] = useState("赛博朋克雨夜霓虹都市街道，车灯光轨在湿润路面反射，电影级广角缓慢推进镜头");
   const [vidNeg, setVidNeg] = useState("模糊，低画质，变形，文字水印");
   const [vidSize, setVidSize] = useState("832x480");
   const [vidSeconds, setVidSeconds] = useState(3);
@@ -76,19 +81,31 @@ export const MediaStudioView: React.FC<Props> = ({ edition, tunnel, onNavigateDe
   const [vidImageDataUrl, setVidImageDataUrl] = useState("");
   const [vidImageName, setVidImageName] = useState("");
 
-  // --- Digital Human Koubo state ---
-  const [dhModel, setDhModel] = useState("cosmic-avatar-studio");
+  // --- Speech TTS / Clone / ASR state ---
+  const [ttsModel, setTtsModel] = useState("cosmic-speech-kokoro");
+  const [ttsVoice, setTtsVoice] = useState("zh-female-warm");
+  const [ttsSpeed, setTtsSpeed] = useState(1.0);
+  const [ttsFormat, setTtsFormat] = useState<"wav" | "mp3">("wav");
+  const [ttsText, setTtsText] = useState("你好，欢迎使用 Cosmic vLLM 全模态本地工作台，图片、视频、语音与口播数字人全部本地一键部署并导出标准 API！");
+  const [ttsResult, setTtsResult] = useState<{ blobUrl: string; engine: string; duration: string; mime: string } | null>(null);
+  const [voiceName, setVoiceName] = useState("");
+  const [voiceRefText, setVoiceRefText] = useState("");
+  const [asrLang, setAsrLang] = useState("zh");
+  const [asrFormat, setAsrFormat] = useState<"json" | "srt">("json");
+  const [asrResult, setAsrResult] = useState("");
+
+  // --- Real Neural Digital Human state (Zero fake built-in slideshow!) ---
+  const [dhModel, setDhModel] = useState("cosmic-avatar-musetalk");
   const [dhAvatarId, setDhAvatarId] = useState("");
   const [dhInputMode, setDhInputMode] = useState<"text" | "audio">("text");
-  const [dhText, setDhText] = useState("大家好！今天带你实测本地私有化部署的 Cosmic vLLM 多模态引擎，语音、视频和口播数字人全部一台机器跑通！");
+  const [dhText, setDhText] = useState("大家好！今天带你实测本地私有化部署的 Cosmic vLLM 全模态工作台，全系列开源模型一键跑通！");
   const [dhVoice, setDhVoice] = useState("zh-female-warm");
   const [dhTtsModel, setDhTtsModel] = useState("cosmic-speech-kokoro");
   const [dhAudioDataUrl, setDhAudioDataUrl] = useState("");
   const [dhAudioName, setDhAudioName] = useState("");
   const [dhAspect, setDhAspect] = useState<"9:16" | "16:9" | "1:1">("9:16");
   const [dhResolution, setDhResolution] = useState<"480p" | "720p" | "1080p">("720p");
-  const [dhSubtitle, setDhSubtitle] = useState(true);
-  const [dhBadge, setDhBadge] = useState("AI 数字人口播");
+  const [dhAutoEject, setDhAutoEject] = useState(true);
   const [newAvatarName, setNewAvatarName] = useState("");
 
   const notify = (msg: string, ok = true) => {
@@ -129,7 +146,7 @@ export const MediaStudioView: React.FC<Props> = ({ edition, tunnel, onNavigateDe
         gsap.from(".ms-card", {
           y: 8,
           opacity: 0,
-          duration: 0.25,
+          duration: 0.24,
           stagger: 0.035,
           ease: "power2.out",
           clearProps: "transform,opacity",
@@ -153,20 +170,20 @@ export const MediaStudioView: React.FC<Props> = ({ edition, tunnel, onNavigateDe
     }
   };
 
-  const speechModels = useMemo(() => (status?.models || []).filter((m) => m.engine_id === "speech" && m.capability === "tts"), [status]);
+  const imageModels = useMemo(() => (status?.models || []).filter((m) => m.engine_id === "image"), [status]);
   const videoModels = useMemo(() => (status?.models || []).filter((m) => m.engine_id === "video"), [status]);
+  const speechModels = useMemo(() => (status?.models || []).filter((m) => m.engine_id === "speech" && m.capability === "tts"), [status]);
   const avatarModels = useMemo(() => (status?.models || []).filter((m) => m.engine_id === "digital_human"), [status]);
+  const imageTasks = useMemo(() => (status?.tasks || []).filter((t) => t.kind === "image"), [status]);
   const videoTasks = useMemo(() => (status?.tasks || []).filter((t) => t.kind === "video"), [status]);
   const dhTasks = useMemo(() => (status?.tasks || []).filter((t) => t.kind === "digital_human"), [status]);
-
-  // --- Handlers ---
 
   const handleInstallEngine = async (engineId: string) => {
     setBusy(true);
     try {
       const res = await api.mediaInstallEngine(engineId, edition);
       setStatus(res.status);
-      notify("已启动独立隔离环境初始化，日志实时更新中");
+      notify("已启动独立隔离运行环境初始化");
     } catch (e) {
       notify(e instanceof Error ? e.message : String(e), false);
     } finally {
@@ -179,9 +196,75 @@ export const MediaStudioView: React.FC<Props> = ({ edition, tunnel, onNavigateDe
     try {
       const res = await api.mediaDownloadModel(modelId, edition);
       setStatus(res.status);
-      notify("已开始后台拉取多模态模型权重");
+      notify("已开始后台拉取模型权重，完成后自动入库并注册 /v1/models");
     } catch (e) {
       notify(e instanceof Error ? e.message : String(e), false);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDeleteModel = async (modelId: string, name: string) => {
+    if (!window.confirm(`确定删除本地权重「${name}」吗？`)) return;
+    setBusy(true);
+    try {
+      const res = await api.mediaDeleteModel(modelId, edition);
+      setStatus(res.status);
+      notify("已清理本地模型权重");
+    } catch (e) {
+      notify(e instanceof Error ? e.message : String(e), false);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSubmitImage = async () => {
+    if (!imgPrompt.trim()) {
+      notify("请输入图片提示词", false);
+      return;
+    }
+    setBusy(true);
+    try {
+      await api.mediaCreateImage({
+        prompt: imgPrompt.trim(),
+        model: imgModel,
+        negative_prompt: imgNeg.trim(),
+        image_base64: imgMode === "i2i" ? imgRefDataUrl : "",
+        size: imgSize,
+        steps: imgSteps,
+        guidance_scale: imgGuidance,
+        auto_eject_llm: imgAutoEject,
+      });
+      fetchStatus();
+      notify("图像生成任务已入队，完成后自动展示并开放 /v1/images API");
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), false);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSubmitVideo = async () => {
+    if (!vidPrompt.trim()) {
+      notify("请输入视频提示词", false);
+      return;
+    }
+    setBusy(true);
+    try {
+      await api.mediaCreateVideo({
+        prompt: vidPrompt.trim(),
+        model: vidModel,
+        negative_prompt: vidNeg.trim(),
+        image_base64: vidMode === "i2v" ? vidImageDataUrl : "",
+        size: vidSize,
+        seconds: vidSeconds,
+        steps: vidSteps,
+        auto_eject_llm: vidAutoEject,
+      });
+      fetchStatus();
+      notify("视频生成任务已入队，实时进度刷新中");
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), false);
     } finally {
       setBusy(false);
     }
@@ -259,46 +342,6 @@ export const MediaStudioView: React.FC<Props> = ({ edition, tunnel, onNavigateDe
     }
   };
 
-  const handleUploadVideoStartImage = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const f = e.target.files?.[0];
-    e.target.value = "";
-    if (!f) return;
-    try {
-      const dataUrl = await fileToDataUrl(f);
-      setVidImageDataUrl(dataUrl);
-      setVidImageName(f.name);
-      setVidMode("i2v");
-    } catch (err) {
-      notify(err instanceof Error ? err.message : String(err), false);
-    }
-  };
-
-  const handleSubmitVideo = async () => {
-    if (!vidPrompt.trim()) {
-      notify("请输入视频提示词", false);
-      return;
-    }
-    setBusy(true);
-    try {
-      await api.mediaCreateVideo({
-        prompt: vidPrompt.trim(),
-        model: vidModel,
-        negative_prompt: vidNeg.trim(),
-        image_base64: vidMode === "i2v" ? vidImageDataUrl : "",
-        size: vidSize,
-        seconds: vidSeconds,
-        steps: vidSteps,
-        auto_eject_llm: vidAutoEject,
-      });
-      fetchStatus();
-      notify("视频生成任务已入队，实时进度刷新中");
-    } catch (err) {
-      notify(err instanceof Error ? err.message : String(err), false);
-    } finally {
-      setBusy(false);
-    }
-  };
-
   const handleUploadAvatar = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const f = e.target.files?.[0];
     e.target.value = "";
@@ -315,7 +358,7 @@ export const MediaStudioView: React.FC<Props> = ({ edition, tunnel, onNavigateDe
       setNewAvatarName("");
       setDhAvatarId(res.avatar.id);
       fetchStatus();
-      notify(`已添加数字人形象「${res.avatar.name}」`);
+      notify(`已保存主播形象「${res.avatar.name}」`);
     } catch (err) {
       notify(err instanceof Error ? err.message : String(err), false);
     } finally {
@@ -323,23 +366,9 @@ export const MediaStudioView: React.FC<Props> = ({ edition, tunnel, onNavigateDe
     }
   };
 
-  const handleUploadDhAudio = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const f = e.target.files?.[0];
-    e.target.value = "";
-    if (!f) return;
-    try {
-      const dataUrl = await fileToDataUrl(f);
-      setDhAudioDataUrl(dataUrl);
-      setDhAudioName(f.name);
-      setDhInputMode("audio");
-    } catch (err) {
-      notify(err instanceof Error ? err.message : String(err), false);
-    }
-  };
-
   const handleSubmitDigitalHuman = async () => {
     if (!dhAvatarId) {
-      notify("请先上传或选择一个数字人形象（照片或底片视频）", false);
+      notify("请先上传或选择一个数字人主播形象", false);
       return;
     }
     if (dhInputMode === "text" && !dhText.trim()) {
@@ -361,12 +390,10 @@ export const MediaStudioView: React.FC<Props> = ({ edition, tunnel, onNavigateDe
         audio_base64: dhInputMode === "audio" ? dhAudioDataUrl : "",
         aspect_ratio: dhAspect,
         resolution: dhResolution,
-        subtitle: dhSubtitle,
-        title_badge: dhBadge.trim(),
-        auto_eject_llm: dhModel !== "cosmic-avatar-studio",
+        auto_eject_llm: dhAutoEject,
       });
       fetchStatus();
-      notify("口播数字人任务已启动，完成后可直接预览和通过 API 拉取 MP4");
+      notify("神经口播数字人任务已提交，完成后可直接预览和通过 API 下载 MP4");
     } catch (err) {
       notify(err instanceof Error ? err.message : String(err), false);
     } finally {
@@ -395,6 +422,8 @@ export const MediaStudioView: React.FC<Props> = ({ edition, tunnel, onNavigateDe
       <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
         {items.map((t) => {
           const mediaUrl = `${apiBase}${t.content_url}`;
+          const isImg = t.kind === "image";
+          const ext = isImg ? "png" : "mp4";
           return (
             <div
               key={t.id}
@@ -412,7 +441,7 @@ export const MediaStudioView: React.FC<Props> = ({ edition, tunnel, onNavigateDe
                 <div style={{ minWidth: 0, flex: 1 }}>
                   <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap" }}>
                     <span className={`tag ${t.status === "completed" ? "ok" : t.status === "failed" ? "danger" : "cyan"}`}>
-                      {t.status === "completed" ? "已出片" : t.status === "failed" ? "失败" : `${t.progress}%`}
+                      {t.status === "completed" ? (isImg ? "已出图" : "已出片") : t.status === "failed" ? "失败" : `${t.progress}%`}
                     </span>
                     <span style={{ fontWeight: 600, fontSize: 13, color: "var(--ink)" }}>{t.model_name}</span>
                     {t.size && <span className="tag">{t.size}</span>}
@@ -420,7 +449,7 @@ export const MediaStudioView: React.FC<Props> = ({ edition, tunnel, onNavigateDe
                   </div>
                   {t.prompt && (
                     <p style={{ margin: "6px 0 0", fontSize: 12, color: "var(--ink-secondary)", lineHeight: 1.5 }}>
-                      {t.prompt.slice(0, 110)}{t.prompt.length > 110 ? "…" : ""}
+                      {t.prompt.slice(0, 120)}{t.prompt.length > 120 ? "…" : ""}
                     </p>
                   )}
                 </div>
@@ -431,24 +460,19 @@ export const MediaStudioView: React.FC<Props> = ({ edition, tunnel, onNavigateDe
                     </button>
                   )}
                   {t.status === "completed" && (
-                    <a href={mediaUrl} download={`${t.id}.mp4`} className="btn btn-sm btn-primary" style={{ textDecoration: "none" }}>
-                      <IconDownload size={12} /> 下载 MP4
+                    <a href={mediaUrl} download={`${t.id}.${ext}`} className="btn btn-sm btn-primary" style={{ textDecoration: "none" }}>
+                      <IconDownload size={12} /> 下载 {ext.toUpperCase()}
                     </a>
                   )}
                   <button
                     type="button"
                     className="btn btn-sm"
-                    title="复制该成片 API 链接"
+                    title="复制该作品 API 地址"
                     onClick={() => void copyText(t.id, `${publicApiUrl.replace(/\/v1$/, "")}${t.content_url}`)}
                   >
                     {copiedId === t.id ? <IconCheck size={12} /> : <IconCopy size={12} />}
                   </button>
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    title="删除记录"
-                    onClick={() => void api.mediaDeleteTask(t.id).then(fetchStatus)}
-                  >
+                  <button type="button" className="btn btn-sm" title="删除记录" onClick={() => void api.mediaDeleteTask(t.id).then(fetchStatus)}>
                     <IconTrash size={12} />
                   </button>
                 </div>
@@ -470,18 +494,20 @@ export const MediaStudioView: React.FC<Props> = ({ edition, tunnel, onNavigateDe
               )}
 
               {t.status === "completed" && (
-                <video
-                  src={mediaUrl}
-                  controls
-                  playsInline
-                  style={{
-                    width: "100%",
-                    maxHeight: 340,
-                    borderRadius: 10,
-                    background: "#121210",
-                    border: "1px solid var(--line)",
-                  }}
-                />
+                isImg ? (
+                  <img
+                    src={mediaUrl}
+                    alt={t.prompt}
+                    style={{ width: "100%", maxHeight: 380, objectFit: "contain", borderRadius: 10, background: "#121210", border: "1px solid var(--line)" }}
+                  />
+                ) : (
+                  <video
+                    src={mediaUrl}
+                    controls
+                    playsInline
+                    style={{ width: "100%", maxHeight: 340, borderRadius: 10, background: "#121210", border: "1px solid var(--line)" }}
+                  />
+                )
               )}
             </div>
           );
@@ -495,25 +521,21 @@ export const MediaStudioView: React.FC<Props> = ({ edition, tunnel, onNavigateDe
       {/* Header */}
       <div className="page-header">
         <div>
-          <p className="page-eyebrow">COSMIC MULTIMODAL STUDIO</p>
+          <p className="page-eyebrow">COSMIC MULTIMODAL WORKBENCH</p>
           <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
             <h1 className="page-title">多模态工坊</h1>
-            <span className="tag cyan">本地部署 · 自动导出标准 API</span>
-            {status && (
-              <span className={`tag ${status.ffmpeg_ready ? "ok" : ""}`}>
-                {status.ffmpeg_ready ? "音视频编码器就绪" : "首次初始化将自动内置 FFmpeg"}
-              </span>
-            )}
+            <span className="tag cyan">Windows · Linux · macOS 全平台</span>
+            <span className="tag ok">统一接入 /v1/models 与 API 网关</span>
           </div>
           <p className="page-sub">
-            一站式本地部署口播数字人、视频生成与语音合成克隆，全部同步导出 OpenAI / CosmicAPI 兼容接口
+            一站式本地部署并调试图片生成、视频生成、语音合成克隆与口播数字人模型，自动按模态调用对应专精推理引擎
           </p>
         </div>
 
         <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
           {onNavigateDeveloper && (
             <button type="button" className="btn" onClick={onNavigateDeveloper}>
-              查看多模态 API 网关
+              查看全模态 API 网关
             </button>
           )}
           <button type="button" className="btn" onClick={fetchStatus} title="刷新状态">
@@ -522,25 +544,21 @@ export const MediaStudioView: React.FC<Props> = ({ edition, tunnel, onNavigateDe
         </div>
       </div>
 
-      {/* Segmented Workspace Tabs */}
+      {/* 5 Clean Tabs */}
       <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
         {(
           [
-            { id: "avatar", label: "口播数字人", icon: IconAvatar },
+            { id: "image", label: "图片生成", icon: IconImage },
             { id: "video", label: "视频生成", icon: IconVideo },
             { id: "speech", label: "语音与克隆", icon: IconMic },
+            { id: "avatar", label: "口播数字人", icon: IconAvatar },
             { id: "engines", label: "引擎与模型部署", icon: IconBolt },
-          ] as { id: StudioTab; label: string; icon: React.FC<{ size?: number }> }[]
+          ] as { id: MediaStudioSubTab; label: string; icon: React.FC<{ size?: number }> }[]
         ).map((t) => {
           const Icon = t.icon;
           const active = subTab === t.id;
           return (
-            <button
-              key={t.id}
-              type="button"
-              className={`btn ${active ? "btn-primary" : ""}`}
-              onClick={() => setSubTab(t.id)}
-            >
+            <button key={t.id} type="button" className={`btn ${active ? "btn-primary" : ""}`} onClick={() => setSubTab(t.id)}>
               <Icon size={14} />
               {t.label}
             </button>
@@ -555,196 +573,122 @@ export const MediaStudioView: React.FC<Props> = ({ edition, tunnel, onNavigateDe
         </div>
       )}
 
-      {/* ==================== TAB 1: KOUBO DIGITAL HUMAN ==================== */}
-      {subTab === "avatar" && (
+      {/* ==================== TAB 1: IMAGE GENERATION ==================== */}
+      {subTab === "image" && (
         <div className="grid-2" style={{ alignItems: "start" }}>
           <section className="glass-card ms-card" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
               <span style={{ fontWeight: 600, fontSize: 14.5, display: "inline-flex", alignItems: "center", gap: 7 }}>
-                <IconAvatar size={15} />
-                1. 数字人主播与口播配置
+                <IconImage size={15} />
+                1. 图片生成参数（FLUX.2 / Z-Image / Qwen-Image）
               </span>
-              <span className="tag ok">API: /v1/digital-human/generations</span>
+              <span className="tag ok">API: /v1/images/generations</span>
             </div>
 
-            {/* Avatar Selector + Upload */}
-            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-              <div style={{ fontSize: 12, fontWeight: 600, color: "var(--ink-secondary)" }}>选择或上传数字人形象（正面照片或底片视频）</div>
-              {(status?.avatars || []).length > 0 && (
-                <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(112px, 1fr))", gap: 8 }}>
-                  {(status?.avatars || []).map((av) => {
-                    const selected = dhAvatarId === av.id;
-                    const previewUrl = `${apiBase}/api/media/avatars/${av.id}/preview`;
-                    return (
-                      <div
-                        key={av.id}
-                        onClick={() => setDhAvatarId(av.id)}
-                        style={{
-                          cursor: "pointer",
-                          borderRadius: 10,
-                          padding: 6,
-                          border: selected ? "2px solid var(--accent)" : "1px solid var(--line)",
-                          background: selected ? "var(--accent-soft)" : "var(--surface-subtle)",
-                          display: "flex",
-                          flexDirection: "column",
-                          gap: 5,
-                          position: "relative",
-                        }}
-                      >
-                        {av.media_kind === "video" ? (
-                          <video src={previewUrl} muted style={{ width: "100%", height: 78, objectFit: "cover", borderRadius: 7 }} />
-                        ) : (
-                          <img src={previewUrl} alt={av.name} style={{ width: "100%", height: 78, objectFit: "cover", borderRadius: 7 }} />
-                        )}
-                        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 4 }}>
-                          <span style={{ fontSize: 11.5, fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                            {av.name}
-                          </span>
-                          <button
-                            type="button"
-                            className="icon-btn"
-                            style={{ width: 20, height: 20 }}
-                            title="删除形象"
-                            onClick={(ev) => {
-                              ev.stopPropagation();
-                              void api.mediaDeleteAvatar(av.id).then(fetchStatus);
-                            }}
-                          >
-                            <IconTrash size={11} />
-                          </button>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-              <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                <input
-                  type="text"
-                  className="input"
-                  style={{ flex: 1, minWidth: 140 }}
-                  placeholder="新主播名称（如：白背心主播 / Mark 本人）"
-                  value={newAvatarName}
-                  onChange={(e) => setNewAvatarName(e.target.value)}
-                />
-                <label className="btn" style={{ cursor: "pointer" }}>
-                  <IconPlus size={13} /> 上传人像照 / MP4底片
-                  <input type="file" accept="image/*,video/mp4,video/quicktime" style={{ display: "none" }} onChange={handleUploadAvatar} />
-                </label>
-              </div>
+            <div style={{ display: "flex", gap: 8 }}>
+              <button type="button" className={`btn btn-sm ${imgMode === "t2i" ? "btn-primary" : ""}`} onClick={() => setImgMode("t2i")}>
+                文生图 (T2I)
+              </button>
+              <button type="button" className={`btn btn-sm ${imgMode === "i2i" ? "btn-primary" : ""}`} onClick={() => setImgMode("i2i")}>
+                图生图编辑 (I2I)
+              </button>
             </div>
 
-            {/* Engine Selection */}
             <label style={{ display: "flex", flexDirection: "column", gap: 5, fontSize: 12, fontWeight: 600, color: "var(--ink-secondary)" }}>
-              口播驱动引擎
-              <select className="select" value={dhModel} onChange={(e) => setDhModel(e.target.value)}>
-                {avatarModels.map((m) => (
+              本地图片模型
+              <select className="select" value={imgModel} onChange={(e) => setImgModel(e.target.value)}>
+                {imageModels.map((m) => (
                   <option key={m.id} value={m.id}>
-                    {m.name} {m.downloaded ? "（已就绪）" : "（需先在引擎页下载）"}
+                    {m.name} · {m.fit_note} {m.downloaded ? "✓ 已下载" : "（待下载）"}
                   </option>
                 ))}
               </select>
             </label>
 
-            {/* Input Mode Toggle */}
-            <div style={{ display: "flex", gap: 8 }}>
-              <button
-                type="button"
-                className={`btn btn-sm ${dhInputMode === "text" ? "btn-primary" : ""}`}
-                onClick={() => setDhInputMode("text")}
-              >
-                文本直出（自动配音+口播）
-              </button>
-              <button
-                type="button"
-                className={`btn btn-sm ${dhInputMode === "audio" ? "btn-primary" : ""}`}
-                onClick={() => setDhInputMode("audio")}
-              >
-                上传真实录音驱动
-              </button>
-            </div>
-
-            {dhInputMode === "text" ? (
-              <>
-                <textarea
-                  className="input"
-                  rows={4}
-                  placeholder="输入数字人要讲的口播台词…"
-                  value={dhText}
-                  onChange={(e) => setDhText(e.target.value)}
-                  style={{ resize: "vertical", lineHeight: 1.6 }}
-                />
-                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
-                  <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11.5, color: "var(--ink-secondary)" }}>
-                    播报音色（支持克隆音）
-                    <select className="select" value={dhVoice} onChange={(e) => setDhVoice(e.target.value)}>
-                      {(status?.voices || []).map((v) => (
-                        <option key={v.id} value={v.id}>
-                          {v.kind === "cloned" ? "★ " : ""}{v.name}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                  <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11.5, color: "var(--ink-secondary)" }}>
-                    底层配音模型
-                    <select className="select" value={dhTtsModel} onChange={(e) => setDhTtsModel(e.target.value)}>
-                      {speechModels.map((m) => (
-                        <option key={m.id} value={m.id}>{m.name}</option>
-                      ))}
-                    </select>
-                  </label>
-                </div>
-              </>
-            ) : (
-              <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+            {imgMode === "i2i" && (
+              <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
                 <label className="btn" style={{ cursor: "pointer" }}>
-                  <IconMic size={13} /> 选择驱动音频 (.wav / .mp3)
-                  <input type="file" accept="audio/*" style={{ display: "none" }} onChange={handleUploadDhAudio} />
+                  <IconPlus size={13} /> 上传参考底图
+                  <input
+                    type="file"
+                    accept="image/*"
+                    style={{ display: "none" }}
+                    onChange={async (e) => {
+                      const f = e.target.files?.[0];
+                      e.target.value = "";
+                      if (!f) return;
+                      setImgRefDataUrl(await fileToDataUrl(f));
+                      setImgRefName(f.name);
+                      setImgMode("i2i");
+                    }}
+                  />
                 </label>
-                <span style={{ fontSize: 12, color: "var(--ink-secondary)" }}>{dhAudioName || "尚未选择音频"}</span>
+                <span style={{ fontSize: 12, color: "var(--ink-secondary)" }}>{imgRefName || "请选择参考图片"}</span>
               </div>
             )}
 
+            <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12, fontWeight: 600, color: "var(--ink-secondary)" }}>
+              画面描述提示词 (Prompt)
+              <textarea
+                className="input"
+                rows={4}
+                value={imgPrompt}
+                onChange={(e) => setImgPrompt(e.target.value)}
+                style={{ resize: "vertical", lineHeight: 1.6 }}
+              />
+            </label>
+
+            <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12, color: "var(--ink-secondary)" }}>
+              反向提示词（可选）
+              <input className="input" value={imgNeg} onChange={(e) => setImgNeg(e.target.value)} />
+            </label>
+
             <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 10 }}>
               <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11.5, color: "var(--ink-secondary)" }}>
-                画面比例
-                <select className="select" value={dhAspect} onChange={(e) => setDhAspect(e.target.value as "9:16" | "16:9" | "1:1")}>
-                  <option value="9:16">9:16 竖屏口播</option>
-                  <option value="16:9">16:9 横屏解说</option>
-                  <option value="1:1">1:1 方形</option>
+                图片尺寸
+                <select className="select" value={imgSize} onChange={(e) => setImgSize(e.target.value)}>
+                  <option value="1024x1024">1024×1024 (1:1)</option>
+                  <option value="1280x720">1280×720 (16:9 横图)</option>
+                  <option value="768x1344">768×1344 (9:16 竖图)</option>
+                  <option value="768x1024">768×1024 (3:4 小红书)</option>
+                  <option value="512x512">512×512 (快速草稿)</option>
                 </select>
               </label>
               <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11.5, color: "var(--ink-secondary)" }}>
-                清晰度
-                <select className="select" value={dhResolution} onChange={(e) => setDhResolution(e.target.value as "480p" | "720p" | "1080p")}>
-                  <option value="720p">720p 高清</option>
-                  <option value="1080p">1080p 超清</option>
-                  <option value="480p">480p 极速</option>
-                </select>
+                采样步数
+                <input type="number" className="input" min={1} max={50} value={imgSteps} onChange={(e) => setImgSteps(Number(e.target.value))} />
               </label>
               <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11.5, color: "var(--ink-secondary)" }}>
-                角标（选填）
-                <input className="input" value={dhBadge} onChange={(e) => setDhBadge(e.target.value)} placeholder="AI 数字人口播" />
+                引导系数 (CFG)
+                <input type="number" step={0.5} className="input" min={1} max={15} value={imgGuidance} onChange={(e) => setImgGuidance(Number(e.target.value))} />
               </label>
             </div>
 
             <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12.5, cursor: "pointer" }}>
-              <input type="checkbox" checked={dhSubtitle} onChange={(e) => setDhSubtitle(e.target.checked)} style={{ accentColor: "var(--accent)" }} />
-              <span>自动压制口播中文字幕与实时语音声浪条</span>
+              <input type="checkbox" checked={imgAutoEject} onChange={(e) => setImgAutoEject(e.target.checked)} style={{ accentColor: "var(--accent)" }} />
+              <span>生图前自动卸载文本大模型释放完整{edition === "macos" ? "统一内存" : "显存"}</span>
             </label>
 
-            <button type="button" className="btn btn-primary" disabled={busy} onClick={handleSubmitDigitalHuman}>
-              <IconPlay size={14} />
-              一键生成口播数字人视频
-            </button>
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+              <button type="button" className="btn btn-primary" style={{ flex: 1 }} disabled={busy} onClick={handleSubmitImage}>
+                <IconSparkle size={14} />
+                生成本地高清图片
+              </button>
+              <button type="button" className="btn" onClick={() => setSubTab("engines")}>
+                部署图像引擎与模型
+              </button>
+            </div>
           </section>
 
           <section className="glass-card ms-card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-              <span style={{ fontWeight: 600, fontSize: 14.5 }}>2. 口播成片与 API 导出</span>
-              <span className="tag">{dhTasks.length} 条记录</span>
+              <span style={{ fontWeight: 600, fontSize: 14.5 }}>2. 生成画廊与 API 导出</span>
+              <span className="tag">{imageTasks.length} 张作品</span>
             </div>
-            {renderTaskList(dhTasks, "上传主播照片并点击左侧「一键生成口播数字人视频」，成片将在此实时预览并开放 /v1/digital-human API 拉取。")}
+            {renderTaskList(
+              imageTasks,
+              "在「引擎与模型部署」一键初始化 Cosmic 图像生成引擎并下载 FLUX.2 Klein / Z-Image / Qwen-Image 权重后，即可本地出图并直接通过 /v1/images/generations 对外提供 API。",
+            )}
           </section>
         </div>
       )}
@@ -756,7 +700,7 @@ export const MediaStudioView: React.FC<Props> = ({ edition, tunnel, onNavigateDe
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
               <span style={{ fontWeight: 600, fontSize: 14.5, display: "inline-flex", alignItems: "center", gap: 7 }}>
                 <IconVideo size={15} />
-                1. 视频生成参数
+                1. 视频生成参数（Wan2.1 / Wan2.2 / LTX-Video）
               </span>
               <span className="tag ok">API: /v1/videos</span>
             </div>
@@ -785,9 +729,21 @@ export const MediaStudioView: React.FC<Props> = ({ edition, tunnel, onNavigateDe
               <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
                 <label className="btn" style={{ cursor: "pointer" }}>
                   <IconPlus size={13} /> 上传首帧参考图
-                  <input type="file" accept="image/*" style={{ display: "none" }} onChange={handleUploadVideoStartImage} />
+                  <input
+                    type="file"
+                    accept="image/*"
+                    style={{ display: "none" }}
+                    onChange={async (e) => {
+                      const f = e.target.files?.[0];
+                      e.target.value = "";
+                      if (!f) return;
+                      setVidImageDataUrl(await fileToDataUrl(f));
+                      setVidImageName(f.name);
+                      setVidMode("i2v");
+                    }}
+                  />
                 </label>
-                <span style={{ fontSize: 12, color: "var(--ink-secondary)" }}>{vidImageName || "请选择首帧参考图 (.png / .jpg)"}</span>
+                <span style={{ fontSize: 12, color: "var(--ink-secondary)" }}>{vidImageName || "请选择首帧参考图"}</span>
               </div>
             )}
 
@@ -839,7 +795,7 @@ export const MediaStudioView: React.FC<Props> = ({ edition, tunnel, onNavigateDe
                 提交本地视频生成任务
               </button>
               <button type="button" className="btn" onClick={() => setSubTab("engines")}>
-                管理视频引擎与模型
+                部署视频引擎与模型
               </button>
             </div>
           </section>
@@ -849,7 +805,10 @@ export const MediaStudioView: React.FC<Props> = ({ edition, tunnel, onNavigateDe
               <span style={{ fontWeight: 600, fontSize: 14.5 }}>2. 视频生成队列与成片</span>
               <span className="tag">{videoTasks.length} 条记录</span>
             </div>
-            {renderTaskList(videoTasks, "尚未提交视频生成任务。安装「Cosmic 视频生成引擎」并下载 Wan2.1 / Wan2.2 / LTX 权重后，即可本地渲染 MP4 并通过 /v1/videos 导出 API。")}
+            {renderTaskList(
+              videoTasks,
+              "尚未提交视频生成任务。初始化「Cosmic 视频生成引擎」并下载 Wan2.1 / Wan2.2 / LTX 权重后，即可本地渲染 MP4 并通过 /v1/videos 导出 API。",
+            )}
           </section>
         </div>
       )}
@@ -871,7 +830,7 @@ export const MediaStudioView: React.FC<Props> = ({ edition, tunnel, onNavigateDe
                 语音模型
                 <select className="select" value={ttsModel} onChange={(e) => setTtsModel(e.target.value)}>
                   {speechModels.map((m) => (
-                    <option key={m.id} value={m.id}>{m.name}</option>
+                    <option key={m.id} value={m.id}>{m.name} {m.downloaded ? "✓" : ""}</option>
                   ))}
                 </select>
               </label>
@@ -899,14 +858,7 @@ export const MediaStudioView: React.FC<Props> = ({ edition, tunnel, onNavigateDe
             <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
               <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12, color: "var(--ink-secondary)" }}>
                 语速：{ttsSpeed.toFixed(2)}×
-                <input
-                  type="range"
-                  min={0.6}
-                  max={1.6}
-                  step={0.05}
-                  value={ttsSpeed}
-                  onChange={(e) => setTtsSpeed(Number(e.target.value))}
-                />
+                <input type="range" min={0.6} max={1.6} step={0.05} value={ttsSpeed} onChange={(e) => setTtsSpeed(Number(e.target.value))} />
               </label>
               <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12, color: "var(--ink-secondary)" }}>
                 输出格式
@@ -946,7 +898,6 @@ export const MediaStudioView: React.FC<Props> = ({ edition, tunnel, onNavigateDe
           </section>
 
           <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-            {/* Custom Voice Clone Library */}
             <section className="glass-card ms-card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
                 <span style={{ fontWeight: 600, fontSize: 14.5 }}>3 秒零样本克隆音色库</span>
@@ -954,10 +905,10 @@ export const MediaStudioView: React.FC<Props> = ({ edition, tunnel, onNavigateDe
               </div>
               <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
                 <input className="input" placeholder="音色名称（如：Mark 个人原声）" value={voiceName} onChange={(e) => setVoiceName(e.target.value)} />
-                <input className="input" placeholder="参考音频对应台词（可选，提纯克隆度）" value={voiceRefText} onChange={(e) => setVoiceRefText(e.target.value)} />
+                <input className="input" placeholder="参考音频对应台词（可选）" value={voiceRefText} onChange={(e) => setVoiceRefText(e.target.value)} />
               </div>
               <label className="btn" style={{ cursor: "pointer", alignSelf: "flex-start" }}>
-                <IconPlus size={13} /> 上传 3–15 秒清晰参考人声 (.wav / .mp3)
+                <IconPlus size={13} /> 上传 3–15 秒参考人声 (.wav / .mp3)
                 <input type="file" accept="audio/*" style={{ display: "none" }} onChange={handleUploadVoice} />
               </label>
 
@@ -989,7 +940,6 @@ export const MediaStudioView: React.FC<Props> = ({ edition, tunnel, onNavigateDe
               )}
             </section>
 
-            {/* ASR Speech-to-Text */}
             <section className="glass-card ms-card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
                 <span style={{ fontWeight: 600, fontSize: 14.5 }}>语音识别转文字 / SRT 字幕 (ASR)</span>
@@ -1020,11 +970,208 @@ export const MediaStudioView: React.FC<Props> = ({ edition, tunnel, onNavigateDe
         </div>
       )}
 
-      {/* ==================== TAB 4: ENGINES & MODEL DEPLOYMENT ==================== */}
+      {/* ==================== TAB 4: REAL NEURAL KOUBO DIGITAL HUMAN ==================== */}
+      {subTab === "avatar" && (
+        <div className="grid-2" style={{ alignItems: "start" }}>
+          <section className="glass-card ms-card" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+              <span style={{ fontWeight: 600, fontSize: 14.5, display: "inline-flex", alignItems: "center", gap: 7 }}>
+                <IconAvatar size={15} />
+                1. 神经口播数字人配置（实时唇形 / 单图全驱动 / 超清影视）
+              </span>
+              <span className="tag ok">API: /v1/digital-human/generations</span>
+            </div>
+
+            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+              <div style={{ fontSize: 12, fontWeight: 600, color: "var(--ink-secondary)" }}>选择或上传主播底片（正面照片或循环底片视频）</div>
+              {(status?.avatars || []).length > 0 && (
+                <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(112px, 1fr))", gap: 8 }}>
+                  {(status?.avatars || []).map((av) => {
+                    const selected = dhAvatarId === av.id;
+                    const previewUrl = `${apiBase}/api/media/avatars/${av.id}/preview`;
+                    return (
+                      <div
+                        key={av.id}
+                        onClick={() => setDhAvatarId(av.id)}
+                        style={{
+                          cursor: "pointer",
+                          borderRadius: 10,
+                          padding: 6,
+                          border: selected ? "2px solid var(--accent)" : "1px solid var(--line)",
+                          background: selected ? "var(--accent-soft)" : "var(--surface-subtle)",
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: 5,
+                        }}
+                      >
+                        {av.media_kind === "video" ? (
+                          <video src={previewUrl} muted style={{ width: "100%", height: 78, objectFit: "cover", borderRadius: 7 }} />
+                        ) : (
+                          <img src={previewUrl} alt={av.name} style={{ width: "100%", height: 78, objectFit: "cover", borderRadius: 7 }} />
+                        )}
+                        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 4 }}>
+                          <span style={{ fontSize: 11.5, fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                            {av.name}
+                          </span>
+                          <button
+                            type="button"
+                            className="icon-btn"
+                            style={{ width: 20, height: 20 }}
+                            title="删除形象"
+                            onClick={(ev) => {
+                              ev.stopPropagation();
+                              void api.mediaDeleteAvatar(av.id).then(fetchStatus);
+                            }}
+                          >
+                            <IconTrash size={11} />
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+              <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                <input
+                  type="text"
+                  className="input"
+                  style={{ flex: 1, minWidth: 140 }}
+                  placeholder="主播名称（如：白背心主播 / Mark 本人）"
+                  value={newAvatarName}
+                  onChange={(e) => setNewAvatarName(e.target.value)}
+                />
+                <label className="btn" style={{ cursor: "pointer" }}>
+                  <IconPlus size={13} /> 上传人像照 / MP4底片
+                  <input type="file" accept="image/*,video/mp4,video/quicktime" style={{ display: "none" }} onChange={handleUploadAvatar} />
+                </label>
+              </div>
+            </div>
+
+            <label style={{ display: "flex", flexDirection: "column", gap: 5, fontSize: 12, fontWeight: 600, color: "var(--ink-secondary)" }}>
+              口播数字人模型
+              <select className="select" value={dhModel} onChange={(e) => setDhModel(e.target.value)}>
+                {avatarModels.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.name} · {m.fit_note} {m.downloaded ? "✓ 已下载" : "（待下载）"}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            <div style={{ display: "flex", gap: 8 }}>
+              <button type="button" className={`btn btn-sm ${dhInputMode === "text" ? "btn-primary" : ""}`} onClick={() => setDhInputMode("text")}>
+                文本驱动（自动配音→口播）
+              </button>
+              <button type="button" className={`btn btn-sm ${dhInputMode === "audio" ? "btn-primary" : ""}`} onClick={() => setDhInputMode("audio")}>
+                上传真实录音驱动
+              </button>
+            </div>
+
+            {dhInputMode === "text" ? (
+              <>
+                <textarea
+                  className="input"
+                  rows={4}
+                  placeholder="输入数字人要讲的口播台词…"
+                  value={dhText}
+                  onChange={(e) => setDhText(e.target.value)}
+                  style={{ resize: "vertical", lineHeight: 1.6 }}
+                />
+                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+                  <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11.5, color: "var(--ink-secondary)" }}>
+                    播报音色（支持克隆音）
+                    <select className="select" value={dhVoice} onChange={(e) => setDhVoice(e.target.value)}>
+                      {(status?.voices || []).map((v) => (
+                        <option key={v.id} value={v.id}>
+                          {v.kind === "cloned" ? "★ " : ""}{v.name}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11.5, color: "var(--ink-secondary)" }}>
+                    配音模型
+                    <select className="select" value={dhTtsModel} onChange={(e) => setDhTtsModel(e.target.value)}>
+                      {speechModels.map((m) => (
+                        <option key={m.id} value={m.id}>{m.name}</option>
+                      ))}
+                    </select>
+                  </label>
+                </div>
+              </>
+            ) : (
+              <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                <label className="btn" style={{ cursor: "pointer" }}>
+                  <IconMic size={13} /> 选择驱动音频 (.wav / .mp3)
+                  <input
+                    type="file"
+                    accept="audio/*"
+                    style={{ display: "none" }}
+                    onChange={async (e) => {
+                      const f = e.target.files?.[0];
+                      e.target.value = "";
+                      if (!f) return;
+                      setDhAudioDataUrl(await fileToDataUrl(f));
+                      setDhAudioName(f.name);
+                      setDhInputMode("audio");
+                    }}
+                  />
+                </label>
+                <span style={{ fontSize: 12, color: "var(--ink-secondary)" }}>{dhAudioName || "尚未选择音频"}</span>
+              </div>
+            )}
+
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+              <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11.5, color: "var(--ink-secondary)" }}>
+                画面比例
+                <select className="select" value={dhAspect} onChange={(e) => setDhAspect(e.target.value as "9:16" | "16:9" | "1:1")}>
+                  <option value="9:16">9:16 竖屏口播</option>
+                  <option value="16:9">16:9 横屏解说</option>
+                  <option value="1:1">1:1 方形</option>
+                </select>
+              </label>
+              <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11.5, color: "var(--ink-secondary)" }}>
+                输出分辨率
+                <select className="select" value={dhResolution} onChange={(e) => setDhResolution(e.target.value as "480p" | "720p" | "1080p")}>
+                  <option value="720p">720p 高清</option>
+                  <option value="1080p">1080p 超清</option>
+                  <option value="480p">480p 极速</option>
+                </select>
+              </label>
+            </div>
+
+            <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12.5, cursor: "pointer" }}>
+              <input type="checkbox" checked={dhAutoEject} onChange={(e) => setDhAutoEject(e.target.checked)} style={{ accentColor: "var(--accent)" }} />
+              <span>生成前自动卸载文本大模型释放完整{edition === "macos" ? "统一内存" : "显存"}</span>
+            </label>
+
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+              <button type="button" className="btn btn-primary" style={{ flex: 1 }} disabled={busy} onClick={handleSubmitDigitalHuman}>
+                <IconPlay size={14} />
+                提交神经口播数字人任务
+              </button>
+              <button type="button" className="btn" onClick={() => setSubTab("engines")}>
+                部署口播引擎与模型
+              </button>
+            </div>
+          </section>
+
+          <section className="glass-card ms-card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+              <span style={{ fontWeight: 600, fontSize: 14.5 }}>2. 口播成片与 API 导出</span>
+              <span className="tag">{dhTasks.length} 条记录</span>
+            </div>
+            {renderTaskList(
+              dhTasks,
+              "在「引擎与模型部署」一键初始化 Cosmic 口播数字人引擎并下载实时唇形 v1.5 / 单图主播 v2 / 超清影视 v1.6 权重后，即可驱动真实唇形同步成片并导出标准 API。",
+            )}
+          </section>
+        </div>
+      )}
+
+      {/* ==================== TAB 5: 4 ENGINES & FULL MODEL CATALOG ==================== */}
       {subTab === "engines" && (
         <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
-          {/* 3 Isolated Multimodal Engines */}
-          <div className="grid-3">
+          <div className="grid-2">
             {(status?.engines || []).map((eng) => (
               <article key={eng.id} className="glass-card ms-card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 8 }}>
@@ -1075,12 +1222,11 @@ export const MediaStudioView: React.FC<Props> = ({ edition, tunnel, onNavigateDe
             ))}
           </div>
 
-          {/* All Multimodal Models Grid */}
           <section style={{ display: "flex", flexDirection: "column", gap: 10 }}>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
               <span style={{ fontWeight: 600, fontSize: 15, display: "inline-flex", alignItems: "center", gap: 7 }}>
                 <IconFileText size={15} />
-                精选开源多模态模型库（一键下载即自动挂载至 /v1/models）
+                全平台多模态精选模型清单（下载后自动加入模型库与 /v1/models）
               </span>
             </div>
 
@@ -1096,16 +1242,22 @@ export const MediaStudioView: React.FC<Props> = ({ edition, tunnel, onNavigateDe
                   <p style={{ margin: 0, fontSize: 12, color: "var(--ink-secondary)", lineHeight: 1.55 }}>{m.summary}</p>
                   <div style={{ display: "flex", gap: 5, flexWrap: "wrap" }}>
                     <span className={`tag ${m.fit === "ready" ? "ok" : m.fit === "tight" ? "cyan" : ""}`}>{m.fit_note}</span>
-                    {m.tags.map((tg) => (
+                    <span className="tag">{m.license}</span>
+                    {m.tags.slice(0, 2).map((tg) => (
                       <span key={tg} className="tag">{tg}</span>
                     ))}
                   </div>
                   {m.download_error && <div style={{ fontSize: 11.5, color: "var(--danger)" }}>{m.download_error}</div>}
-                  <div style={{ marginTop: "auto", paddingTop: 4 }}>
-                    {m.builtin || m.downloaded ? (
-                      <div className="tag ok" style={{ width: "100%", justifyContent: "center", padding: "6px 0" }}>
-                        <IconCheck size={12} /> {m.builtin ? "内置开箱即用" : "权重已就绪 · API 可调用"}
-                      </div>
+                  <div style={{ marginTop: "auto", display: "flex", gap: 6, paddingTop: 4 }}>
+                    {m.downloaded ? (
+                      <>
+                        <div className="tag ok" style={{ flex: 1, justifyContent: "center", padding: "6px 0" }}>
+                          <IconCheck size={12} /> 权重已就绪 · API 可调用
+                        </div>
+                        <button type="button" className="btn btn-sm" title="删除权重" onClick={() => handleDeleteModel(m.id, m.name)}>
+                          <IconTrash size={12} />
+                        </button>
+                      </>
                     ) : (
                       <button
                         type="button"

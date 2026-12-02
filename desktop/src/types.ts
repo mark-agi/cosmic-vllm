@@ -854,7 +854,7 @@ export interface ChatSession {
 }
 
 export interface MediaEngineItem {
-  id: "speech" | "video" | "digital_human";
+  id: "image" | "video" | "speech" | "digital_human";
   name: string;
   subtitle: string;
   capabilities: string[];
@@ -872,8 +872,9 @@ export interface MediaEngineItem {
 
 export interface MediaModelItem {
   id: string;
-  engine_id: "speech" | "video" | "digital_human";
-  capability: "tts" | "asr" | "video" | "digital_human";
+  engine_id: "image" | "video" | "speech" | "digital_human";
+  capability: "image" | "tts" | "asr" | "video" | "digital_human";
+  modality?: "image" | "video" | "speech" | "digital_human";
   name: string;
   vendor: string;
   size_gib: number;
@@ -882,7 +883,6 @@ export interface MediaModelItem {
   license: string;
   tags: string[];
   summary: string;
-  builtin?: boolean;
   modes?: string[];
   default_size?: string;
   downloaded: boolean;
@@ -917,7 +917,7 @@ export interface MediaAvatarItem {
 export interface MediaTaskItem {
   id: string;
   object: string;
-  kind: "video" | "digital_human";
+  kind: "image" | "video" | "digital_human";
   mode?: string;
   model: string;
   model_name: string;

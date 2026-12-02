@@ -285,6 +285,14 @@ export const IconAvatar: React.FC<IconProps> = (p) => (
   </Base>
 );
 
+export const IconImage: React.FC<IconProps> = (p) => (
+  <Base {...p}>
+    <rect x="3" y="4" width="18" height="16" rx="2.5" />
+    <circle cx="8.5" cy="9.5" r="1.5" />
+    <path d="m21 15.5-5-4.5-6.5 6.5" />
+  </Base>
+);
+
 export const IconSliders: React.FC<IconProps> = (p) => (
   <Base {...p}>
     <line x1="4" y1="6" x2="20" y2="6" />

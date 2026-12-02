@@ -1655,7 +1655,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
                 req = urllib.request.Request(
                     cand,
                     headers={
-                        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) CosmicVLLM/3.0.0",
+                        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) CosmicVLLM/3.1.0",
                         "Accept": "image/avif,image/webp,image/png,image/jpeg,image/svg+xml,*/*",
                         "Referer": "https://modelscope.cn/",
                     },
@@ -2342,6 +2342,14 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
 
+    @app.delete("/api/media/models/{model_id}")
+    def api_media_delete_model(model_id: str, edition: str | None = None):
+        ed = resolve_edition(edition)
+        ok = media_studio.delete_downloaded_model(model_id)
+        if not ok:
+            raise HTTPException(status_code=404, detail="Downloaded multimodal model not found")
+        return {"ok": True, "status": media_studio.status(edition=ed, hw=_hw())}
+
     @app.get("/api/media/voices")
     def api_media_voices():
         return {"voices": media_studio.list_voices()}
@@ -2616,6 +2624,95 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail="Video content not ready or not found")
         return FileResponse(str(out), media_type="video/mp4", filename=f"{task_id}.mp4")
 
+    # --- OpenAI-Compatible Image Generation APIs (/v1/images/generations, /v1/images/edits, /v1/images/{id}/content) ---
+
+    async def _handle_image_submit(request: Request, force_async: bool = False):
+        _require_api_key(request)
+        fields, files = await _parse_multipart_or_json(request)
+        prompt = str(fields.get("prompt") or "").strip()
+        model = str(fields.get("model") or "cosmic-image-flux2-klein-4b")
+        neg = str(fields.get("negative_prompt") or "")
+        size = str(fields.get("size") or "1024x1024")
+        steps = int(float(fields.get("steps") or 8))
+        guidance = float(fields.get("guidance_scale") or 3.5)
+        seed = int(fields["seed"]) if fields.get("seed") not in (None, "") else None
+        resp_fmt = str(fields.get("response_format") or "url")
+        async_mode = force_async or str(fields.get("async_mode") or "false").lower() in ("true", "1", "yes")
+        auto_eject = str(fields.get("auto_eject_llm", "true")).lower() not in ("false", "0", "no")
+        img_b64 = str(fields.get("image_base64") or "")
+        if not img_b64 and "image" in files:
+            img_b64 = base64.b64encode(files["image"][1]).decode("ascii")
+
+        tid = uuid.uuid4().hex[:8]
+        _task_start(tid, _detect_call_source(request), "/v1/images/generations", model, "Cosmic 图像引擎", False, 1)
+        t0 = time.perf_counter()
+        try:
+            if async_mode:
+                job = media_studio.submit_image_job(
+                    prompt=prompt,
+                    model=model,
+                    negative_prompt=neg,
+                    image_base64=img_b64,
+                    size=size,
+                    steps=steps,
+                    guidance_scale=guidance,
+                    seed=seed,
+                    auto_eject_llm=auto_eject,
+                )
+                _task_finish(tid, 200, round((time.perf_counter() - t0) * 1000, 1))
+                return job
+            res = await asyncio.to_thread(
+                media_studio.generate_image_sync,
+                prompt=prompt,
+                model=model,
+                negative_prompt=neg,
+                image_base64=img_b64,
+                size=size,
+                steps=steps,
+                guidance_scale=guidance,
+                seed=seed,
+                response_format=resp_fmt,
+                auto_eject_llm=auto_eject,
+            )
+            _task_finish(tid, 200, round((time.perf_counter() - t0) * 1000, 1))
+            return res
+        except Exception as e:
+            _task_finish(tid, 400, round((time.perf_counter() - t0) * 1000, 1), error=str(e))
+            raise HTTPException(status_code=400, detail=str(e))
+
+    @app.post("/v1/images/generations")
+    async def v1_images_generations(request: Request):
+        return await _handle_image_submit(request, force_async=False)
+
+    @app.post("/v1/images/edits")
+    async def v1_images_edits(request: Request):
+        return await _handle_image_submit(request, force_async=False)
+
+    @app.post("/v1/images/jobs")
+    async def v1_images_jobs(request: Request):
+        return await _handle_image_submit(request, force_async=True)
+
+    @app.get("/v1/images")
+    def v1_images_list(request: Request):
+        _require_api_key(request)
+        return {"object": "list", "data": media_studio.list_tasks(kind="image")}
+
+    @app.get("/v1/images/{task_id}")
+    def v1_images_get(task_id: str, request: Request):
+        _require_api_key(request)
+        t = media_studio.get_task(task_id)
+        if not t:
+            raise HTTPException(status_code=404, detail="Image task not found")
+        return t
+
+    @app.get("/v1/images/{task_id}/content")
+    def v1_images_content(task_id: str, request: Request):
+        _require_api_key(request)
+        out = media_studio.get_task_output_path(task_id)
+        if not out:
+            raise HTTPException(status_code=404, detail="Image content not ready or not found")
+        return FileResponse(str(out), media_type="image/png", filename=f"{task_id}.png")
+
     # --- Cosmic Koubo Digital Human APIs (/v1/digital-human/*) ---
 
     @app.get("/v1/digital-human/avatars")
@@ -2627,7 +2724,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
     async def v1_dh_generate(request: Request):
         _require_api_key(request)
         fields, files = await _parse_multipart_or_json(request)
-        model = str(fields.get("model") or "cosmic-avatar-studio")
+        model = str(fields.get("model") or "cosmic-avatar-musetalk")
         avatar_id = str(fields.get("avatar_id") or "")
         avatar_img_b64 = str(fields.get("avatar_image_base64") or "")
         avatar_vid_b64 = str(fields.get("avatar_video_base64") or "")
@@ -2654,10 +2751,8 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
                 audio_base64=audio_b64,
                 aspect_ratio=str(fields.get("aspect_ratio") or "9:16"),
                 resolution=str(fields.get("resolution") or "720p"),
-                subtitle=str(fields.get("subtitle", "true")).lower() not in ("false", "0", "no"),
                 fps=int(float(fields.get("fps") or 25)),
-                title_badge=str(fields.get("title_badge") or ""),
-                auto_eject_llm=str(fields.get("auto_eject_llm", "false")).lower() in ("true", "1", "yes"),
+                auto_eject_llm=str(fields.get("auto_eject_llm", "true")).lower() not in ("false", "0", "no"),
             )
             _task_finish(tid, 200, round((time.perf_counter() - t0) * 1000, 1))
             return job

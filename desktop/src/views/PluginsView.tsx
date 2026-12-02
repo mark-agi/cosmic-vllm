@@ -11,23 +11,28 @@ import type {
   FinetuneStatus,
   HardwareSnapshot,
   HardwareSpeedMatrix,
+  MediaStudioStatus,
   PluginsPayload,
   RuntimeStatus,
 } from "../types";
 import {
   IconAlertTriangle,
   IconArrowUpRight,
+  IconAvatar,
   IconBolt,
   IconCheck,
   IconCpu,
   IconDownload,
   IconFinetune,
+  IconImage,
   IconLock,
+  IconMic,
   IconPlay,
   IconRefresh,
   IconSearch,
   IconSettings,
   IconShield,
+  IconVideo,
   IconX,
 } from "../components/Icons";
 
@@ -39,6 +44,7 @@ interface Props {
   edition: AppEdition;
   onRefresh: () => void;
   onOpenFinetune?: () => void;
+  onOpenMediaTab?: (subTab: "image" | "video" | "speech" | "avatar" | "engines") => void;
 }
 
 function handleCardPointerMove(e: React.MouseEvent<HTMLElement>) {
@@ -47,7 +53,7 @@ function handleCardPointerMove(e: React.MouseEvent<HTMLElement>) {
   e.currentTarget.style.setProperty("--my", `${e.clientY - rect.top}px`);
 }
 
-export const PluginsView: React.FC<Props> = ({ hardware, engines, plugins, runtime, edition, onRefresh, onOpenFinetune }) => {
+export const PluginsView: React.FC<Props> = ({ hardware, engines, plugins, runtime, edition, onRefresh, onOpenFinetune, onOpenMediaTab }) => {
   const rootRef = useRef<HTMLDivElement | null>(null);
   const [installingAddonId, setInstallingAddonId] = useState<string | null>(null);
   const [installingEngineId, setInstallingEngineId] = useState<string | null>(null);
@@ -58,6 +64,8 @@ export const PluginsView: React.FC<Props> = ({ hardware, engines, plugins, runti
   const [speedMatrix, setSpeedMatrix] = useState<HardwareSpeedMatrix | null>(null);
   const [finetuneSt, setFinetuneSt] = useState<FinetuneStatus | null>(null);
   const [finetuneBusy, setFinetuneBusy] = useState(false);
+  const [mediaSt, setMediaSt] = useState<MediaStudioStatus | null>(null);
+  const [mediaInstBusyId, setMediaInstBusyId] = useState<string | null>(null);
   const [sudoPromptAddon, setSudoPromptAddon] = useState<AddonItem | null>(null);
   const [sudoPassword, setSudoPassword] = useState("");
   const [sudoBusy, setSudoBusy] = useState(false);
@@ -93,7 +101,34 @@ export const PluginsView: React.FC<Props> = ({ hardware, engines, plugins, runti
       .finetuneStatus(edition)
       .then((st) => setFinetuneSt(st))
       .catch(() => {});
+    api
+      .mediaStatus(edition)
+      .then((st) => setMediaSt(st))
+      .catch(() => {});
   }, [edition, runtime?.status]);
+
+  useEffect(() => {
+    const busy = mediaSt?.engines.some((e) => e.installing);
+    if (!busy) return;
+    const t = window.setInterval(() => {
+      api.mediaStatus(edition).then((st) => setMediaSt(st)).catch(() => {});
+    }, 1800);
+    return () => window.clearInterval(t);
+  }, [mediaSt, edition]);
+
+  const handleInstallMediaEngine = async (engId: string) => {
+    setMediaInstBusyId(engId);
+    setToast(null);
+    try {
+      const res = await api.mediaInstallEngine(engId, edition);
+      setMediaSt(res.status);
+      setToast({ ok: true, message: "已开始后台初始化多模态引擎独立运行环境" });
+    } catch (e) {
+      setToast({ ok: false, message: e instanceof Error ? e.message : String(e) });
+    } finally {
+      setMediaInstBusyId(null);
+    }
+  };
 
   const handleOpenOrStartFinetune = async () => {
     if (edition === "macos" || finetuneSt?.backend === "apple_mlx") {
@@ -641,6 +676,85 @@ export const PluginsView: React.FC<Props> = ({ hardware, engines, plugins, runti
           </div>
         </div>
       </section>
+
+      {/* SECTION 2B: Four Specialized Multimodal Engine Systems (Image · Video · Speech · Digital Human) */}
+      {mediaSt && mediaSt.engines.length > 0 && (
+        <section style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+          <div className="section-heading">
+            <div>
+              <h2 className="section-title">四大专精多模态引擎（图片 · 视频 · 语音 · 口播数字人）</h2>
+              <p className="section-desc">
+                Windows · Linux · macOS 全平台统一架构 · 当加载对应模态模型时自动路由至对应专精推理系统并导出标准 API
+              </p>
+            </div>
+            <span className="tag cyan">独立隔离环境</span>
+          </div>
+
+          <div className="grid-2">
+            {mediaSt.engines.map((me) => {
+              const EngIcon =
+                me.id === "image"
+                  ? IconImage
+                  : me.id === "video"
+                    ? IconVideo
+                    : me.id === "speech"
+                      ? IconMic
+                      : IconAvatar;
+              const studioTab = me.id === "digital_human" ? "avatar" : me.id;
+              return (
+                <div
+                  key={me.id}
+                  onMouseMove={handleCardPointerMove}
+                  className="glass-card interactive-tile hw-card-anim"
+                  style={{ display: "flex", flexDirection: "column", gap: 10 }}
+                >
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 8 }}>
+                    <span style={{ fontWeight: 650, fontSize: 14.2, color: "var(--ink)", display: "inline-flex", alignItems: "center", gap: 7 }}>
+                      <EngIcon size={16} />
+                      {me.name}
+                    </span>
+                    <span className={`tag ${me.installed ? "ok" : me.installing ? "cyan" : ""}`}>
+                      {me.installed ? "已安装就绪" : me.installing ? `安装中 ${me.progress}%` : "待初始化"}
+                    </span>
+                  </div>
+                  <div style={{ fontSize: 12, color: "var(--ink-secondary)", lineHeight: 1.55 }}>{me.subtitle}</div>
+                  <div style={{ display: "flex", gap: 5, flexWrap: "wrap" }}>
+                    {me.api_endpoints.slice(0, 3).map((ep) => (
+                      <span key={ep} className="tag" style={{ fontFamily: "var(--font-mono)", fontSize: 10.5 }}>
+                        {ep}
+                      </span>
+                    ))}
+                  </div>
+                  {me.installing && (
+                    <div className="progress-track">
+                      <div className="progress-fill" style={{ width: `${Math.max(5, me.progress)}%` }} />
+                    </div>
+                  )}
+                  {me.error && <div style={{ fontSize: 11.5, color: "var(--danger)" }}>{me.error}</div>}
+                  <div style={{ display: "flex", gap: 8, marginTop: "auto", paddingTop: 4 }}>
+                    <button
+                      type="button"
+                      className={`btn btn-sm ${me.installed ? "" : "btn-primary"}`}
+                      style={{ flex: 1 }}
+                      disabled={mediaInstBusyId === me.id || me.installing}
+                      onClick={() => handleInstallMediaEngine(me.id)}
+                    >
+                      <IconDownload size={13} />
+                      {me.installing ? `正在初始化 ${me.progress}%…` : me.installed ? "校验/修复环境" : "一键初始化引擎"}
+                    </button>
+                    {onOpenMediaTab && (
+                      <button type="button" className="btn btn-sm" onClick={() => onOpenMediaTab(studioTab)}>
+                        打开工坊
+                        <IconArrowUpRight size={12} />
+                      </button>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
 
       {/* Active Background Task & Toast */}
       {activeTask && (

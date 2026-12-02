@@ -3,7 +3,7 @@
   [string]$SevenZip = "",
   [string]$Logo = "",
   [string]$Uninstaller = "",
-  [string]$Version = "3.0.0",
+  [string]$Version = "3.1.0",
   [string]$InstallDir = "",
   [switch]$Silent,
   [switch]$LaunchAfterSilent
@@ -368,14 +368,14 @@ $hw = Get-HardwareSummary
             </Border>
             <StackPanel Margin="12,0,0,0" VerticalAlignment="Center">
               <TextBlock Text="Cosmic vLLM" FontFamily="Georgia, Microsoft YaHei UI" FontSize="17" FontWeight="Bold" Foreground="#191815"/>
-              <TextBlock x:Name="SidebarVersionText" Text="Windows · v3.0.0" FontFamily="Consolas" FontSize="10.5" Foreground="#8A867C" Margin="0,3,0,0"/>
+              <TextBlock x:Name="SidebarVersionText" Text="Windows · v3.1.0" FontFamily="Consolas" FontSize="10.5" Foreground="#8A867C" Margin="0,3,0,0"/>
             </StackPanel>
           </StackPanel>
 
           <!-- Footer -->
           <Border DockPanel.Dock="Bottom" Margin="22,0,22,20" Padding="0,14,0,0" BorderBrush="#E6E2D8" BorderThickness="0,1,0,0">
             <StackPanel>
-              <TextBlock x:Name="FooterVersionText" Text="Cosmic vLLM v3.0.0" FontFamily="Consolas, Microsoft YaHei UI" FontSize="10.5" Foreground="#8A867C"/>
+              <TextBlock x:Name="FooterVersionText" Text="Cosmic vLLM v3.1.0" FontFamily="Consolas, Microsoft YaHei UI" FontSize="10.5" Foreground="#8A867C"/>
               <TextBlock Text="© 2026 CosmicAGI" FontFamily="Segoe UI" FontSize="10.5" Foreground="#9E9A90" Margin="0,3,0,0"/>
             </StackPanel>
           </Border>
@@ -566,7 +566,7 @@ $hw = Get-HardwareSummary
                 <Border Grid.Column="3" Background="#ECE8DE" Margin="0,2"/>
                 <StackPanel Grid.Column="4" Margin="14,0,0,0">
                   <TextBlock Text="当前版本" FontFamily="Microsoft YaHei UI" FontSize="11" Foreground="#8A867C"/>
-                  <TextBlock x:Name="DoneVersionText" Text="v3.0.0 就绪" FontFamily="Consolas, Microsoft YaHei UI" FontSize="13" FontWeight="SemiBold" Foreground="#3F7354" Margin="0,5,0,0"/>
+                  <TextBlock x:Name="DoneVersionText" Text="v3.1.0 就绪" FontFamily="Consolas, Microsoft YaHei UI" FontSize="13" FontWeight="SemiBold" Foreground="#3F7354" Margin="0,5,0,0"/>
                 </StackPanel>
               </Grid>
             </Border>

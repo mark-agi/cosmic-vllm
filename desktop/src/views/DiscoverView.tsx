@@ -2,16 +2,21 @@ import React, { useEffect, useRef, useState } from "react";
 import gsap from "gsap";
 import { useGSAP } from "@gsap/react";
 import { api, fmtBytes, fmtCount } from "../lib/api";
-import type { AppEdition, DownloadTask, FeaturedModel, HubFileItem, HubModelItem } from "../types";
+import type { AppEdition, DownloadTask, FeaturedModel, HubFileItem, HubModelItem, MediaModelItem, MediaStudioStatus } from "../types";
 import {
+  IconAvatar,
   IconBolt,
+  IconCheck,
   IconDownload,
   IconFolder,
   IconHuggingFace,
+  IconImage,
+  IconMic,
   IconModelScope,
   IconRefresh,
   IconSearch,
   IconTrash,
+  IconVideo,
   IconX,
   ModelAvatar,
   ModelBrandIcon,
@@ -21,9 +26,11 @@ interface Props {
   edition: AppEdition;
   downloads: DownloadTask[];
   onRefreshDownloads: () => void;
+  onOpenMediaTab?: (subTab: "image" | "video" | "speech" | "avatar" | "engines") => void;
 }
 
 type HubSource = "modelscope" | "huggingface";
+type DiscoverModality = "all" | "llm" | "image" | "video" | "speech" | "digital_human";
 
 const QUICK_QUERIES_DEFAULT: { label: string; q: string; source?: HubSource }[] = [
   { label: "Qwen3", q: "Qwen3" },
@@ -47,11 +54,14 @@ const HubAvatar: React.FC<{ avatarUrl?: string; vendor?: string; name: string }>
   <ModelAvatar avatarUrl={avatarUrl} vendor={vendor} name={name} size={54} />
 );
 
-export const DiscoverView: React.FC<Props> = ({ edition, downloads, onRefreshDownloads }) => {
+export const DiscoverView: React.FC<Props> = ({ edition, downloads, onRefreshDownloads, onOpenMediaTab }) => {
   const rootRef = useRef<HTMLDivElement | null>(null);
   const filesDialogRef = useRef<HTMLDialogElement | null>(null);
 
   const [source, setSource] = useState<HubSource>("modelscope");
+  const [modality, setModality] = useState<DiscoverModality>("all");
+  const [mediaSt, setMediaSt] = useState<MediaStudioStatus | null>(null);
+  const [mediaDlBusyId, setMediaDlBusyId] = useState<string | null>(null);
   const [query, setQuery] = useState("");
   const [featured, setFeatured] = useState<FeaturedModel[]>([]);
   const [results, setResults] = useState<HubModelItem[]>([]);
@@ -71,7 +81,31 @@ export const DiscoverView: React.FC<Props> = ({ edition, downloads, onRefreshDow
 
   useEffect(() => {
     api.hubFeatured().then((r) => setFeatured(r.items)).catch(() => {});
-  }, []);
+    api.mediaStatus(edition).then((st) => setMediaSt(st)).catch(() => {});
+  }, [edition]);
+
+  useEffect(() => {
+    const busy = mediaSt?.models.some((m) => m.downloading);
+    if (!busy) return;
+    const t = window.setInterval(() => {
+      api.mediaStatus(edition).then((st) => setMediaSt(st)).catch(() => {});
+    }, 2000);
+    return () => window.clearInterval(t);
+  }, [mediaSt, edition]);
+
+  const handleDownloadMediaModel = async (m: MediaModelItem) => {
+    setMediaDlBusyId(m.id);
+    try {
+      const res = await api.mediaDownloadModel(m.id, edition);
+      setMediaSt(res.status);
+      setQuickToast({ ok: true, msg: `已开始后台下载「${m.name}」，完成后将自动入库并开放标准 API` });
+      window.setTimeout(() => setQuickToast(null), 5000);
+    } catch (e) {
+      setQuickToast({ ok: false, msg: e instanceof Error ? e.message : String(e) });
+    } finally {
+      setMediaDlBusyId(null);
+    }
+  };
 
   useGSAP(
     () => {
@@ -541,12 +575,43 @@ export const DiscoverView: React.FC<Props> = ({ edition, downloads, onRefreshDow
           )}
         </section>
       ) : (
-        <section style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-            <h2 style={{ margin: 0, fontSize: 16, fontWeight: 800 }}>精选开源模型目录</h2>
-            <span style={{ fontSize: 12, color: "var(--ink-muted)" }}>点击「一键下载安装」自动按本机显存选最优量化并入库 · 覆盖 8B 至 671B</span>
+        <section style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 10 }}>
+            <div>
+              <h2 style={{ margin: 0, fontSize: 16, fontWeight: 800 }}>全模态开源模型广场</h2>
+              <span style={{ fontSize: 12, color: "var(--ink-muted)" }}>
+                支持大语言模型、图片生成、视频生成、语音克隆与口播数字人一键下载 · 自动匹配对应引擎并导出标准 API
+              </span>
+            </div>
+            <div className="seg-pills" style={{ flexWrap: "wrap" }}>
+              {(
+                [
+                  { id: "all", label: "全部精选" },
+                  { id: "llm", label: "大语言模型" },
+                  { id: "image", label: "图片生成" },
+                  { id: "video", label: "视频生成" },
+                  { id: "speech", label: "语音与克隆" },
+                  { id: "digital_human", label: "口播数字人" },
+                ] as { id: DiscoverModality; label: string }[]
+              ).map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  className={`seg-btn ${modality === tab.id ? "active" : ""}`}
+                  onClick={() => setModality(tab.id)}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
           </div>
-          <div className="grid-3">
+
+          {(modality === "all" || modality === "llm") && (
+            <>
+              {modality === "all" && (
+                <div style={{ fontSize: 13, fontWeight: 700, color: "var(--ink-secondary)" }}>大语言模型（LLM 对话 · /v1/chat/completions）</div>
+              )}
+              <div className="grid-3">
             {featured.map((f) => {
               const fitClass =
                 f.fit.fit === "full_vram" || f.fit.fit === "vram_full"
@@ -609,7 +674,116 @@ export const DiscoverView: React.FC<Props> = ({ edition, downloads, onRefreshDow
                 </article>
               );
             })}
-          </div>
+              </div>
+            </>
+          )}
+
+          {modality !== "llm" && (mediaSt?.models || []).length > 0 && (
+            <>
+              <div style={{ fontSize: 13, fontWeight: 700, color: "var(--ink-secondary)", marginTop: modality === "all" ? 8 : 0 }}>
+                {modality === "all"
+                  ? "多模态专精模型（图片 · 视频 · 语音与克隆 · 口播数字人 · 自动调用对应引擎）"
+                  : modality === "image"
+                    ? "图片生成模型（Cosmic 图像生成引擎 · /v1/images/generations）"
+                    : modality === "video"
+                      ? "视频生成模型（Cosmic 视频生成引擎 · /v1/videos）"
+                      : modality === "speech"
+                        ? "语音合成、克隆与识别模型（Cosmic 语音引擎 · /v1/audio/*）"
+                        : "口播数字人模型（Cosmic 口播数字人引擎 · /v1/digital-human/*）"}
+              </div>
+              <div className="grid-3">
+                {(mediaSt?.models || [])
+                  .filter((m) => modality === "all" || m.engine_id === modality)
+                  .map((m) => {
+                    const ModIcon =
+                      m.engine_id === "image"
+                        ? IconImage
+                        : m.engine_id === "video"
+                          ? IconVideo
+                          : m.engine_id === "speech"
+                            ? IconMic
+                            : IconAvatar;
+                    const modLabel =
+                      m.engine_id === "image"
+                        ? "图片生成"
+                        : m.engine_id === "video"
+                          ? "视频生成"
+                          : m.engine_id === "speech"
+                            ? m.capability === "asr"
+                              ? "语音识别"
+                              : "语音合成/克隆"
+                            : "口播数字人";
+                    const studioSubTab = m.engine_id === "digital_human" ? "avatar" : m.engine_id;
+                    return (
+                      <article key={m.id} className="glass-card interactive hub-card-anim" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 10 }}>
+                          <div style={{ display: "flex", alignItems: "flex-start", gap: 10, minWidth: 0, flex: 1 }}>
+                            <span
+                              style={{
+                                width: 42,
+                                height: 42,
+                                borderRadius: 11,
+                                background: "var(--surface-subtle)",
+                                border: "1px solid var(--line)",
+                                display: "grid",
+                                placeItems: "center",
+                                flexShrink: 0,
+                              }}
+                            >
+                              <ModIcon size={19} />
+                            </span>
+                            <div style={{ minWidth: 0 }}>
+                              <div style={{ fontWeight: 700, fontSize: 13.8, color: "var(--ink)", lineHeight: 1.35 }}>{m.name}</div>
+                              <div style={{ fontSize: 11, fontFamily: "var(--font-mono)", color: "var(--ink-muted)", marginTop: 2 }}>{m.id}</div>
+                            </div>
+                          </div>
+                          <span className={`tag ${m.downloaded ? "ok" : m.fit === "ready" ? "cyan" : ""}`}>
+                            {m.downloaded ? "已入库" : m.fit_note}
+                          </span>
+                        </div>
+
+                        <p style={{ margin: 0, fontSize: 12.2, color: "var(--ink-secondary)", lineHeight: 1.55 }}>{m.summary}</p>
+
+                        <div style={{ display: "flex", gap: 5, flexWrap: "wrap" }}>
+                          <span className="tag indigo">{modLabel}</span>
+                          <span className="tag">{m.size_gib} GB</span>
+                          <span className="tag">{m.license}</span>
+                          {m.tags.slice(0, 2).map((tg) => (
+                            <span key={tg} className="tag">{tg}</span>
+                          ))}
+                        </div>
+
+                        {m.download_error && <div style={{ fontSize: 11.5, color: "var(--danger)" }}>{m.download_error}</div>}
+
+                        <div style={{ marginTop: "auto", display: "flex", gap: 8, paddingTop: 4 }}>
+                          {m.downloaded ? (
+                            <button
+                              type="button"
+                              className="btn btn-primary"
+                              style={{ flex: 1 }}
+                              onClick={() => onOpenMediaTab?.(studioSubTab)}
+                            >
+                              <IconCheck size={14} /> 已就绪 · 去工坊调用
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              className="btn btn-primary"
+                              style={{ flex: 1 }}
+                              disabled={mediaDlBusyId === m.id || m.downloading}
+                              onClick={() => handleDownloadMediaModel(m)}
+                            >
+                              <IconDownload size={14} />
+                              {m.downloading ? "后台拉取权重中…" : `一键下载模型 (${m.size_gib} GB)`}
+                            </button>
+                          )}
+                        </div>
+                      </article>
+                    );
+                  })}
+              </div>
+            </>
+          )}
         </section>
       )}
 

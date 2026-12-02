@@ -391,6 +391,11 @@ export const api = {
       `/api/media/models/${encodeURIComponent(model_id)}/download${edition ? `?edition=${edition}` : ""}`,
       { method: "POST" },
     ),
+  mediaDeleteModel: (model_id: string, edition?: AppEdition) =>
+    req<{ ok: boolean; status: import("../types").MediaStudioStatus }>(
+      `/api/media/models/${encodeURIComponent(model_id)}${edition ? `?edition=${edition}` : ""}`,
+      { method: "DELETE" },
+    ),
   mediaAddVoice: (payload: { name: string; data_url: string; filename: string; ref_text?: string; lang?: string }) =>
     req<{ ok: boolean; voice: import("../types").MediaVoiceItem; voices: import("../types").MediaVoiceItem[] }>(
       "/api/media/voices",
@@ -462,6 +467,20 @@ export const api = {
       "/v1/audio/transcriptions",
       { method: "POST", body: JSON.stringify(payload) },
     ),
+  mediaCreateImage: (payload: {
+    prompt: string;
+    model: string;
+    negative_prompt?: string;
+    image_base64?: string;
+    size?: string;
+    steps?: number;
+    guidance_scale?: number;
+    auto_eject_llm?: boolean;
+  }) =>
+    req<import("../types").MediaTaskItem>("/v1/images/jobs", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
   mediaCreateVideo: (payload: {
     prompt: string;
     model: string;

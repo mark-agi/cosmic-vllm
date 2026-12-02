@@ -40,7 +40,7 @@ import {
 import { LoadModelModal } from "./components/LoadModelModal";
 import { CosmicLoginGate } from "./components/CosmicLoginGate";
 import { ChatView } from "./views/ChatView";
-import { MediaStudioView } from "./views/MediaStudioView";
+import { MediaStudioView, type MediaStudioSubTab } from "./views/MediaStudioView";
 import { DeveloperView } from "./views/DeveloperView";
 import { ModelsView } from "./views/ModelsView";
 import { DiscoverView } from "./views/DiscoverView";
@@ -79,6 +79,11 @@ export const App: React.FC = () => {
     return "light";
   });
   const [tab, setTab] = useState<NavTab>("chat");
+  const [mediaSubTab, setMediaSubTab] = useState<MediaStudioSubTab>("image");
+  const openMediaTab = (sub: MediaStudioSubTab) => {
+    setMediaSubTab(sub);
+    setTab("media");
+  };
   const [hardware, setHardware] = useState<HardwareSnapshot | null>(null);
   const [engines, setEngines] = useState<EngineInfo[]>([]);
   const [modes, setModes] = useState<PerformanceMode[]>([]);
@@ -325,7 +330,7 @@ export const App: React.FC = () => {
             type="button"
             className="sidebar-brand-btn"
             onClick={() => setTab("chat")}
-            title={`Cosmic vLLM v3.0.0 · ${edition === "macos" ? "macOS Apple Silicon" : edition === "linux" ? "Linux" : "Windows"}`}
+            title={`Cosmic vLLM v3.1.0 · ${edition === "macos" ? "macOS Apple Silicon" : edition === "linux" ? "Linux" : "Windows"}`}
           >
             <CosmicLogo size={28} />
             <span className="sidebar-wordmark">Cosmic vLLM</span>
@@ -566,6 +571,7 @@ export const App: React.FC = () => {
               <MediaStudioView
                 edition={edition}
                 tunnel={tunnel}
+                initialSubTab={mediaSubTab}
                 onNavigateDeveloper={() => setTab("developer")}
               />
             )}
@@ -587,6 +593,7 @@ export const App: React.FC = () => {
             )}
             {tab === "models" && (
               <ModelsView
+                edition={edition}
                 models={models}
                 modelDirs={modelDirs}
                 hardware={hardware}
@@ -594,12 +601,14 @@ export const App: React.FC = () => {
                 onRefresh={refreshStatic}
                 onLoadModelClick={(id) => handleOpenLoadModal(id)}
                 onEject={handleEject}
+                onOpenMediaTab={openMediaTab}
               />
             )}
             {tab === "discover" && (
               <DiscoverView
                 edition={edition}
                 downloads={downloads}
+                onOpenMediaTab={openMediaTab}
                 onRefreshDownloads={() => {
                   refreshLive();
                   refreshStatic();
@@ -625,6 +634,7 @@ export const App: React.FC = () => {
                 runtime={runtime}
                 edition={edition}
                 onOpenFinetune={() => setTab("finetune")}
+                onOpenMediaTab={openMediaTab}
                 onRefresh={() => {
                   refreshStatic();
                   refreshLive();

@@ -46,7 +46,7 @@ interface Props {
   onRefreshAll: () => void;
 }
 
-type SnippetTab = "curl" | "python" | "speech" | "video" | "avatar" | "claude" | "codex";
+type SnippetTab = "curl" | "python" | "image" | "video" | "speech" | "avatar" | "claude" | "codex";
 
 export const DeveloperView: React.FC<Props> = ({
   runtime,
@@ -306,6 +306,19 @@ resp = client.chat.completions.create(
 )
 print(resp.choices[0].message.content)`,
     },
+    image: {
+      label: "图片生成 API",
+      code: `# 文生图 / 图生图 (OpenAI 标准 /v1/images/generations，兼容 FLUX.2 / Z-Image / Qwen-Image)
+curl ${activeApiUrl}/images/generations \\
+  -H "Content-Type: application/json" \\
+  -H "Authorization: Bearer ${keyText}" \\
+  -d '{
+    "model": "cosmic-image-flux2-klein-4b",
+    "prompt": "极简暖白工业设计AI算力工作站，自然窗光，摄影棚级微距质感",
+    "size": "1024x1024",
+    "response_format": "url"
+  }'`,
+    },
     speech: {
       label: "语音 TTS / ASR",
       code: `# 1. 文字转语音 / 声音克隆 (OpenAI 标准接口)
@@ -340,20 +353,19 @@ curl -H "Authorization: Bearer ${keyText}" ${activeApiUrl}/videos/<task_id>/cont
     },
     avatar: {
       label: "口播数字人 API",
-      code: `# 一键「文本 → 本地语音合成 → 口播数字人 MP4 成片」(支持人像照/循环底片)
+      code: `# 真实神经唇形同步口播数字人 (实时唇形 v1.5 / 单图主播 v2 / 超清影视 v1.6)
 curl ${activeApiUrl}/digital-human/generations \\
   -H "Content-Type: application/json" \\
   -H "Authorization: Bearer ${keyText}" \\
   -d '{
-    "model": "cosmic-avatar-studio",
+    "model": "cosmic-avatar-musetalk",
     "avatar_id": "<your_avatar_id>",
-    "text": "大家好，今天带你实测本地私有化部署的 Cosmic vLLM 多模态工作台！",
+    "text": "大家好，今天带你实测本地私有化部署的 Cosmic vLLM 全模态工作台！",
     "voice": "zh-female-warm",
-    "aspect_ratio": "9:16",
-    "subtitle": true
+    "aspect_ratio": "9:16"
   }'
 
-# 下载成片 MP4
+# 轮询与下载成片 MP4
 curl -H "Authorization: Bearer ${keyText}" ${activeApiUrl}/digital-human/<task_id>/content -o koubo.mp4`,
     },
     claude: {

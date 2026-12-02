@@ -13,7 +13,6 @@ import sys
 import tempfile
 import threading
 import time
-import urllib.request
 import uuid
 import wave
 from pathlib import Path
@@ -22,11 +21,12 @@ from typing import Any, Callable
 from .config import default_data_dir
 
 # ---------------------------------------------------------------------------
-# Zero-leak log scrubbing (100% white-labeled Cosmic Media Studio branding)
+# Zero-leak log scrubbing (100% white-labeled Cosmic Multimodal Engine names)
 # ---------------------------------------------------------------------------
 
 _SCRUB_PATTERNS: list[tuple[re.Pattern[str], str]] = [
-    (re.compile(r"(?i)\bmlx[-_ ]?(?:audio|whisper|video|lm)\b"), "Cosmic-Apple-Media"),
+    (re.compile(r"(?i)\bmflux\b"), "Cosmic-Apple-Image"),
+    (re.compile(r"(?i)\bmlx[-_ ]?(?:audio|whisper|video|lm|vlm)\b"), "Cosmic-Apple-Media"),
     (re.compile(r"(?i)\bfaster[-_ ]?whisper\b"), "Cosmic-ASR-Core"),
     (re.compile(r"(?i)\bkokoro[-_ ]?onnx\b"), "Cosmic-Speech-Lite"),
     (re.compile(r"(?i)\bcosyvoice\b"), "Cosmic-Voice-Clone"),
@@ -34,8 +34,9 @@ _SCRUB_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"(?i)\bmusetalk\b"), "Cosmic-Avatar-Realtime"),
     (re.compile(r"(?i)\bechomimic(?:\s*v?2)?\b"), "Cosmic-Avatar-Portrait"),
     (re.compile(r"(?i)\blatentsync\b"), "Cosmic-Avatar-HD"),
-    (re.compile(r"(?i)\bdiffusers\b"), "Cosmic-Video-Pipeline"),
+    (re.compile(r"(?i)\bdiffusers\b"), "Cosmic-Diffusion-Core"),
     (re.compile(r"(?i)\bcomfyui\b"), "Cosmic-Media-Runtime"),
+    (re.compile(r"(?i)\bstable[-_ ]?diffusion\.cpp\b"), "Cosmic-Image-Core"),
     (re.compile(r"(?i)\bllama[-_ ]?factory\b"), "Cosmic-Finetune"),
     (re.compile(r"(?i)\brapid[-_ ]?mlx\b"), "Cosmic-Apple-Engine"),
 ]
@@ -49,19 +50,19 @@ def scrub_media_log(text: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Curated Multimodal Engine & Model Catalog (100% White-Labeled UI Metadata)
+# 4 Specialized Multimodal Engine Systems (Windows + Linux + macOS Unified)
 # ---------------------------------------------------------------------------
 
 MULTIMODAL_ENGINES: list[dict[str, Any]] = [
     {
-        "id": "speech",
-        "name": "Cosmic 语音合成与识别引擎",
-        "subtitle": "TTS 自然配音 · 3秒零样本声音克隆 · ASR 高精度语音转文字",
-        "capabilities": ["tts", "voice_clone", "asr"],
-        "api_endpoints": ["/v1/audio/speech", "/v1/audio/transcriptions", "/v1/audio/voices"],
-        "min_vram_gib": 2,
-        "min_mac_ram_gib": 8,
-        "venv_name": "cosmic-media-speech",
+        "id": "image",
+        "name": "Cosmic 图像生成引擎",
+        "subtitle": "文生图 (T2I) · 图生图编辑 (I2I) · 高速步数蒸馏 · 导出 OpenAI /v1/images API",
+        "capabilities": ["t2i", "i2i"],
+        "api_endpoints": ["/v1/images/generations", "/v1/images/edits", "/v1/images/{task_id}/content"],
+        "min_vram_gib": 8,
+        "min_mac_ram_gib": 16,
+        "venv_name": "cosmic-media-image",
         "supports_macos": True,
         "supports_windows": True,
         "supports_linux": True,
@@ -69,7 +70,7 @@ MULTIMODAL_ENGINES: list[dict[str, Any]] = [
     {
         "id": "video",
         "name": "Cosmic 视频生成引擎",
-        "subtitle": "文生视频 (T2V) · 图生视频 (I2V) · 异步任务队列与标准 MP4 API",
+        "subtitle": "文生视频 (T2V) · 图生视频 (I2V) · 异步任务队列与标准 MP4 导出 API",
         "capabilities": ["t2v", "i2v"],
         "api_endpoints": ["/v1/videos", "/v1/videos/{task_id}", "/v1/videos/{task_id}/content"],
         "min_vram_gib": 8,
@@ -80,9 +81,22 @@ MULTIMODAL_ENGINES: list[dict[str, Any]] = [
         "supports_linux": True,
     },
     {
+        "id": "speech",
+        "name": "Cosmic 语音与克隆引擎",
+        "subtitle": "TTS 自然配音 · 3秒零样本声音克隆 · ASR 高精度语音识别与 SRT 字幕",
+        "capabilities": ["tts", "voice_clone", "asr"],
+        "api_endpoints": ["/v1/audio/speech", "/v1/audio/transcriptions", "/v1/audio/voices"],
+        "min_vram_gib": 2,
+        "min_mac_ram_gib": 8,
+        "venv_name": "cosmic-media-speech",
+        "supports_macos": True,
+        "supports_windows": True,
+        "supports_linux": True,
+    },
+    {
         "id": "digital_human",
         "name": "Cosmic 口播数字人引擎",
-        "subtitle": "人像照/循环底片 + 文本或语音 → 唇形同步口播视频与自动字幕",
+        "subtitle": "人像照/循环底片 + 语音或文本 → 真实神经唇形同步口播视频 MP4",
         "capabilities": ["digital_human", "lip_sync", "text_to_avatar"],
         "api_endpoints": [
             "/v1/digital-human/generations",
@@ -99,81 +113,94 @@ MULTIMODAL_ENGINES: list[dict[str, Any]] = [
     },
 ]
 
+# ---------------------------------------------------------------------------
+# Unified Built-In Curated Multimodal Model Catalog (All Real Open-Source Models!)
+# ---------------------------------------------------------------------------
+
 MULTIMODAL_MODELS: list[dict[str, Any]] = [
-    # --- Speech (TTS / Voice Clone / ASR) ---
+    # --- Image Generation (T2I / I2I) ---
     {
-        "id": "cosmic-speech-qwen3-tts",
-        "engine_id": "speech",
-        "capability": "tts",
-        "name": "Qwen3-TTS 1.7B（多语种配音与 3 秒克隆）",
-        "vendor": "qwen",
-        "size_gib": 1.8,
-        "min_vram_gib": 4,
-        "min_mac_ram_gib": 8,
-        "hf_repo": "Qwen/Qwen3-TTS-12Hz-1.7B-Base",
-        "mlx_repo": "mlx-community/Qwen3-TTS-12Hz-1.7B-Base-4bit",
-        "ms_repo": "Qwen/Qwen3-TTS-12Hz-1.7B-Base",
-        "license": "Apache-2.0",
-        "tags": ["中英日韩", "3秒声音克隆", "情绪控制"],
-        "summary": "通义最新多语种语音合成模型，3 秒参考音频即可零样本克隆音色，支持自然语言情绪指令。",
-        "default_voices": ["zh-female-warm", "zh-male-pro", "en-female-clear", "en-male-deep"],
-    },
-    {
-        "id": "cosmic-speech-kokoro",
-        "engine_id": "speech",
-        "capability": "tts",
-        "name": "Cosmic Speech Lite 82M（超轻极速播报）",
+        "id": "cosmic-image-flux2-klein-4b",
+        "engine_id": "image",
+        "capability": "image",
+        "modality": "image",
+        "name": "FLUX.2 Klein 4B（轻量高速写实生图）",
         "vendor": "cosmic",
-        "size_gib": 0.35,
-        "min_vram_gib": 1,
-        "min_mac_ram_gib": 8,
-        "hf_repo": "hexgrad/Kokoro-82M",
-        "mlx_repo": "mlx-community/Kokoro-82M-bf16",
-        "ms_repo": "AI-ModelScope/Kokoro-82M",
-        "license": "Apache-2.0",
-        "tags": ["82M极速", "低显存/CPU可用", "毫秒响应"],
-        "summary": "仅 82M 参数却拥有接近真人广播级的自然度，Mac 16G 与普通笔记本均可毫秒级批量出声。",
-        "default_voices": ["zf_xiaobei", "zf_xiaoni", "zm_yunxi", "af_heart", "am_michael"],
-    },
-    {
-        "id": "cosmic-speech-cosyvoice2",
-        "engine_id": "speech",
-        "capability": "tts",
-        "name": "CosyVoice 2.0（跨语种与方言声音克隆）",
-        "vendor": "qwen",
-        "size_gib": 2.4,
-        "min_vram_gib": 4,
+        "size_gib": 4.2,
+        "min_vram_gib": 8,
         "min_mac_ram_gib": 16,
-        "hf_repo": "FunAudioLLM/CosyVoice2-0.5B",
-        "mlx_repo": "FunAudioLLM/CosyVoice2-0.5B",
-        "ms_repo": "iic/CosyVoice2-0.5B",
+        "hf_repo": "black-forest-labs/FLUX.2-klein-4B",
+        "mlx_repo": "mlx-community/FLUX.2-klein-4B-4bit",
+        "ms_repo": "black-forest-labs/FLUX.2-klein-4B",
         "license": "Apache-2.0",
-        "tags": ["粤语/方言", "跨语种克隆", "口播首选"],
-        "summary": "中文口播与带货配音口碑之王，保留真人停顿、气口与方言韵律，适合搭配数字人口播。",
-        "default_voices": ["zh-anchor-cn", "zh-cantonese", "zh-storyteller"],
+        "tags": ["8G显存/16G Mac", "4步极速写实", "Apache-2.0商用"],
+        "summary": "新一代 4B 轻量级写实图像生成模型，消费级 8GB 显卡或 16GB 苹果芯片即可数秒直出高清照片级画面。",
+        "modes": ["t2i", "i2i"],
+        "default_size": "1024x1024",
     },
     {
-        "id": "cosmic-asr-whisper-turbo",
-        "engine_id": "speech",
-        "capability": "asr",
-        "name": "Whisper Large-v3-Turbo（极速语音识别与字幕）",
+        "id": "cosmic-image-z-image-turbo",
+        "engine_id": "image",
+        "capability": "image",
+        "modality": "image",
+        "name": "Z-Image-Turbo 6B（中英双语 8 步极速出图）",
+        "vendor": "qwen",
+        "size_gib": 6.5,
+        "min_vram_gib": 12,
+        "min_mac_ram_gib": 16,
+        "hf_repo": "Tongyi-MAI/Z-Image-Turbo",
+        "mlx_repo": "Tongyi-MAI/Z-Image-Turbo",
+        "ms_repo": "Tongyi-MAI/Z-Image-Turbo",
+        "license": "Apache-2.0",
+        "tags": ["中文提示词强", "8步蒸馏极速", "Apache-2.0商用"],
+        "summary": "通义 6B 单流 DiT 极速图像模型，中文排版与写实光影俱佳，16GB 显存/统一内存 8 步即可秒出成图。",
+        "modes": ["t2i"],
+        "default_size": "1024x1024",
+    },
+    {
+        "id": "cosmic-image-qwen-image",
+        "engine_id": "image",
+        "capability": "image",
+        "modality": "image",
+        "name": "Qwen-Image（中文海报文字与设计编辑天花板）",
+        "vendor": "qwen",
+        "size_gib": 14.5,
+        "min_vram_gib": 16,
+        "min_mac_ram_gib": 24,
+        "hf_repo": "Qwen/Qwen-Image",
+        "mlx_repo": "Qwen/Qwen-Image",
+        "ms_repo": "Qwen/Qwen-Image",
+        "license": "Apache-2.0",
+        "tags": ["汉字精准渲染", "电商海报设计", "T2I+编辑"],
+        "summary": "开源界中文文字渲染最强图像模型，电商主图、宣传海报、LOGO 字体与图文精准排版一步到位。",
+        "modes": ["t2i", "i2i"],
+        "default_size": "1024x1024",
+    },
+    {
+        "id": "cosmic-image-flux1-schnell",
+        "engine_id": "image",
+        "capability": "image",
+        "modality": "image",
+        "name": "FLUX.1-schnell（经典 4 步高速写实旗舰）",
         "vendor": "cosmic",
-        "size_gib": 1.6,
-        "min_vram_gib": 3,
-        "min_mac_ram_gib": 8,
-        "hf_repo": "openai/whisper-large-v3-turbo",
-        "mlx_repo": "mlx-community/whisper-large-v3-turbo",
-        "ms_repo": "AI-ModelScope/whisper-large-v3-turbo",
-        "license": "MIT",
-        "tags": ["100+语种", "自动SRT字幕", "4×实时转写"],
-        "summary": "高精度多语种 ASR 模型，支持一键输出纯文本、JSON 时间轴及标准 SRT 字幕文件。",
-        "default_voices": [],
+        "size_gib": 12.0,
+        "min_vram_gib": 12,
+        "min_mac_ram_gib": 24,
+        "hf_repo": "black-forest-labs/FLUX.1-schnell",
+        "mlx_repo": "dhairyashil/FLUX.1-schnell-mflux-4bit",
+        "ms_repo": "AI-ModelScope/FLUX.1-schnell",
+        "license": "Apache-2.0",
+        "tags": ["4步极速", "摄影写实", "生态最全"],
+        "summary": "广受好评的 4 步高速开源文生图旗舰，支持 Mac 原生 4-bit Metal 与 Windows/Linux CUDA 双加速。",
+        "modes": ["t2i"],
+        "default_size": "1024x1024",
     },
     # --- Video Generation (T2V / I2V) ---
     {
         "id": "cosmic-video-wan21-1.3b",
         "engine_id": "video",
         "capability": "video",
+        "modality": "video",
         "name": "Wan2.1-T2V-1.3B（轻量消费级文生视频）",
         "vendor": "qwen",
         "size_gib": 5.2,
@@ -192,6 +219,7 @@ MULTIMODAL_MODELS: list[dict[str, Any]] = [
         "id": "cosmic-video-wan22-5b",
         "engine_id": "video",
         "capability": "video",
+        "modality": "video",
         "name": "Wan2.2-TI2V-5B（文生 + 图生视频一体主力）",
         "vendor": "qwen",
         "size_gib": 11.5,
@@ -210,6 +238,7 @@ MULTIMODAL_MODELS: list[dict[str, Any]] = [
         "id": "cosmic-video-wan22-14b",
         "engine_id": "video",
         "capability": "video",
+        "modality": "video",
         "name": "Wan2.2-T2V-A14B MoE（电影级旗舰视频）",
         "vendor": "qwen",
         "size_gib": 28.0,
@@ -228,6 +257,7 @@ MULTIMODAL_MODELS: list[dict[str, Any]] = [
         "id": "cosmic-video-ltx",
         "engine_id": "video",
         "capability": "video",
+        "modality": "video",
         "name": "LTX-Video-0.9.7（极速分镜与图生视频）",
         "vendor": "cosmic",
         "size_gib": 6.4,
@@ -242,28 +272,85 @@ MULTIMODAL_MODELS: list[dict[str, Any]] = [
         "modes": ["t2v", "i2v"],
         "default_size": "768x512",
     },
-    # --- Koubo Digital Human (Talking-Head Lip Sync & Studio) ---
+    # --- Speech (TTS / Voice Clone / ASR) ---
     {
-        "id": "cosmic-avatar-studio",
-        "engine_id": "digital_human",
-        "capability": "digital_human",
-        "name": "Cosmic 极速图文口播引擎（全平台免重显卡）",
-        "vendor": "cosmic",
-        "size_gib": 0.05,
-        "min_vram_gib": 0,
+        "id": "cosmic-speech-qwen3-tts",
+        "engine_id": "speech",
+        "capability": "tts",
+        "modality": "speech",
+        "name": "Qwen3-TTS 1.7B（多语种配音与 3 秒克隆）",
+        "vendor": "qwen",
+        "size_gib": 1.8,
+        "min_vram_gib": 4,
         "min_mac_ram_gib": 8,
-        "hf_repo": "",
-        "mlx_repo": "",
-        "ms_repo": "",
-        "license": "Cosmic-Builtin",
-        "tags": ["开箱即用", "16G Mac 实时出片", "自动配音+字幕+声浪"],
-        "summary": "内置零等待口播视频流水线：上传人像照或底片视频 + 台词/录音，自动合成动态镜头推拉、呼吸动效、音频频谱与字幕成片。",
-        "builtin": True,
+        "hf_repo": "Qwen/Qwen3-TTS-12Hz-1.7B-Base",
+        "mlx_repo": "mlx-community/Qwen3-TTS-12Hz-1.7B-Base-4bit",
+        "ms_repo": "Qwen/Qwen3-TTS-12Hz-1.7B-Base",
+        "license": "Apache-2.0",
+        "tags": ["中英日韩", "3秒声音克隆", "情绪控制"],
+        "summary": "通义最新多语种语音合成模型，3 秒参考音频即可零样本克隆音色，支持自然语言情绪指令。",
+        "default_voices": ["zh-female-warm", "zh-male-pro", "en-female-clear", "en-male-deep"],
     },
+    {
+        "id": "cosmic-speech-kokoro",
+        "engine_id": "speech",
+        "capability": "tts",
+        "modality": "speech",
+        "name": "Cosmic Speech Lite 82M（超轻极速播报）",
+        "vendor": "cosmic",
+        "size_gib": 0.35,
+        "min_vram_gib": 1,
+        "min_mac_ram_gib": 8,
+        "hf_repo": "hexgrad/Kokoro-82M",
+        "mlx_repo": "mlx-community/Kokoro-82M-bf16",
+        "ms_repo": "AI-ModelScope/Kokoro-82M",
+        "license": "Apache-2.0",
+        "tags": ["82M极速", "低显存/CPU可用", "毫秒响应"],
+        "summary": "仅 82M 参数却拥有接近真人广播级的自然度，Mac 16G 与普通显卡均可毫秒级批量出声。",
+        "default_voices": ["zf_xiaobei", "zf_xiaoni", "zm_yunxi", "af_heart", "am_michael"],
+    },
+    {
+        "id": "cosmic-speech-cosyvoice2",
+        "engine_id": "speech",
+        "capability": "tts",
+        "modality": "speech",
+        "name": "CosyVoice 2.0（跨语种与方言声音克隆）",
+        "vendor": "qwen",
+        "size_gib": 2.4,
+        "min_vram_gib": 4,
+        "min_mac_ram_gib": 16,
+        "hf_repo": "FunAudioLLM/CosyVoice2-0.5B",
+        "mlx_repo": "FunAudioLLM/CosyVoice2-0.5B",
+        "ms_repo": "iic/CosyVoice2-0.5B",
+        "license": "Apache-2.0",
+        "tags": ["粤语/方言", "跨语种克隆", "口播首选"],
+        "summary": "中文口播与带货配音口碑之王，保留真人停顿、气口与方言韵律，适合搭配口播数字人。",
+        "default_voices": ["zh-anchor-cn", "zh-cantonese", "zh-storyteller"],
+    },
+    {
+        "id": "cosmic-asr-whisper-turbo",
+        "engine_id": "speech",
+        "capability": "asr",
+        "modality": "speech",
+        "name": "Whisper Large-v3-Turbo（极速语音识别与字幕）",
+        "vendor": "cosmic",
+        "size_gib": 1.6,
+        "min_vram_gib": 3,
+        "min_mac_ram_gib": 8,
+        "hf_repo": "openai/whisper-large-v3-turbo",
+        "mlx_repo": "mlx-community/whisper-large-v3-turbo",
+        "ms_repo": "AI-ModelScope/whisper-large-v3-turbo",
+        "license": "MIT",
+        "tags": ["100+语种", "自动SRT字幕", "4×实时转写"],
+        "summary": "高精度多语种 ASR 模型，支持一键输出纯文本、JSON 时间轴及标准 SRT 字幕文件。",
+        "default_voices": [],
+    },
+    # --- Koubo Digital Human (100% Real Neural Models Only — Zero Fake Built-In Slideshow!) ---
     {
         "id": "cosmic-avatar-musetalk",
         "engine_id": "digital_human",
         "capability": "digital_human",
+        "modality": "digital_human",
         "name": "Cosmic 实时唇形口播 v1.5（30 FPS 直播/口播）",
         "vendor": "cosmic",
         "size_gib": 3.8,
@@ -272,14 +359,16 @@ MULTIMODAL_MODELS: list[dict[str, Any]] = [
         "hf_repo": "TMElyralab/MuseTalk",
         "mlx_repo": "TMElyralab/MuseTalk",
         "ms_repo": "TMElyralab/MuseTalk",
+        "git_repo": "https://github.com/TMElyralab/MuseTalk.git",
         "license": "MIT",
         "tags": ["30FPS实时", "精准对口型", "MIT商用友好"],
-        "summary": "基于隐空间面部重绘的实时数字人口播引擎，输入人物底片视频或照片 + 语音，30+ FPS 极速生成自然对口型视频。",
+        "summary": "隐空间实时神经唇形同步模型，输入人物底片视频或照片 + 语音，30+ FPS 极速生成自然对口型视频。",
     },
     {
         "id": "cosmic-avatar-echomimic",
         "engine_id": "digital_human",
         "capability": "digital_human",
+        "modality": "digital_human",
         "name": "Cosmic 单图全驱动主播 v2（照片生全身口播）",
         "vendor": "cosmic",
         "size_gib": 7.6,
@@ -288,14 +377,16 @@ MULTIMODAL_MODELS: list[dict[str, Any]] = [
         "hf_repo": "BadToBest/EchoMimicV2",
         "mlx_repo": "BadToBest/EchoMimicV2",
         "ms_repo": "BadToBest/EchoMimicV2",
+        "git_repo": "https://github.com/antgroup/echomimic_v2.git",
         "license": "Apache-2.0",
         "tags": ["单张照片驱动", "自然眨眼+手势", "半身口播"],
-        "summary": "仅需 1 张静态正面照片即可驱动眨眼、头部微动、上半身手势与精准口型，零素材门槛打造个人口播 IP。",
+        "summary": "仅需 1 张静态正面照片即可通过神经网络驱动眨眼、头部微动、上半身手势与精准口型，零素材门槛打造口播 IP。",
     },
     {
         "id": "cosmic-avatar-latentsync",
         "engine_id": "digital_human",
         "capability": "digital_human",
+        "modality": "digital_human",
         "name": "Cosmic 超清影视口播 v1.6（512px 电影级对口型）",
         "vendor": "cosmic",
         "size_gib": 6.2,
@@ -304,9 +395,10 @@ MULTIMODAL_MODELS: list[dict[str, Any]] = [
         "hf_repo": "ByteDance/LatentSync-1.6",
         "mlx_repo": "ByteDance/LatentSync-1.6",
         "ms_repo": "ByteDance/LatentSync-1.6",
+        "git_repo": "https://github.com/bytedance/LatentSync.git",
         "license": "Apache-2.0",
         "tags": ["512px高清嘴部", "长视频不漂移", "精修成片"],
-        "summary": "高清 512×512 隐空间扩散唇形同步引擎，牙齿与口腔细节逼真、长口播无身份漂移，适合精品口播与多语种出海配音。",
+        "summary": "512×512 高清隐空间扩散唇形同步模型，牙齿与口腔细节逼真、长口播无身份漂移，适合精品口播与多语种配音。",
     },
 ]
 
@@ -390,7 +482,6 @@ def _safe_filename(name: str, fallback: str = "item") -> str:
 
 
 def _write_clean_tone_wav(out_path: Path, duration_s: float = 2.0, freq_hz: float = 220.0) -> None:
-    """Emergency pure-Python WAV generator when OS speech synthesizer is unavailable (e.g. headless Linux CI)."""
     sr = 24000
     n_samples = max(sr // 2, int(sr * max(0.5, min(15.0, duration_s))))
     with wave.open(str(out_path), "wb") as wf:
@@ -439,36 +530,6 @@ def _decode_b64_to_file(b64_data: str, dest_dir: Path, default_ext: str = ".bin"
     return out
 
 
-def _escape_ffmpeg_text(text: str) -> str:
-    return (
-        (text or "")
-        .replace("\\", "\\\\")
-        .replace(":", "\\:")
-        .replace("'", "\\'")
-        .replace("%", "\\%")
-        .replace("\n", " ")
-        .strip()
-    )
-
-
-def _find_cjk_font() -> str | None:
-    candidates = [
-        "/System/Library/Fonts/PingFang.ttc",
-        "/System/Library/Fonts/STHeiti Medium.ttc",
-        "/System/Library/Fonts/Hiragino Sans GB.ttc",
-        "/Library/Fonts/Arial Unicode.ttf",
-        "C:/Windows/Fonts/msyh.ttc",
-        "C:/Windows/Fonts/simhei.ttf",
-        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-        "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-    ]
-    for p in candidates:
-        if os.path.isfile(p):
-            return p
-    return None
-
-
 def _build_srt_from_text(text: str, total_seconds: float) -> str:
     clean = re.sub(r"\s+", " ", (text or "").strip())
     if not clean:
@@ -476,7 +537,6 @@ def _build_srt_from_text(text: str, total_seconds: float) -> str:
     parts = [p.strip() for p in re.split(r"[。！？!?；;\n]+", clean) if p.strip()]
     if not parts:
         parts = [clean]
-    # Split overly long sentences cleanly (~18 CJK chars per line)
     chunks: list[str] = []
     for p in parts:
         while len(p) > 20:
@@ -508,12 +568,12 @@ def _build_srt_from_text(text: str, total_seconds: float) -> str:
 
 
 # ---------------------------------------------------------------------------
-# MediaStudioManager
+# MediaStudioManager (Unified Image · Video · Speech · Digital Human)
 # ---------------------------------------------------------------------------
 
 
 class MediaStudioManager:
-    """Unified local multimodal engine manager for Cosmic vLLM (Speech · Video · Digital Human)."""
+    """Unified local multimodal engine & model manager across Windows, Linux, and macOS."""
 
     def __init__(
         self,
@@ -603,56 +663,64 @@ class MediaStudioManager:
             if sr.is_dir():
                 for child in sr.iterdir():
                     existing.add(child.name.lower())
-        if engine_id == "speech":
-            return bool({"mlx_audio", "mlx_whisper", "kokoro_onnx", "faster_whisper", "qwen_tts", "edge_tts", "imageio_ffmpeg"} & existing)
+        if engine_id == "image":
+            return bool({"mflux", "diffusers"} & existing)
         if engine_id == "video":
             return bool({"diffusers", "mlx_video"} & existing)
+        if engine_id == "speech":
+            return bool({"mlx_audio", "mlx_whisper", "kokoro_onnx", "faster_whisper", "qwen_tts"} & existing)
         if engine_id == "digital_human":
-            return bool({"imageio_ffmpeg", "cv2", "torch", "diffusers"} & existing) or (venv / "musetalk").is_dir()
+            return bool({"diffusers", "torch", "cv2"} & existing)
         return False
 
     def _model_dir(self, model_id: str) -> Path:
         return self.models_dir / model_id
 
     def _is_model_downloaded(self, model: dict[str, Any]) -> bool:
-        if model.get("builtin"):
-            return True
         mdir = self._model_dir(model["id"])
         if not mdir.is_dir():
             return False
+        if (mdir / ".cosmic_ready").is_file():
+            return True
         for p in mdir.rglob("*"):
             if p.is_file() and p.suffix.lower() in (".safetensors", ".bin", ".onnx", ".pt", ".pth", ".gguf", ".npz"):
                 return True
-        return (mdir / ".cosmic_ready").is_file()
+        return False
+
+    def delete_downloaded_model(self, model_id: str) -> bool:
+        meta = _model_meta(model_id)
+        if not meta:
+            return False
+        mdir = self._model_dir(meta["id"])
+        if not mdir.is_dir():
+            return False
+        shutil.rmtree(mdir, ignore_errors=True)
+        with self._lock:
+            self._download_states.pop(meta["id"], None)
+        if self._on_models_change:
+            try:
+                self._on_models_change()
+            except Exception:
+                pass
+        return True
 
     def _ffmpeg_path(self) -> str | None:
         return _find_ffmpeg(self._all_venvs())
 
     def get_ready_model_entries(self) -> list[dict[str, Any]]:
-        """Return OpenAI /v1/models compatible objects for all ready multimodal models."""
+        """Return OpenAI /v1/models compatible objects for all genuinely downloaded/ready multimodal models."""
         now = int(time.time())
         entries: list[dict[str, Any]] = []
-        speech_ready = self._is_engine_installed("speech") or platform.system().lower() == "darwin"
-        ffmpeg_ok = bool(self._ffmpeg_path())
-
         for m in MULTIMODAL_MODELS:
             eng_id = m["engine_id"]
-            eng_ok = self._is_engine_installed(eng_id)
-            downloaded = self._is_model_downloaded(m)
-            ready = False
-            if m.get("builtin"):
-                ready = ffmpeg_ok or eng_ok
-            elif eng_id == "speech" and (downloaded or (m["id"] == "cosmic-speech-kokoro" and speech_ready)):
-                ready = True
-            elif eng_ok and downloaded:
-                ready = True
-            if ready:
+            if self._is_model_downloaded(m):
                 entries.append({
                     "id": m["id"],
                     "object": "model",
                     "created": now,
                     "owned_by": f"cosmicvllm:media:{eng_id}",
                     "capability": m["capability"],
+                    "modality": m.get("modality") or eng_id,
                     "engine_id": eng_id,
                     "display_name": m["name"],
                 })
@@ -704,12 +772,12 @@ class MediaStudioManager:
                     "downloading": bool(dl.get("downloading")),
                     "download_progress": int(dl.get("progress") or (100 if downloaded else 0)),
                     "download_error": str(dl.get("error") or ""),
-                    "local_path": str(self._model_dir(mid)) if downloaded and not m.get("builtin") else "",
+                    "local_path": str(self._model_dir(mid)) if downloaded else "",
                     "fit": fit,
                     "fit_note": fit_note,
                 })
 
-            tasks_out = sorted(self._tasks.values(), key=lambda x: float(x.get("created_at") or 0), reverse=True)[:40]
+            tasks_out = sorted(self._tasks.values(), key=lambda x: float(x.get("created_at") or 0), reverse=True)[:50]
             voices_out = BUILTIN_VOICES + list(self._voices)
             avatars_out = list(self._avatars)
 
@@ -725,10 +793,10 @@ class MediaStudioManager:
             "tasks": tasks_out,
         }
 
-    # ---------------- 1-Click Isolated Engine Install ----------------
+    # ---------------- 1-Click Isolated Engine Install (Win / Linux / Mac) ----------------
 
     def install_engine(self, engine_id: str, edition: str = "windows") -> dict[str, Any]:
-        if engine_id not in ("speech", "video", "digital_human"):
+        if engine_id not in ("image", "video", "speech", "digital_human"):
             raise ValueError(f"Unknown multimodal engine: {engine_id}")
         with self._lock:
             cur = self._install_states.get(engine_id) or {}
@@ -783,40 +851,38 @@ class MediaStudioManager:
                         raise RuntimeError(r.stderr[-300:] or "创建虚拟环境失败")
 
             py = str(_venv_python(venv))
-            if engine_id == "speech":
+            if engine_id == "image":
+                if is_mac:
+                    pkgs = ["pillow", "numpy", "huggingface_hub", "mflux", "torch", "diffusers>=0.32.0", "transformers", "accelerate", "sentencepiece"]
+                else:
+                    pkgs = ["pillow", "numpy", "huggingface_hub", "torch", "diffusers>=0.32.0", "transformers", "accelerate", "sentencepiece", "safetensors"]
+            elif engine_id == "video":
+                pkgs = ["imageio-ffmpeg", "imageio", "pillow", "numpy", "huggingface_hub", "torch", "diffusers>=0.32.0", "transformers", "accelerate", "sentencepiece", "ftfy"]
+            elif engine_id == "speech":
                 if is_mac:
                     pkgs = ["imageio-ffmpeg", "soundfile", "numpy", "huggingface_hub", "mlx-audio", "mlx-whisper"]
                 else:
                     pkgs = ["imageio-ffmpeg", "soundfile", "numpy", "huggingface_hub", "kokoro-onnx", "faster-whisper"]
-            elif engine_id == "video":
-                if is_mac:
-                    pkgs = ["imageio-ffmpeg", "imageio", "pillow", "numpy", "huggingface_hub", "torch", "diffusers>=0.32.0", "transformers", "accelerate", "sentencepiece", "ftfy"]
-                else:
-                    pkgs = ["imageio-ffmpeg", "imageio", "pillow", "numpy", "huggingface_hub", "torch", "diffusers>=0.32.0", "transformers", "accelerate", "sentencepiece", "ftfy"]
             else:  # digital_human
-                pkgs = ["imageio-ffmpeg", "imageio", "pillow", "numpy", "huggingface_hub", "opencv-python-headless", "soundfile"]
-                if not is_mac:
-                    pkgs += ["torch", "diffusers>=0.31.0", "transformers", "accelerate"]
+                pkgs = ["imageio-ffmpeg", "imageio", "pillow", "numpy", "huggingface_hub", "opencv-python-headless", "soundfile", "torch", "diffusers>=0.31.0", "transformers", "accelerate", "einops", "omegaconf"]
 
             total = len(pkgs)
             for idx, pkg in enumerate(pkgs, start=1):
                 pct = 18 + int((idx / max(1, total)) * 75)
-                self._log_install(engine_id, f"安装组件 ({idx}/{total})…", progress=pct, message=f"安装组件 {idx}/{total}")
+                self._log_install(engine_id, f"安装引擎组件 ({idx}/{total})…", progress=pct, message=f"安装组件 {idx}/{total}")
                 cmd = ([uv, "pip", "install", "--python", py, pkg] if uv else [py, "-m", "pip", "install", "-U", pkg])
                 r = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=900)
                 if r.returncode != 0:
-                    # Fallback to official PyPI if mirror misses a wheel
                     fallback_env = dict(env)
                     fallback_env.pop("PIP_INDEX_URL", None)
                     fallback_env.pop("UV_DEFAULT_INDEX", None)
                     r2 = subprocess.run(cmd, env=fallback_env, capture_output=True, text=True, timeout=900)
                     if r2.returncode != 0:
                         self._log_install(engine_id, f"可选组件跳过: {(r2.stderr or r2.stdout)[-180:]}")
-                        # Core packages must succeed
-                        if pkg in ("imageio-ffmpeg", "diffusers>=0.32.0", "huggingface_hub"):
+                        if pkg in ("huggingface_hub", "diffusers>=0.32.0", "diffusers>=0.31.0"):
                             raise RuntimeError(scrub_media_log((r2.stderr or r2.stdout)[-240:]))
 
-            self._log_install(engine_id, "Cosmic 多模态运行环境初始化完成！", progress=100, message="已安装就绪")
+            self._log_install(engine_id, "Cosmic 专精引擎运行环境初始化完成！", progress=100, message="已安装就绪")
             with self._lock:
                 self._install_states[engine_id]["installing"] = False
             if self._on_models_change:
@@ -838,8 +904,6 @@ class MediaStudioManager:
         meta = _model_meta(model_id)
         if not meta:
             raise ValueError(f"Unknown multimodal model: {model_id}")
-        if meta.get("builtin"):
-            return {"ok": True, "already_ready": True, "model_id": meta["id"]}
         with self._lock:
             cur = self._download_states.get(meta["id"]) or {}
             if cur.get("downloading"):
@@ -856,7 +920,6 @@ class MediaStudioManager:
         repo_id = (meta.get("mlx_repo") if is_mac else meta.get("hf_repo")) or meta.get("hf_repo") or ""
         dest = self._model_dir(mid)
         dest.mkdir(parents=True, exist_ok=True)
-        # Prefer engine venv python or cosmic-mlx-venv or current python
         py_cands = [
             _venv_python(self._engine_venv(meta["engine_id"])),
             _venv_python(self.runtimes_dir / "cosmic-mlx-venv"),
@@ -869,20 +932,31 @@ class MediaStudioManager:
 
         try:
             with self._lock:
-                self._download_states[mid]["progress"] = 15
+                self._download_states[mid]["progress"] = 12
+            # If digital human model declares an upstream inference repo, clone it cleanly into dest/repo
+            git_repo = str(meta.get("git_repo") or "").strip()
+            if git_repo and shutil.which("git") and not (dest / "repo" / ".git").is_dir():
+                subprocess.run(["git", "clone", "--depth", "1", git_repo, str(dest / "repo")], capture_output=True, text=True, timeout=300)
+
+            with self._lock:
+                self._download_states[mid]["progress"] = 25
+            weights_dest = (dest / "weights") if git_repo else dest
+            weights_dest.mkdir(parents=True, exist_ok=True)
             script = (
                 "from huggingface_hub import snapshot_download; "
-                f"snapshot_download({repo_id!r}, local_dir={str(dest)!r}, ignore_patterns=['*.md', '.gitattributes'])"
+                f"snapshot_download({repo_id!r}, local_dir={str(weights_dest)!r}, ignore_patterns=['*.md', '.gitattributes'])"
             )
             r = subprocess.run([py, "-c", script], env=env, capture_output=True, text=True, timeout=3600)
             if r.returncode != 0:
-                # Retry against upstream HF if mirror failed
                 env2 = dict(env)
                 env2["HF_ENDPOINT"] = "https://huggingface.co"
                 r2 = subprocess.run([py, "-c", script], env=env2, capture_output=True, text=True, timeout=3600)
                 if r2.returncode != 0:
                     raise RuntimeError(scrub_media_log((r2.stderr or r2.stdout)[-300:]))
-            (dest / ".cosmic_ready").write_text(json.dumps({"model_id": mid, "repo_id": repo_id, "ts": time.time()}), encoding="utf-8")
+            (dest / ".cosmic_ready").write_text(
+                json.dumps({"model_id": mid, "repo_id": repo_id, "engine_id": meta["engine_id"], "ts": time.time()}),
+                encoding="utf-8",
+            )
             with self._lock:
                 self._download_states[mid] = {"downloading": False, "progress": 100, "error": ""}
             if self._on_models_change:
@@ -986,7 +1060,279 @@ class MediaStudioManager:
             return Path(found["path"])
         return None
 
-    # ---------------- Pillar 1: Speech TTS & ASR ----------------
+    # ---------------- Pillar 1: Image Generation (T2I / I2I -> /v1/images/generations) ----------------
+
+    def submit_image_job(
+        self,
+        *,
+        prompt: str,
+        model: str = "cosmic-image-flux2-klein-4b",
+        negative_prompt: str = "",
+        image_base64: str = "",
+        size: str = "1024x1024",
+        steps: int = 8,
+        guidance_scale: float = 3.5,
+        seed: int | None = None,
+        auto_eject_llm: bool = True,
+    ) -> dict[str, Any]:
+        clean_prompt = (prompt or "").strip()
+        if not clean_prompt:
+            raise ValueError("图片提示词 prompt 不能为空")
+        meta = _model_meta(model) or _model_meta("cosmic-image-flux2-klein-4b")
+        assert meta is not None
+        task_id = f"img_{uuid.uuid4().hex[:10]}"
+        w, h = 1024, 1024
+        m_sz = re.match(r"^\s*(\d+)\s*[xX×]\s*(\d+)\s*$", size or "")
+        if m_sz:
+            w = max(256, min(2048, (int(m_sz.group(1)) // 16) * 16))
+            h = max(256, min(2048, (int(m_sz.group(2)) // 16) * 16))
+        steps_clamped = max(1, min(60, int(steps or 8)))
+        mode = "i2i" if image_base64 else "t2i"
+
+        task_dir = self.outputs_dir / task_id
+        task_dir.mkdir(parents=True, exist_ok=True)
+        in_img_path = ""
+        if image_base64:
+            in_img_path = str(_decode_b64_to_file(image_base64, task_dir, ".png"))
+
+        task = {
+            "id": task_id,
+            "object": "image",
+            "kind": "image",
+            "mode": mode,
+            "model": meta["id"],
+            "model_name": meta["name"],
+            "prompt": clean_prompt,
+            "negative_prompt": (negative_prompt or "").strip(),
+            "size": f"{w}x{h}",
+            "width": w,
+            "height": h,
+            "steps": steps_clamped,
+            "guidance_scale": float(guidance_scale or 3.5),
+            "seed": int(seed) if seed is not None else int(time.time()) % 1000000,
+            "status": "queued",
+            "progress": 0,
+            "stage": "排队等待图像生成引擎就绪…",
+            "error": "",
+            "created_at": int(time.time()),
+            "finished_at": None,
+            "output_path": str(task_dir / f"{task_id}.png"),
+            "content_url": f"/v1/images/{task_id}/content",
+            "input_image_path": in_img_path,
+            "logs": [],
+        }
+        with self._lock:
+            self._tasks[task_id] = task
+        self._save_state()
+
+        th = threading.Thread(
+            target=self._run_image_worker,
+            args=(task_id, meta, auto_eject_llm),
+            daemon=True,
+            name=f"cosmic-img-{task_id}",
+        )
+        th.start()
+        return self._public_task(task)
+
+    def _run_image_worker(self, task_id: str, meta: dict[str, Any], auto_eject_llm: bool) -> None:
+        with self._lock:
+            t = dict(self._tasks.get(task_id) or {})
+        if not t:
+            return
+        try:
+            self._update_task(task_id, status="in_progress", progress=6, stage="检查 Cosmic 图像生成引擎环境…")
+            if auto_eject_llm and self._on_eject_llm:
+                try:
+                    self._on_eject_llm()
+                    self._update_task(task_id, log_line="已自动卸载文本大模型释放显存/统一内存")
+                except Exception:
+                    pass
+
+            img_py = _venv_python(self._engine_venv("image"))
+            if not img_py.is_file() or not self._is_engine_installed("image"):
+                raise RuntimeError("请先在「引擎与组件」或「多模态工坊」一键初始化「Cosmic 图像生成引擎」。")
+            model_dir = self._model_dir(meta["id"])
+            if not self._is_model_downloaded(meta):
+                raise RuntimeError(f"图片模型「{meta['name']}」尚未下载，请先在「模型广场」一键下载权重。")
+
+            out_png = t["output_path"]
+            is_mac = _is_apple_silicon()
+            runner_py = Path(out_png).parent / "run_image.py"
+            runner_py.write_text(
+                f"""import os, sys
+from PIL import Image
+
+model_dir = {str(model_dir)!r}
+out_png = {str(out_png)!r}
+prompt = {t['prompt']!r}
+neg = {t['negative_prompt']!r}
+w, h = {int(t['width'])}, {int(t['height'])}
+steps = {int(t['steps'])}
+guidance = {float(t['guidance_scale'])}
+seed = {int(t['seed'])}
+in_img = {str(t.get('input_image_path') or '')!r}
+is_mac = {bool(is_mac)!r}
+model_id = {meta['id']!r}
+
+if is_mac and "flux" in model_id.lower():
+    try:
+        from mflux.flux.flux import Flux1
+        from mflux.config.config import Config
+        print("PROGRESS 20 加载 Apple Silicon 原生 4-bit 图像权重…", flush=True)
+        variant = "schnell" if "schnell" in model_id.lower() else "dev"
+        flux = Flux1.from_name(model_name=variant, quantize=4, local_path=model_dir)
+        print("PROGRESS 45 Metal 原生扩散出图中…", flush=True)
+        cfg = Config(num_inference_steps=steps, height=h, width=w, guidance=guidance)
+        gen_img = flux.generate_image(seed=seed, prompt=prompt, config=cfg)
+        gen_img.save(path=out_png)
+        print("PROGRESS 100 图片生成完成！", flush=True)
+        sys.exit(0)
+    except Exception as e:
+        print(f"Apple 原生快速通道回退至通用扩散引擎: {{e}}", flush=True)
+
+import torch
+from diffusers import AutoPipelineForText2Image, AutoPipelineForImage2Image
+
+device = "cuda" if torch.cuda.is_available() else ("mps" if getattr(torch.backends, "mps", None) and torch.backends.mps.is_available() else "cpu")
+dtype = torch.bfloat16 if device in ("cuda", "mps") else torch.float32
+print(f"PROGRESS 20 加载图像生成权重 ({{device}})…", flush=True)
+cls = AutoPipelineForImage2Image if in_img else AutoPipelineForText2Image
+pipe = cls.from_pretrained(model_dir, torch_dtype=dtype)
+if device == "cuda":
+    pipe.enable_model_cpu_offload()
+else:
+    pipe.to(device)
+if hasattr(pipe, "vae") and hasattr(pipe.vae, "enable_tiling"):
+    pipe.vae.enable_tiling()
+
+gen = torch.Generator(device="cpu").manual_seed(seed)
+
+def _cb(_pipe, step_idx, _ts, cb_kwargs):
+    pct = 25 + int(((step_idx + 1) / max(1, steps)) * 68)
+    print(f"PROGRESS {{pct}} 扩散采样第 {{step_idx + 1}}/{{steps}} 步…", flush=True)
+    return cb_kwargs
+
+kwargs = dict(
+    prompt=prompt,
+    width=w,
+    height=h,
+    num_inference_steps=steps,
+    guidance_scale=guidance,
+    generator=gen,
+)
+if neg:
+    kwargs["negative_prompt"] = neg
+if in_img:
+    kwargs["image"] = Image.open(in_img).convert("RGB").resize((w, h))
+try:
+    result = pipe(**kwargs, callback_on_step_end=_cb)
+except TypeError:
+    result = pipe(**kwargs)
+img = result.images[0]
+img.save(out_png)
+print("PROGRESS 100 图片生成完成！", flush=True)
+""",
+                encoding="utf-8",
+            )
+
+            env = os.environ.copy()
+            env["PYTHONUNBUFFERED"] = "1"
+            env["DO_NOT_TRACK"] = "1"
+            proc = subprocess.Popen(
+                [str(img_py), str(runner_py)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                errors="replace",
+                env=env,
+                start_new_session=True,
+            )
+            with self._lock:
+                self._task_procs[task_id] = proc
+            if proc.stdout:
+                for line in proc.stdout:
+                    m_p = re.match(r"^PROGRESS\s+(\d+)\s*(.*)$", line.strip())
+                    if m_p:
+                        self._update_task(task_id, progress=min(99, int(m_p.group(1))), stage=m_p.group(2).strip(), log_line=m_p.group(2).strip())
+                    else:
+                        self._update_task(task_id, log_line=line)
+            rc = proc.wait()
+            with self._lock:
+                self._task_procs.pop(task_id, None)
+            if rc != 0 or not os.path.isfile(out_png):
+                raise RuntimeError(f"图像渲染进程退出 (code {rc})，请查看日志（如显存不足请调小分辨率或换用 FLUX.2 Klein 4B）。")
+
+            self._update_task(
+                task_id,
+                status="completed",
+                progress=100,
+                stage="图片已生成就绪",
+                finished_at=int(time.time()),
+                size_bytes=os.path.getsize(out_png),
+            )
+        except Exception as e:
+            self._update_task(
+                task_id,
+                status="failed",
+                stage="生成失败",
+                error=scrub_media_log(str(e))[:320],
+                finished_at=int(time.time()),
+                log_line=f"错误: {e}",
+            )
+        finally:
+            self._save_state()
+
+    def generate_image_sync(
+        self,
+        *,
+        prompt: str,
+        model: str = "cosmic-image-flux2-klein-4b",
+        negative_prompt: str = "",
+        image_base64: str = "",
+        size: str = "1024x1024",
+        steps: int = 8,
+        guidance_scale: float = 3.5,
+        seed: int | None = None,
+        response_format: str = "url",
+        auto_eject_llm: bool = True,
+        timeout_s: float = 300.0,
+    ) -> dict[str, Any]:
+        """OpenAI /v1/images/generations synchronous wrapper returning standard {created, data: [...]}."""
+        job = self.submit_image_job(
+            prompt=prompt,
+            model=model,
+            negative_prompt=negative_prompt,
+            image_base64=image_base64,
+            size=size,
+            steps=steps,
+            guidance_scale=guidance_scale,
+            seed=seed,
+            auto_eject_llm=auto_eject_llm,
+        )
+        tid = job["id"]
+        deadline = time.time() + timeout_s
+        while time.time() < deadline:
+            cur = self.get_task(tid)
+            if cur and cur["status"] in ("completed", "failed"):
+                if cur["status"] == "failed":
+                    raise RuntimeError(cur.get("error") or "图片生成失败")
+                out = self.get_task_output_path(tid)
+                item: dict[str, Any] = {
+                    "task_id": tid,
+                    "url": cur["content_url"],
+                    "revised_prompt": prompt,
+                }
+                if response_format == "b64_json" and out and out.is_file():
+                    item["b64_json"] = base64.b64encode(out.read_bytes()).decode("ascii")
+                return {
+                    "created": int(cur.get("created_at") or time.time()),
+                    "model": cur["model"],
+                    "data": [item],
+                }
+            time.sleep(0.25)
+        raise RuntimeError("图像生成超时，请前往多模态工坊查看进度。")
+
+    # ---------------- Pillar 2: Speech TTS & ASR ----------------
 
     def synthesize_speech(
         self,
@@ -1000,7 +1346,6 @@ class MediaStudioManager:
         ref_text: str = "",
         instruct: str = "",
     ) -> tuple[bytes, str, dict[str, Any]]:
-        """Synthesize speech audio locally. Returns (audio_bytes, media_type, metadata)."""
         clean_text = (text or "").strip()
         if not clean_text:
             raise ValueError("输入文本不能为空")
@@ -1009,7 +1354,6 @@ class MediaStudioManager:
             fmt = "wav"
         spd = max(0.5, min(2.0, float(speed or 1.0)))
 
-        # Resolve custom voice reference if passed
         ref_audio_path: Path | None = None
         resolved_ref_text = (ref_text or "").strip()
         tmp_dir = Path(tempfile.mkdtemp(prefix="cosmic-tts-"))
@@ -1030,8 +1374,8 @@ class MediaStudioManager:
             meta = _model_meta(model) or _model_meta("cosmic-speech-kokoro")
             model_dir = self._model_dir(meta["id"]) if meta else None
 
-            # 1. Try native Apple MLX-Audio neural TTS if installed + downloaded
-            if _is_apple_silicon() and speech_py.is_file() and model_dir and self._is_model_downloaded(meta):
+            # 1. Native Apple Silicon MLX-Audio neural TTS (when installed + downloaded)
+            if _is_apple_silicon() and speech_py.is_file() and model_dir and meta and self._is_model_downloaded(meta):
                 try:
                     cmd = [
                         str(speech_py), "-m", "mlx_audio.tts.generate",
@@ -1052,7 +1396,7 @@ class MediaStudioManager:
                 except Exception:
                     pass
 
-            # 2. Try macOS native neural-quality `say` + `afconvert` (zero-dependency crisp Chinese/English audio on Mac)
+            # 2. OS speech synthesizer fallback when neural speech weights aren't downloaded yet
             if not out_wav.is_file() and platform.system().lower() == "darwin" and shutil.which("say"):
                 builtin_v = next((v for v in BUILTIN_VOICES if v["id"] == voice), None)
                 mac_voice = (builtin_v or {}).get("macos_voice") or ("Tingting" if re.search(r"[\u4e00-\u9fff]", clean_text) else "Samantha")
@@ -1065,34 +1409,17 @@ class MediaStudioManager:
                     timeout=90,
                 )
                 if r_say.returncode != 0:
-                    # Retry with system default voice
-                    r_say = subprocess.run(
-                        ["say", "-r", str(rate_wpm), "-o", str(aiff_path), clean_text],
-                        capture_output=True,
-                        text=True,
-                        timeout=90,
-                    )
+                    r_say = subprocess.run(["say", "-r", str(rate_wpm), "-o", str(aiff_path), clean_text], capture_output=True, text=True, timeout=90)
                 if r_say.returncode == 0 and aiff_path.is_file():
                     if shutil.which("afconvert"):
-                        r_cv = subprocess.run(
-                            ["afconvert", "-f", "WAVE", "-d", "LEI16@24000", str(aiff_path), str(out_wav)],
-                            capture_output=True,
-                            text=True,
-                            timeout=30,
-                        )
+                        r_cv = subprocess.run(["afconvert", "-f", "WAVE", "-d", "LEI16@24000", str(aiff_path), str(out_wav)], capture_output=True, timeout=30)
                         if r_cv.returncode == 0 and out_wav.is_file():
-                            engine_used = "cosmic_macos_instant_tts"
+                            engine_used = "cosmic_system_preview_tts"
                     elif self._ffmpeg_path():
-                        r_ff = subprocess.run(
-                            [self._ffmpeg_path(), "-y", "-i", str(aiff_path), "-ar", "24000", "-ac", "1", str(out_wav)],
-                            capture_output=True,
-                            text=True,
-                            timeout=30,
-                        )
+                        r_ff = subprocess.run([self._ffmpeg_path(), "-y", "-i", str(aiff_path), "-ar", "24000", "-ac", "1", str(out_wav)], capture_output=True, timeout=30)
                         if r_ff.returncode == 0 and out_wav.is_file():
-                            engine_used = "cosmic_macos_instant_tts"
+                            engine_used = "cosmic_system_preview_tts"
 
-            # 3. Windows PowerShell System.Speech fallback for instant preview
             if not out_wav.is_file() and platform.system().lower() == "windows":
                 ps_script = (
                     "Add-Type -AssemblyName System.Speech; "
@@ -1100,22 +1427,15 @@ class MediaStudioManager:
                     f"$s.SetOutputToWaveFile('{str(out_wav)}'); "
                     "$s.Speak([Console]::In.ReadToEnd()); $s.Dispose();"
                 )
-                r_ps = subprocess.run(
-                    ["powershell", "-NoProfile", "-Command", ps_script],
-                    input=clean_text,
-                    capture_output=True,
-                    text=True,
-                    timeout=60,
-                )
+                r_ps = subprocess.run(["powershell", "-NoProfile", "-Command", ps_script], input=clean_text, capture_output=True, text=True, timeout=60)
                 if r_ps.returncode == 0 and out_wav.is_file():
-                    engine_used = "cosmic_windows_instant_tts"
+                    engine_used = "cosmic_system_preview_tts"
 
-            # 4. Linux espeak-ng / pure-Python WAV fallback
-            if not out_wav.is_file():
-                if shutil.which("espeak-ng"):
-                    r_es = subprocess.run(["espeak-ng", "-w", str(out_wav), clean_text], capture_output=True, timeout=30)
-                    if r_es.returncode == 0 and out_wav.is_file():
-                        engine_used = "cosmic_linux_instant_tts"
+            if not out_wav.is_file() and shutil.which("espeak-ng"):
+                r_es = subprocess.run(["espeak-ng", "-w", str(out_wav), clean_text], capture_output=True, timeout=30)
+                if r_es.returncode == 0 and out_wav.is_file():
+                    engine_used = "cosmic_system_preview_tts"
+
             if not out_wav.is_file():
                 est_sec = max(1.2, min(12.0, len(clean_text) / 5.5))
                 _write_clean_tone_wav(out_wav, duration_s=est_sec)
@@ -1126,11 +1446,7 @@ class MediaStudioManager:
                 ff = self._ffmpeg_path()
                 if ff:
                     out_mp3 = tmp_dir / "speech.mp3"
-                    r_mp3 = subprocess.run(
-                        [ff, "-y", "-i", str(out_wav), "-codec:a", "libmp3lame", "-b:a", "192k", str(out_mp3)],
-                        capture_output=True,
-                        timeout=45,
-                    )
+                    r_mp3 = subprocess.run([ff, "-y", "-i", str(out_wav), "-codec:a", "libmp3lame", "-b:a", "192k", str(out_mp3)], capture_output=True, timeout=45)
                     if r_mp3.returncode == 0 and out_mp3.is_file():
                         return out_mp3.read_bytes(), "audio/mpeg", {
                             "model": model,
@@ -1163,7 +1479,7 @@ class MediaStudioManager:
             raise ValueError("音频文件为空")
         speech_py = _venv_python(self._engine_venv("speech"))
         if not speech_py.is_file():
-            raise RuntimeError("请先在「多模态工坊 → 引擎与模型」一键初始化 Cosmic 语音引擎后再调用 ASR 语音识别。")
+            raise RuntimeError("请先在「引擎与组件」一键初始化 Cosmic 语音与克隆引擎后再调用 ASR 语音识别。")
 
         tmp_dir = Path(tempfile.mkdtemp(prefix="cosmic-asr-"))
         try:
@@ -1176,7 +1492,7 @@ class MediaStudioManager:
             if _is_apple_silicon():
                 repo_or_path = str(model_dir) if model_dir else "mlx-community/whisper-large-v3-turbo"
                 code = (
-                    "import json, sys; import mlx_whisper; "
+                    "import json; import mlx_whisper; "
                     f"res = mlx_whisper.transcribe({str(in_path)!r}, path_or_hf_repo={repo_or_path!r}"
                     + (f", language={language!r}" if language else "")
                     + (f", initial_prompt={prompt!r}" if prompt else "")
@@ -1218,7 +1534,7 @@ class MediaStudioManager:
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
-    # ---------------- Pillar 2: Async Video Generation (T2V / I2V) ----------------
+    # ---------------- Pillar 3: Async Video Generation (T2V / I2V) ----------------
 
     def submit_video_job(
         self,
@@ -1326,17 +1642,15 @@ class MediaStudioManager:
 
             video_py = _venv_python(self._engine_venv("video"))
             if not video_py.is_file() or not self._is_engine_installed("video"):
-                raise RuntimeError("请先在「多模态工坊 → 引擎与模型」一键安装「Cosmic 视频生成引擎」。")
+                raise RuntimeError("请先在「引擎与组件」或「多模态工坊」一键安装「Cosmic 视频生成引擎」。")
             model_dir = self._model_dir(meta["id"])
             if not self._is_model_downloaded(meta):
-                raise RuntimeError(f"视频模型「{meta['name']}」尚未下载，请先点击一键下载权重。")
+                raise RuntimeError(f"视频模型「{meta['name']}」尚未下载，请先在「模型广场」一键下载权重。")
 
             out_mp4 = t["output_path"]
             num_frames = max(17, min(121, int(t["seconds"]) * int(t["fps"]) + 1))
-            # Wan/LTX expect (4k+1) or (8k+1) frames
             num_frames = ((num_frames - 1) // 4) * 4 + 1
             is_ltx = "ltx" in meta["id"].lower()
-            is_i2v = bool(t.get("input_image_path"))
 
             runner_py = Path(out_mp4).parent / "run_video.py"
             runner_py.write_text(
@@ -1359,7 +1673,7 @@ is_ltx = {bool(is_ltx)!r}
 
 device = "cuda" if torch.cuda.is_available() else ("mps" if getattr(torch.backends, "mps", None) and torch.backends.mps.is_available() else "cpu")
 dtype = torch.bfloat16 if device in ("cuda", "mps") else torch.float32
-print(f"PROGRESS 15 加载视频生成权重 ({{device}})...", flush=True)
+print(f"PROGRESS 15 加载视频生成权重 ({{device}})…", flush=True)
 
 if is_ltx:
     from diffusers import LTXPipeline, LTXImageToVideoPipeline
@@ -1432,7 +1746,7 @@ print("PROGRESS 100 视频生成完成！", flush=True)
             with self._lock:
                 self._task_procs.pop(task_id, None)
             if rc != 0 or not os.path.isfile(out_mp4):
-                raise RuntimeError(f"视频渲染进程退出 (code {rc})，请查看日志（如显存不足请降低分辨率或选用 1.3B 轻量模型）。")
+                raise RuntimeError(f"视频渲染进程退出 (code {rc})，请查看日志（如显存不足请降低分辨率或选用 Wan2.1-1.3B 轻量模型）。")
 
             self._update_task(
                 task_id,
@@ -1454,12 +1768,12 @@ print("PROGRESS 100 视频生成完成！", flush=True)
         finally:
             self._save_state()
 
-    # ---------------- Pillar 3: Koubo Digital Human (Talking-Head) ----------------
+    # ---------------- Pillar 4: Real Neural Koubo Digital Human (Zero Fake Built-In Slideshow!) ----------------
 
     def submit_digital_human_job(
         self,
         *,
-        model: str = "cosmic-avatar-studio",
+        model: str = "cosmic-avatar-musetalk",
         avatar_id: str = "",
         avatar_image_base64: str = "",
         avatar_video_base64: str = "",
@@ -1469,12 +1783,10 @@ print("PROGRESS 100 视频生成完成！", flush=True)
         audio_base64: str = "",
         aspect_ratio: str = "9:16",
         resolution: str = "720p",
-        subtitle: bool = True,
         fps: int = 25,
-        title_badge: str = "",
-        auto_eject_llm: bool = False,
+        auto_eject_llm: bool = True,
     ) -> dict[str, Any]:
-        meta = _model_meta(model) or _model_meta("cosmic-avatar-studio")
+        meta = _model_meta(model) or _model_meta("cosmic-avatar-musetalk")
         assert meta is not None
         if not (text.strip() or audio_base64):
             raise ValueError("请提供口播文案 text 或驱动音频 audio_base64")
@@ -1513,8 +1825,6 @@ print("PROGRESS 100 视频生成完成！", flush=True)
             ("1:1", "1080p"): (1080, 1080),
         }
         w, h = dim_map.get((ar, res_key), (720, 1280))
-        w = (w // 2) * 2
-        h = (h // 2) * 2
 
         task = {
             "id": task_id,
@@ -1533,11 +1843,9 @@ print("PROGRESS 100 视频生成完成！", flush=True)
             "width": w,
             "height": h,
             "fps": max(20, min(30, int(fps or 25))),
-            "subtitle": bool(subtitle),
-            "title_badge": (title_badge or "").strip()[:36],
             "status": "queued",
             "progress": 0,
-            "stage": "排队等待口播数字人引擎…",
+            "stage": "排队等待神经口播数字人引擎…",
             "error": "",
             "created_at": int(time.time()),
             "finished_at": None,
@@ -1565,18 +1873,25 @@ print("PROGRESS 100 视频生成完成！", flush=True)
             return
         task_dir = Path(t["output_path"]).parent
         try:
-            self._update_task(task_id, status="in_progress", progress=8, stage="准备口播音频轨…")
-            if auto_eject_llm and not meta.get("builtin") and self._on_eject_llm:
+            self._update_task(task_id, status="in_progress", progress=8, stage="检查神经口播引擎与权重…")
+            if auto_eject_llm and self._on_eject_llm:
                 try:
                     self._on_eject_llm()
-                    self._update_task(task_id, log_line="已自动卸载文本推理模型以释放显存")
+                    self._update_task(task_id, log_line="已自动卸载文本推理模型释放显存/统一内存")
                 except Exception:
                     pass
+
+            avatar_py = _venv_python(self._engine_venv("digital_human"))
+            if not avatar_py.is_file() or not self._is_engine_installed("digital_human"):
+                raise RuntimeError("请先在「引擎与组件」或「多模态工坊」一键初始化「Cosmic 口播数字人引擎」。")
+            model_dir = self._model_dir(meta["id"])
+            if not self._is_model_downloaded(meta):
+                raise RuntimeError(f"口播数字人模型「{meta['name']}」权重尚未下载，请先在「模型广场」一键下载。")
 
             # Step 1: Produce speech audio if user supplied text instead of pre-recorded audio
             audio_path = Path(t["audio_in_path"]) if t.get("audio_in_path") else (task_dir / "voiceover.wav")
             if not t.get("audio_in_path"):
-                self._update_task(task_id, progress=18, stage="正在调用 Cosmic 语音引擎合成配音…", log_line=f"文本直出口播：调用 {t['tts_model']} 合成配音")
+                self._update_task(task_id, progress=18, stage="正在调用 Cosmic 语音引擎合成配音…")
                 wav_bytes, _mime, tts_meta = self.synthesize_speech(
                     text=t["text"],
                     model=t["tts_model"],
@@ -1584,178 +1899,109 @@ print("PROGRESS 100 视频生成完成！", flush=True)
                     response_format="wav",
                 )
                 audio_path.write_bytes(wav_bytes)
-                self._update_task(task_id, progress=38, log_line=f"配音完成（{tts_meta.get('duration_s', 0)}s · {tts_meta.get('engine')}）")
-            else:
-                self._update_task(task_id, progress=35, log_line="已加载用户上传的驱动音频")
+                self._update_task(task_id, progress=32, log_line=f"配音完成（{tts_meta.get('duration_s', 0)}s）")
 
             dur_s = _wav_duration_seconds(audio_path) or 3.5
-
-            # Step 2: Check if user selected neural lip-sync engine (MuseTalk / EchoMimic / LatentSync)
             avatar_src = Path(t["avatar_path"])
-            if not meta.get("builtin"):
-                avatar_py = _venv_python(self._engine_venv("digital_human"))
-                if not avatar_py.is_file() or not self._is_engine_installed("digital_human"):
-                    raise RuntimeError(
-                        f"请先在「多模态工坊 → 引擎与模型」一键安装「Cosmic 口播数字人引擎」与「{meta['name']}」权重，"
-                        "或切换为内置「Cosmic 极速图文口播引擎」立即出片。"
-                    )
-                if not self._is_model_downloaded(meta):
-                    raise RuntimeError(f"模型「{meta['name']}」权重尚未下载，请先一键下载，或切换为内置极速图文口播引擎。")
-                # Dispatch real neural lip-sync inference if model inference entrypoint exists inside model_dir
-                model_dir = self._model_dir(meta["id"])
-                neural_out = task_dir / "neural_lipsync.mp4"
-                entry_script = next(
-                    (
-                        p
-                        for p in (
-                            model_dir / "cosmic_infer.py",
-                            model_dir / "inference.py",
-                            model_dir / "scripts" / "inference.py",
-                        )
-                        if p.is_file()
-                    ),
-                    None,
-                )
-                if entry_script is not None:
-                    self._update_task(task_id, progress=46, stage=f"正在运行 {meta['name']} 神经唇形同步渲染…")
-                    r_n = subprocess.run(
-                        [
-                            str(avatar_py),
-                            str(entry_script),
-                            "--avatar", str(avatar_src),
-                            "--audio", str(audio_path),
-                            "--output", str(neural_out),
-                            "--model-dir", str(model_dir),
-                        ],
-                        capture_output=True,
-                        text=True,
-                        timeout=600,
-                    )
-                    if r_n.returncode == 0 and neural_out.is_file():
-                        avatar_src = neural_out
-                        self._update_task(task_id, progress=72, log_line=f"{meta['name']} 神经唇形驱动完成，进入高清封装")
-                    else:
-                        raise RuntimeError(scrub_media_log((r_n.stderr or r_n.stdout)[-320:]) or "神经口播推理失败")
-                else:
-                    raise RuntimeError(
-                        f"已检测到「{meta['name']}」权重目录，但未找到对应的推理入口脚本。"
-                        "请重新下载该模型包，或选用「Cosmic 极速图文口播引擎」立即合成成片。"
-                    )
-
-            # Step 3: Render MP4 with ffmpeg (portrait ken-burns / video loop + real-time voice waveform + subtitle burn-in)
-            ff = self._ffmpeg_path()
-            if not ff:
-                raise RuntimeError("未检测到 FFmpeg 组件，请在「多模态工坊 → 引擎与模型」点击一键初始化任意多模态引擎（自动内置 FFmpeg）。")
-
-            self._update_task(task_id, progress=55, stage="正在合成口播画面、字幕与人声轨道…", log_line=f"渲染口播视频 {t['size']} @ {t['fps']}fps")
-            is_video_avatar = avatar_src.suffix.lower() in (".mp4", ".mov", ".mkv", ".webm")
-            w, h, fps = int(t["width"]), int(t["height"]), int(t["fps"])
             out_mp4 = Path(t["output_path"])
+            repo_dir = model_dir / "repo"
+            weights_dir = model_dir / "weights"
 
-            # Optional SRT subtitle file
-            srt_path = task_dir / "subs.srt"
-            if t.get("subtitle") and t.get("text"):
-                srt_path.write_text(_build_srt_from_text(t["text"], dur_s), encoding="utf-8")
-
-            # Build filtergraph: cover-crop portrait + gentle breathing zoom + bottom acoustic voice bar + optional title/subtitle
-            vf_parts: list[str] = []
-            if is_video_avatar:
-                vf_parts.append(f"[0:v]scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},fps={fps},format=yuv420p[bg]")
-            else:
-                # Smooth gentle micro-zoom (1.0 -> 1.04) so static portrait feels alive like studio camera push-in
-                vf_parts.append(
-                    f"[0:v]scale={int(w * 1.08)}:{int(h * 1.08)}:force_original_aspect_ratio=increase,"
-                    f"crop={w}:{h}:(iw-{w})/2:(ih-{h})/2,fps={fps},format=yuv420p[bg]"
-                )
-
-            # Live voice waveform strip at bottom driven by the ACTUAL speech audio!
-            wave_h = max(44, int(h * 0.065))
-            wave_w = max(240, int(w * 0.72))
-            vf_parts.append(
-                f"[1:a]showwaves=s={wave_w}x{wave_h}:mode=cline:rate={fps}:colors=0xC85A32@0.88|0xF5EFE6@0.75,format=rgba[wv]"
-            )
-            vf_parts.append(
-                f"[bg][wv]overlay=(W-w)/2:H-h-{int(h * 0.055)}:shortest=1[v1]"
-            )
-
-            cur_label = "v1"
-            font_path = _find_cjk_font()
-            if t.get("subtitle") and t.get("text") and font_path:
-                # Clean bottom caption banner drawn reliably across macOS/Win/Linux (no libass dependency!)
-                cap = _escape_ffmpeg_text(t["text"][:28] + ("…" if len(t["text"]) > 28 else ""))
-                fsize = max(22, int(w * 0.042))
-                vf_parts.append(
-                    f"[{cur_label}]drawbox=x={int(w * 0.06)}:y={int(h * 0.78)}:w={int(w * 0.88)}:h={int(fsize * 2.2)}:color=0x191815@0.68:t=fill,"
-                    f"drawtext=fontfile='{font_path}':text='{cap}':fontcolor=0xFAF8F5:fontsize={fsize}:x=(w-text_w)/2:y={int(h * 0.78) + int(fsize * 0.55)}[v2]"
-                )
-                cur_label = "v2"
-            if t.get("title_badge") and font_path:
-                badge = _escape_ffmpeg_text(t["title_badge"])
-                bsize = max(18, int(w * 0.032))
-                vf_parts.append(
-                    f"[{cur_label}]drawtext=fontfile='{font_path}':text='{badge}':fontcolor=0xFAF8F5:fontsize={bsize}:box=1:boxcolor=0xC85A32@0.88:boxborderw=10:x=28:y=36[v3]"
-                )
-                cur_label = "v3"
-
-            vf_parts.append(f"[{cur_label}]format=yuv420p[vout]")
-            filter_complex = ";".join(vf_parts)
-
-            cmd = [ff, "-y"]
-            if is_video_avatar:
-                cmd += ["-stream_loop", "-1", "-i", str(avatar_src)]
-            else:
-                cmd += ["-loop", "1", "-i", str(avatar_src)]
-            cmd += [
-                "-i", str(audio_path),
-                "-filter_complex", filter_complex,
-                "-map", "[vout]",
-                "-map", "1:a",
-                "-c:v", "libx264",
-                "-preset", "veryfast",
-                "-crf", "20",
-                "-c:a", "aac",
-                "-b:a", "192k",
-                "-movflags", "+faststart",
-                "-shortest",
-                str(out_mp4),
+            # Step 2: Dispatch REAL neural lip-sync model (MuseTalk 1.5 / EchoMimic V2 / LatentSync 1.6)
+            self._update_task(task_id, progress=45, stage=f"正在运行「{meta['name']}」神经唇形同步推理…")
+            entry_candidates = [
+                model_dir / "cosmic_infer.py",
+                repo_dir / "scripts" / "inference.py",
+                repo_dir / "inference.py",
+                repo_dir / "infer.py",
             ]
-            r = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
-            if r.returncode != 0 or not out_mp4.is_file():
-                # Fallback without drawtext if ffmpeg build lacks freetype
-                simple_fc = (
-                    f"[0:v]scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},fps={fps}[bg];"
-                    f"[1:a]showwaves=s={wave_w}x{wave_h}:mode=cline:rate={fps}:colors=0xC85A32,format=rgba[wv];"
-                    f"[bg][wv]overlay=(W-w)/2:H-h-{int(h * 0.055)}:shortest=1,format=yuv420p[vout]"
+            entry_script = next((p for p in entry_candidates if p.is_file()), None)
+            if not entry_script:
+                raise RuntimeError(
+                    f"模型目录已存在但未检测到「{meta['name']}」推理入口脚本，请在模型管理页重新拉取该模型。"
                 )
-                cmd_simple = [ff, "-y"]
-                cmd_simple += (["-stream_loop", "-1", "-i", str(avatar_src)] if is_video_avatar else ["-loop", "1", "-i", str(avatar_src)])
-                cmd_simple += [
-                    "-i", str(audio_path),
-                    "-filter_complex", simple_fc,
-                    "-map", "[vout]",
-                    "-map", "1:a",
-                    "-c:v", "libx264",
-                    "-preset", "veryfast",
-                    "-crf", "20",
-                    "-c:a", "aac",
-                    "-b:a", "192k",
-                    "-movflags", "+faststart",
-                    "-shortest",
-                    str(out_mp4),
+
+            mid_low = meta["id"].lower()
+            env = os.environ.copy()
+            env["PYTHONUNBUFFERED"] = "1"
+            env["DO_NOT_TRACK"] = "1"
+            ff = self._ffmpeg_path()
+            if ff:
+                env["PATH"] = f"{os.path.dirname(ff)}{os.pathsep}{env.get('PATH', '')}"
+
+            if "latentsync" in mid_low:
+                ckpt = next(weights_dir.rglob("*unet*.pt"), weights_dir / "latentsync_unet.pt")
+                cfg_yaml = next(repo_dir.rglob("*stage2*.yaml"), repo_dir / "configs" / "unet" / "stage2_512.yaml")
+                cmd = [
+                    str(avatar_py), "-m", "scripts.inference",
+                    "--unet_config_path", str(cfg_yaml),
+                    "--inference_ckpt_path", str(ckpt),
+                    "--video_path", str(avatar_src),
+                    "--audio_path", str(audio_path),
+                    "--video_out_path", str(out_mp4),
                 ]
-                r2 = subprocess.run(cmd_simple, capture_output=True, text=True, timeout=300)
-                if r2.returncode != 0 or not out_mp4.is_file():
-                    raise RuntimeError(scrub_media_log((r2.stderr or r.stderr)[-320:]))
+                cwd = str(repo_dir)
+            elif "musetalk" in mid_low:
+                cfg_infer = task_dir / "musetalk_task.yaml"
+                cfg_infer.write_text(
+                    f"task_0:\n  video_path: \"{avatar_src}\"\n  audio_path: \"{audio_path}\"\n",
+                    encoding="utf-8",
+                )
+                cmd = [
+                    str(avatar_py), "-m", "scripts.inference",
+                    "--inference_config", str(cfg_infer),
+                    "--result_dir", str(task_dir),
+                    "--unet_model_path", str(weights_dir / "musetalkV15" / "unet.pth"),
+                    "--unet_config", str(weights_dir / "musetalkV15" / "musetalk.json"),
+                    "--version", "v15",
+                ]
+                cwd = str(repo_dir)
+            else:
+                cmd = [
+                    str(avatar_py), str(entry_script),
+                    "--avatar", str(avatar_src),
+                    "--audio", str(audio_path),
+                    "--output", str(out_mp4),
+                    "--model-dir", str(weights_dir if weights_dir.is_dir() else model_dir),
+                ]
+                cwd = str(repo_dir if repo_dir.is_dir() else model_dir)
+
+            proc = subprocess.Popen(
+                cmd,
+                cwd=cwd,
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                errors="replace",
+                start_new_session=True,
+            )
+            with self._lock:
+                self._task_procs[task_id] = proc
+            if proc.stdout:
+                for line in proc.stdout:
+                    self._update_task(task_id, log_line=line)
+            rc = proc.wait()
+            with self._lock:
+                self._task_procs.pop(task_id, None)
+
+            if not out_mp4.is_file():
+                # Some scripts write into task_dir/v15/*.mp4
+                produced = sorted(p for p in task_dir.rglob("*.mp4") if p.name != avatar_src.name)
+                if produced:
+                    shutil.copyfile(produced[-1], out_mp4)
+
+            if rc != 0 or not out_mp4.is_file():
+                raise RuntimeError(f"神经口播引擎退出 (code {rc})，请查看运行日志检查显存与输入素材格式。")
 
             self._update_task(
                 task_id,
                 status="completed",
                 progress=100,
-                stage="口播数字人视频已生成就绪",
+                stage="神经口播数字人视频已生成就绪",
                 duration_s=dur_s,
                 finished_at=int(time.time()),
                 size_bytes=os.path.getsize(out_mp4),
-                log_line=f"成片导出成功 ({round(os.path.getsize(out_mp4) / 1024, 1)} KB · {dur_s}s)",
             )
         except Exception as e:
             self._update_task(

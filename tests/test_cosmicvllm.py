@@ -1342,26 +1342,44 @@ class CosmicVLLMV2Tests(unittest.TestCase):
         from cosmicvllm.media_studio import scrub_media_log
 
         # 1. Zero-leak log scrubbing for all third-party multimodal engine names
-        scrubbed = scrub_media_log("Starting mlx-audio + faster-whisper + MuseTalk + EchoMimicV2 + LatentSync + diffusers + ComfyUI")
-        for forbidden in ("mlx-audio", "faster-whisper", "musetalk", "echomimic", "latentsync", "diffusers", "comfyui"):
+        scrubbed = scrub_media_log("Starting mflux + mlx-audio + faster-whisper + MuseTalk + EchoMimicV2 + LatentSync + diffusers + ComfyUI + stable-diffusion.cpp")
+        for forbidden in ("mflux", "mlx-audio", "faster-whisper", "musetalk", "echomimic", "latentsync", "diffusers", "comfyui", "stable-diffusion.cpp"):
             self.assertNotIn(forbidden, scrubbed.lower())
 
-        # 2. /api/media/status returns 3 engines + full model catalog with zero UI leaks
-        ms = self.client.get("/api/media/status?edition=macos").json()
-        self.assertEqual([e["id"] for e in ms["engines"]], ["speech", "video", "digital_human"])
-        self.assertGreaterEqual(len(ms["models"]), 10)
-        ms_ui_blob = json.dumps(
-            [{"name": e["name"], "sub": e["subtitle"]} for e in ms["engines"]]
-            + [{"name": m["name"], "sum": m["summary"], "tags": m["tags"]} for m in ms["models"]],
-            ensure_ascii=False,
-        ).lower()
-        for forbidden in ("musetalk", "echomimic", "latentsync", "mlx-audio", "faster-whisper", "kokoro-onnx", "diffusers", "comfyui"):
-            self.assertNotIn(forbidden, ms_ui_blob, f"Multimodal UI leak: {forbidden}")
+        # 2. /api/media/status returns ALL 4 engines (image, video, speech, digital_human) on Mac, Windows & Linux with ZERO fake built-in avatar & ZERO UI leaks
+        for ed in ("macos", "windows", "linux"):
+            ms = self.client.get(f"/api/media/status?edition={ed}").json()
+            self.assertEqual([e["id"] for e in ms["engines"]], ["image", "video", "speech", "digital_human"])
+            self.assertGreaterEqual(len(ms["models"]), 15)
+            model_ids = [m["id"] for m in ms["models"]]
+            self.assertIn("cosmic-image-flux2-klein-4b", model_ids)
+            self.assertIn("cosmic-image-z-image-turbo", model_ids)
+            self.assertIn("cosmic-image-qwen-image", model_ids)
+            self.assertNotIn("cosmic-avatar-studio", model_ids, "Fake built-in slideshow avatar must NOT exist")
+            ms_ui_blob = json.dumps(
+                [{"name": e["name"], "sub": e["subtitle"]} for e in ms["engines"]]
+                + [{"name": m["name"], "sum": m["summary"], "tags": m["tags"]} for m in ms["models"]],
+                ensure_ascii=False,
+            ).lower()
+            for forbidden in ("mflux", "musetalk", "echomimic", "latentsync", "mlx-audio", "faster-whisper", "kokoro-onnx", "diffusers", "comfyui"):
+                self.assertNotIn(forbidden, ms_ui_blob, f"Multimodal UI leak on {ed}: {forbidden}")
 
         api_key = self.client.get("/api/gateway/keys").json()["primary_key"]
         auth_hdr = {"Authorization": f"Bearer {api_key}"}
 
-        # 3. Voice Clone Library CRUD + /v1/audio/voices + /v1/audio/speech real WAV output
+        # 3. Image Generation async job API (/v1/images/jobs, /v1/images, /v1/images/{id})
+        rimg = self.client.post(
+            "/v1/images/jobs",
+            headers=auth_hdr,
+            json={"model": "cosmic-image-flux2-klein-4b", "prompt": "minimalist warm studio", "size": "1024x1024", "steps": 4, "auto_eject_llm": False},
+        )
+        self.assertEqual(rimg.status_code, 200)
+        img_id = rimg.json()["id"]
+        self.assertEqual(rimg.json()["object"], "image")
+        self.assertEqual(self.client.get(f"/v1/images/{img_id}", headers=auth_hdr).status_code, 200)
+        self.assertTrue(any(x["id"] == img_id for x in self.client.get("/v1/images", headers=auth_hdr).json()["data"]))
+
+        # 4. Voice Clone Library CRUD + /v1/audio/voices + /v1/audio/speech real WAV output
         fake_wav_b64 = base64.b64encode(b"RIFF\x24\x00\x00\x00WAVEfmt " + b"\x00" * 32).decode("ascii")
         rv = self.client.post(
             "/api/media/voices",
@@ -1382,7 +1400,7 @@ class CosmicVLLMV2Tests(unittest.TestCase):
         self.assertTrue(rs.content.startswith(b"RIFF"), "TTS must emit valid RIFF/WAVE bytes")
         self.assertGreater(len(rs.content), 1000)
 
-        # 4. Avatar Library CRUD + /v1/digital-human/avatars
+        # 5. Avatar Library CRUD + /v1/digital-human/avatars
         png_1x1 = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
         ra = self.client.post(
             "/api/media/avatars",
@@ -1395,7 +1413,7 @@ class CosmicVLLMV2Tests(unittest.TestCase):
         aprev = self.client.get(f"/api/media/avatars/{aid}/preview")
         self.assertEqual(aprev.status_code, 200)
 
-        # 5. Async Video API (/v1/videos & /v1/video/generations alias) + Digital Human API
+        # 6. Async Video API (/v1/videos & /v1/video/generations alias) + Neural Digital Human API
         rvid = self.client.post(
             "/v1/videos",
             headers=auth_hdr,
@@ -1410,20 +1428,20 @@ class CosmicVLLMV2Tests(unittest.TestCase):
         rdh = self.client.post(
             "/v1/digital-human/generations",
             headers=auth_hdr,
-            json={"model": "cosmic-avatar-studio", "avatar_id": aid, "text": "测试口播视频", "aspect_ratio": "9:16"},
+            json={"model": "cosmic-avatar-musetalk", "avatar_id": aid, "text": "测试神经口播视频", "aspect_ratio": "9:16", "auto_eject_llm": False},
         )
         self.assertEqual(rdh.status_code, 200)
         dh_id = rdh.json()["id"]
         self.assertEqual(self.client.get(f"/v1/digital-human/{dh_id}", headers=auth_hdr).status_code, 200)
 
-        # 6. Remote tunnel auth enforces Bearer API key on multimodal /v1/* endpoints
+        # 7. Remote tunnel auth enforces Bearer API key on ALL multimodal /v1/* endpoints
         tun_hdrs = {"x-cosmic-tunnel-prefix": "/vllm-tunnel/deadbeef02"}
-        r401 = self.client.post("/v1/audio/speech", headers=tun_hdrs, json={"input": "blocked"})
-        self.assertEqual(r401.status_code, 401)
-        r200_tun = self.client.get("/v1/audio/voices", headers={**tun_hdrs, **auth_hdr})
-        self.assertEqual(r200_tun.status_code, 200)
+        self.assertEqual(self.client.post("/v1/images/jobs", headers=tun_hdrs, json={"prompt": "blocked"}).status_code, 401)
+        self.assertEqual(self.client.post("/v1/audio/speech", headers=tun_hdrs, json={"input": "blocked"}).status_code, 401)
+        self.assertEqual(self.client.get("/v1/images", headers={**tun_hdrs, **auth_hdr}).status_code, 200)
+        self.assertEqual(self.client.get("/v1/audio/voices", headers={**tun_hdrs, **auth_hdr}).status_code, 200)
 
-        # 7. Cleanup voice & avatar
+        # 8. Cleanup voice & avatar
         self.assertEqual(self.client.delete(f"/api/media/voices/{vid}").status_code, 200)
         self.assertEqual(self.client.delete(f"/api/media/avatars/{aid}").status_code, 200)
 

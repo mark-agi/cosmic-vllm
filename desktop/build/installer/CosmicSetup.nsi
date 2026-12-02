@@ -2,10 +2,10 @@
 !include "FileFunc.nsh"
 
 !ifndef APP_VERSION
-  !define APP_VERSION "3.0.0"
+  !define APP_VERSION "3.1.0"
 !endif
 !ifndef OUT_FILE
-  !define OUT_FILE "../../release/CosmicVLLM-Windows-3.0.0-x64-Setup.exe"
+  !define OUT_FILE "../../release/CosmicVLLM-Windows-3.1.0-x64-Setup.exe"
 !endif
 !ifndef STAGE_DIR
   !define STAGE_DIR "../../release/.installer-stage"
