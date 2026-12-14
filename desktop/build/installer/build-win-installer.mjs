@@ -1,5 +1,8 @@
 #!/usr/bin/env node
 import { execFileSync } from "node:child_process";
+
+// Retired unsigned bootstrapper. Do not produce unsigned release artifacts.
+throw new Error("Use npm run package:win on the Windows signing worker.");
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";

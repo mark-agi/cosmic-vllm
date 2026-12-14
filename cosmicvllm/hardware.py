@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ctypes
+import math
 import os
 import platform
 import re
@@ -8,6 +9,7 @@ import shutil
 import subprocess
 import threading
 import time
+from pathlib import Path
 from typing import Any
 
 # Supported NVIDIA consumer GPU PCI device IDs for Linux kernel GPU Unlock
@@ -47,6 +49,39 @@ GPU_UNLOCK_SUPPORTED_IDS: dict[str, tuple[str, str, str]] = {
     "1E84": ("TU104", "RTX 2070 SUPER", "Experimental"),
     "1F08": ("TU106", "RTX 2060", "Experimental"),
 }
+
+# Supported NVIDIA Volta GPUs (sm_70) for Linux Volta CUDA-13 Revive compatibility layer (mandatory on V100)
+VOLTA_REVIVE_SUPPORTED_IDS: dict[str, tuple[str, str]] = {
+    "1DB1": ("GV100", "Tesla V100 SXM2 16G"),
+    "1DB3": ("GV100", "Tesla V100 FHHL 16G"),
+    "1DB4": ("GV100", "Tesla V100 PCIe 16G"),
+    "1DB5": ("GV100", "Tesla V100 SXM2 32G"),
+    "1DB6": ("GV100", "Tesla V100 PCIe 32G"),
+    "1DB7": ("GV100", "Tesla V100 DGXS 32G"),
+    "1DB8": ("GV100", "Tesla V100 SXM3 32G"),
+    "1DF6": ("GV100", "Tesla V100S PCIe 32G"),
+    "1D81": ("GV100", "NVIDIA TITAN V"),
+    "1DBA": ("GV100", "Quadro GV100"),
+}
+
+
+def detect_volta_gpu(name: str, device_hex: str = "") -> bool:
+    if device_hex and device_hex.upper() in VOLTA_REVIVE_SUPPORTED_IDS:
+        return True
+    low = (name or "").lower()
+    return any(k in low for k in ("v100", "gv100", "titan v"))
+
+
+def detect_hyper_core_target(name: str, device_hex: str = "") -> str | None:
+    """Return specialized Cosmic Hyper Core (single-GPU ultra engine) target family if hardware matches."""
+    if detect_volta_gpu(name, device_hex):
+        return "v100"
+    low = (name or "").lower()
+    if device_hex.upper() == "2B85" or "5090" in low:
+        return "rtx5090"
+    if any(k in low for k in ("gb10", "dgx spark", "spark")):
+        return "dgx_spark"
+    return None
 
 _CACHE: dict[str, Any] = {"ts": 0.0, "data": None}
 _LAST_GPU_CACHE: dict[str, Any] = {"ts": 0.0, "gpus": [], "cuda_ver": None}
@@ -197,7 +232,8 @@ def query_apple_silicon_gpu() -> tuple[list[dict[str, Any]], str | None]:
 
 def _safe_float(val: str, default: float = 0.0) -> float:
     try:
-        return float(val.strip())
+        number = float(val.strip())
+        return number if math.isfinite(number) else default
     except Exception:
         return default
 
@@ -254,35 +290,29 @@ def _resolve_nvidia_smi() -> str | None:
     return None
 
 
-def query_gpus() -> tuple[list[dict[str, Any]], str | None]:
+def query_gpus(force: bool = False) -> tuple[list[dict[str, Any]], str | None]:
+    """A failed probe must never resurrect a previously installed CUDA board."""
     global _NVSMI_COOLDOWN_UNTIL, _NVSMI_DEGRADED
     if platform.system().lower() == "darwin":
         return query_apple_silicon_gpu()
-    now = time.time()
-    # Fast-path fresh cache (1.5s) prevents redundant nvidia-smi spawns on concurrent polls
-    if _LAST_GPU_CACHE["ts"] > 0 and (now - _LAST_GPU_CACHE["ts"]) < 1.5:
-        return list(_LAST_GPU_CACHE["gpus"]), _LAST_GPU_CACHE["cuda_ver"]
-    if now < _NVSMI_COOLDOWN_UNTIL:
-        return list(_LAST_GPU_CACHE["gpus"]), _LAST_GPU_CACHE["cuda_ver"]
-
-    # On warm cache, avoid piling up nvidia-smi calls; on COLD boot (ts == 0), wait up to 6.5s
-    # so concurrent /api/plugins & /api/hardware requests NEVER return an empty GPU/driver list!
-    is_cold = _LAST_GPU_CACHE["ts"] <= 0
-    acquired = _NVSMI_LOCK.acquire(timeout=6.5) if is_cold else _NVSMI_LOCK.acquire(blocking=False)
-    if not acquired:
-        return list(_LAST_GPU_CACHE["gpus"]), _LAST_GPU_CACHE["cuda_ver"]
-    try:
-        # Re-check cache after waiting on cold-boot lock
-        if _LAST_GPU_CACHE["ts"] > 0 and (time.time() - _LAST_GPU_CACHE["ts"]) < 1.5:
-            return list(_LAST_GPU_CACHE["gpus"]), _LAST_GPU_CACHE["cuda_ver"]
+    with _NVSMI_LOCK:
+        now = time.time()
+        if not force:
+            if now < _NVSMI_COOLDOWN_UNTIL:
+                return [], None
+            if 0 < _LAST_GPU_CACHE["ts"] and now - _LAST_GPU_CACHE["ts"] < 1.5:
+                return list(_LAST_GPU_CACHE["gpus"]), _LAST_GPU_CACHE["cuda_ver"]
+        _LAST_GPU_CACHE.update(ts=0.0, gpus=[], cuda_ver=None)
+        _NVSMI_DEGRADED = False
+        _NVSMI_COOLDOWN_UNTIL = 0.0
         nvsmi = _resolve_nvidia_smi()
         if not nvsmi:
-            return list(_LAST_GPU_CACHE["gpus"]), _LAST_GPU_CACHE["cuda_ver"]
+            return [], None
         fields = [
             "index", "name", "driver_version", "pci.device_id",
             "memory.used", "memory.total", "memory.free",
             "utilization.gpu", "temperature.gpu", "power.draw", "power.limit",
-            "pcie.link.gen.current", "pcie.link.width.current",
+            "pcie.link.gen.current", "pcie.link.width.current", "pci.bus_id", "uuid",
         ]
         try:
             out = subprocess.check_output(
@@ -290,16 +320,16 @@ def query_gpus() -> tuple[list[dict[str, Any]], str | None]:
                 encoding="utf-8", errors="replace", timeout=6,
                 creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
             )
-            _NVSMI_DEGRADED = False
-        except subprocess.TimeoutExpired:
-            # Prevent spawning pileups of stuck D-state nvidia-smi processes if kernel driver wedges
+        except subprocess.CalledProcessError as exc:
+            # nvidia-smi code 9 means no driver is loaded. PCI can still be complete.
+            _NVSMI_DEGRADED = exc.returncode != 9
+            return [], None
+        except (subprocess.TimeoutExpired, OSError):
             _NVSMI_DEGRADED = True
             _NVSMI_COOLDOWN_UNTIL = time.time() + 30.0
-            return list(_LAST_GPU_CACHE["gpus"]), _LAST_GPU_CACHE["cuda_ver"]
-        except Exception:
-            return list(_LAST_GPU_CACHE["gpus"]), _LAST_GPU_CACHE["cuda_ver"]
+            return [], None
 
-        cuda_ver: str | None = _LAST_GPU_CACHE["cuda_ver"]
+        cuda_ver: str | None = None
         try:
             hdr = subprocess.check_output(
                 [nvsmi], encoding="utf-8", errors="replace", timeout=5,
@@ -311,21 +341,42 @@ def query_gpus() -> tuple[list[dict[str, Any]], str | None]:
         except subprocess.TimeoutExpired:
             _NVSMI_DEGRADED = True
             _NVSMI_COOLDOWN_UNTIL = time.time() + 30.0
-        except Exception:
-            pass
-    finally:
-        _NVSMI_LOCK.release()
+        except (subprocess.CalledProcessError, OSError):
+            _NVSMI_DEGRADED = True
+        gpus = _parse_gpu_rows(out, len(fields))
+        if (not gpus or len(gpus) != len(out.strip().splitlines())
+                or len({g["driver_version"] for g in gpus}) > 1):
+            _NVSMI_DEGRADED = True
+        if not gpus:
+            cuda_ver = None
+        _LAST_GPU_CACHE.update(ts=time.time(), gpus=list(gpus), cuda_ver=cuda_ver)
+        return gpus, cuda_ver
 
+
+def _parse_gpu_rows(out: str, width: int) -> list[dict[str, Any]]:
     gpus: list[dict[str, Any]] = []
+    seen = set()
     for line in out.strip().splitlines():
         parts = [p.strip() for p in line.split(",")]
-        if len(parts) < len(fields):
+        if len(parts) != width or not parts[0].isdecimal():
             continue
         raw_pci = parts[3].upper().replace("0X", "")
-        dev_id = raw_pci[:4] if len(raw_pci) >= 4 else raw_pci
+        if not re.fullmatch(r"[0-9A-F]{4}10DE", raw_pci):
+            continue
+        index, bus = int(parts[0]), _pci_slot(parts[13])
+        uuid = parts[14] if parts[14].startswith("GPU-") else ""
+        keys = {identity for identity in (index, bus, uuid) if identity != ""}
+        if keys & seen:
+            continue
+        seen.update(keys)
+        dev_id = raw_pci[:4]
         unlock_info = GPU_UNLOCK_SUPPORTED_IDS.get(dev_id)
+        is_volta = detect_volta_gpu(parts[1], dev_id)
+        hyper_target = detect_hyper_core_target(parts[1], dev_id)
         gpus.append({
-            "index": int(_safe_float(parts[0])),
+            "index": index,
+            "pci_bus_id": bus,
+            "gpu_uuid": uuid,
             "name": parts[1],
             "driver_version": parts[2],
             "pci_device_id": f"0x{raw_pci}",
@@ -342,76 +393,188 @@ def query_gpus() -> tuple[list[dict[str, Any]], str | None]:
             "gpu_unlock_supported": unlock_info is not None,
             "gpu_unlock_family": unlock_info[0] if unlock_info else None,
             "gpu_unlock_status": unlock_info[2] if unlock_info else "Unsupported",
+            "volta_revive_supported": is_volta,
+            "hyper_core_supported": hyper_target is not None,
+            "hyper_core_target": hyper_target,
         })
-    _LAST_GPU_CACHE["ts"] = time.time()
-    _LAST_GPU_CACHE["gpus"] = list(gpus)
-    _LAST_GPU_CACHE["cuda_ver"] = cuda_ver
-    return gpus, cuda_ver
+    return gpus
 
 
-def detect_bare_nvidia_gpus() -> list[dict[str, Any]]:
-    """Detect NVIDIA GPUs at PCI/OS bus level even before NVIDIA drivers are installed."""
-    detected: list[dict[str, Any]] = []
-    if os.name == "nt":
+def _pci_slot(raw: str) -> str:
+    m = re.fullmatch(r"(?:([0-9a-f]{4,8}):)?([0-9a-f]{2}:[0-9a-f]{2}\.[0-7])", raw.strip().lower())
+    return f"{int(m[1] or '0', 16):04x}:{m[2]}" if m else ""
+
+
+_BUS_CACHE: tuple[float, list[dict[str, Any]], bool] = (0.0, [], False)
+_SNAPSHOT_LOCK = threading.Lock()
+
+
+def _pci_inventory(force: bool) -> tuple[list[dict[str, Any]], bool]:
+    global _BUS_CACHE
+    if force or not _BUS_CACHE[0] or time.monotonic() - _BUS_CACHE[0] > 30:
         try:
-            cmd = [
-                "powershell", "-NoProfile", "-Command",
-                "Get-CimInstance Win32_VideoController | Where-Object { $_.Name -like '*NVIDIA*' } | ForEach-Object { \"$($_.Name)|$($_.PNPDeviceID)|$($_.DriverVersion)\" }",
-            ]
-            out = subprocess.check_output(cmd, encoding="utf-8", errors="replace", timeout=5, creationflags=subprocess.CREATE_NO_WINDOW)
-            for idx, line in enumerate(out.strip().splitlines()):
-                parts = [p.strip() for p in line.split("|")]
-                if not parts or not parts[0]:
-                    continue
-                pnp = parts[1] if len(parts) > 1 else ""
-                m_dev = re.search(r"DEV_([0-9A-Fa-f]{4})", pnp)
-                dev_hex = m_dev.group(1).upper() if m_dev else ""
-                unlock_info = GPU_UNLOCK_SUPPORTED_IDS.get(dev_hex)
-                detected.append({
-                    "index": idx,
-                    "name": parts[0],
-                    "device_hex": dev_hex,
-                    "pci_device_id": f"0x{dev_hex}10DE" if dev_hex else "",
-                    "driver_version": parts[2] if len(parts) > 2 else "",
-                    "gpu_unlock_supported": unlock_info is not None,
-                    "gpu_unlock_family": unlock_info[0] if unlock_info else None,
-                    "gpu_unlock_status": unlock_info[2] if unlock_info else "Unsupported",
-                })
-        except Exception:
-            pass
-        return detected
+            cards = detect_bare_nvidia_gpus(strict=True)
+            _BUS_CACHE = (time.monotonic(), cards, True)
+        except (OSError, subprocess.SubprocessError, ValueError):
+            _BUS_CACHE = (time.monotonic(), [], False)
+    return _BUS_CACHE[1], _BUS_CACHE[2]
 
+
+def _merge_boards(active: list[dict[str, Any]], physical: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], bool]:
+    """Match each PCI board at most once. A slot does not establish GPU identity."""
+    remaining = list(range(len(physical)))
+    inventory = []
+    slots = [card["pci_bus_id"] for card in physical if card.get("pci_bus_id")]
+    consistent = len(slots) == len(set(slots))
+    for gpu in active:
+        bus = gpu.get("pci_bus_id")
+        device = gpu.get("device_hex")
+        match = next((i for i in remaining if bus and bus == physical[i].get("pci_bus_id")), None)
+        if match is not None and device != physical[match].get("device_hex"):
+            # The card in this slot changed between NVML and PCI reads.
+            consistent = False
+            continue
+        if match is None:
+            match = next((i for i in remaining if device and device == physical[i].get("device_hex")
+                          and not (bus and physical[i].get("pci_bus_id"))), None)
+        if match is not None:
+            remaining.remove(match)
+        elif not gpu.get("is_apple_silicon"):
+            consistent = False
+            if bus and bus in slots:
+                continue
+        inventory.append({**gpu, "compute_available": True})
+    for i in remaining:
+        inventory.append({**physical[i], "compute_available": False})
+    return inventory, consistent
+
+
+def reconcile_gpu_inventory(active: list[dict[str, Any]], physical: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return _merge_boards(active, physical)[0]
+
+
+def _physical_board(index: int, device: str, name: str = "", bus: str = "") -> dict[str, Any]:
+    unlock = GPU_UNLOCK_SUPPORTED_IDS.get(device)
+    family = VOLTA_REVIVE_SUPPORTED_IDS.get(device) or unlock
+    name = name or (f"NVIDIA {family[1]}" if family else f"NVIDIA GPU (0x{device})")
+    return {
+        "index": index, "name": name, "pci_bus_id": bus, "device_hex": device,
+        "pci_device_id": f"0x{device}10DE", "driver_version": "",
+        "gpu_unlock_supported": unlock is not None,
+        "gpu_unlock_family": unlock[0] if unlock else None,
+        "gpu_unlock_status": unlock[2] if unlock else "Unsupported",
+        "volta_revive_supported": detect_volta_gpu(name, device),
+    }
+
+
+def _windows_nvidia_boards() -> list[dict[str, Any]]:
+    # VideoController misses devices with no vendor driver. PnP compatible IDs
+    # carry the PCI display class even for "Microsoft Basic Display Adapter".
+    script = (
+        "$ErrorActionPreference='Stop';[Console]::OutputEncoding=[Text.Encoding]::UTF8;"
+        "Get-CimInstance Win32_PnPEntity -Filter \"PNPDeviceID LIKE 'PCI%'\" | "
+        "Where-Object { $_.Present -ne $false -and $_.PNPDeviceID -like 'PCI\\VEN_10DE&*' } | "
+        "ForEach-Object { $ids=(@($_.CompatibleID)+@($_.HardwareID)) -join ' ';"
+        "\"$($_.Name)|$($_.PNPDeviceID)|$($_.PNPClass)|$ids\" }"
+    )
+    out = subprocess.check_output(
+        ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+        encoding="utf-8-sig", errors="replace", timeout=10,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    cards = []
+    seen = set()
+    for row in out.splitlines():
+        if not row.strip():
+            continue
+        name, pnp, category, ids = row.split("|", 3)
+        if pnp in seen or not pnp.upper().startswith("PCI\\VEN_10DE&"):
+            continue
+        seen.add(pnp)
+        cls = re.search(r"(?:\\|&)CC_([0-9a-f]{2})", ids, re.I)
+        if cls and cls[1] != "03":
+            continue
+        if not cls and category.lower() != "display":
+            if category.lower() in ("", "unknown"):
+                raise ValueError("Cannot classify a PCI device")
+            continue
+        dev = re.search(r"&DEV_([0-9a-f]{4})", pnp, re.I)
+        if not dev:
+            raise ValueError("Missing NVIDIA PCI device ID")
+        cards.append(_physical_board(len(cards), dev[1].upper(), name if "nvidia" in name.lower() else ""))
+    return cards
+
+
+def _sysfs_nvidia_boards(root: Path) -> list[dict[str, Any]]:
+    cards = []
+    for folder in sorted(root.iterdir()):
+        if (folder / "vendor").read_text().strip().lower() != "0x10de":
+            continue
+        pci_class = (folder / "class").read_text().strip().lower()
+        if not re.fullmatch(r"0x[0-9a-f]{6}", pci_class):
+            raise ValueError("Invalid NVIDIA PCI class")
+        if not pci_class.startswith("0x03"):
+            continue
+        device = (folder / "device").read_text().strip().removeprefix("0x").upper()
+        bus = _pci_slot(folder.name)
+        if not bus or not re.fullmatch(r"[0-9A-F]{4}", device):
+            raise ValueError("Invalid NVIDIA PCI record")
+        cards.append(_physical_board(len(cards), device, bus=bus))
+    return cards
+
+
+def detect_bare_nvidia_gpus(*, strict: bool = False) -> list[dict[str, Any]]:
+    """Enumerate physical NVIDIA display devices, including those without a driver."""
     try:
-        out = subprocess.check_output(["lspci", "-nn"], encoding="utf-8", errors="replace", timeout=4)
+        if os.name == "nt":
+            return _windows_nvidia_boards()
+        try:
+            out = subprocess.check_output(["lspci", "-Dnn"], encoding="utf-8", errors="replace", timeout=4)
+        except (OSError, subprocess.SubprocessError):
+            if platform.system() != "Linux":
+                raise
+            return _sysfs_nvidia_boards(Path("/sys/bus/pci/devices"))
+        cards = []
         for line in out.splitlines():
-            low = line.lower()
-            if "10de:" not in low and "nvidia" not in low:
+            if "10de:" not in line.lower() and "nvidia" not in line.lower():
                 continue
-            m_id = re.search(r"\[10de:([0-9a-fA-F]{4})\]", line)
-            dev_hex = m_id.group(1).upper() if m_id else ""
-            if not any(k in low for k in ("vga", "3d", "display")) and not dev_hex:
+            pci_class = re.search(r"\[([0-9a-f]{4})\]", line, re.I)
+            if not pci_class:
+                raise ValueError("Missing NVIDIA PCI class")
+            if not pci_class[1].startswith("03"):
                 continue
-            m_name = re.search(r"NVIDIA Corporation.*?\[([^\]]+)\]\s*\[10de:", line)
-            unlock_info = GPU_UNLOCK_SUPPORTED_IDS.get(dev_hex)
-            friendly = (
-                f"NVIDIA {m_name.group(1)}" if m_name else (
-                    f"NVIDIA {unlock_info[1]}" if unlock_info else f"NVIDIA GPU (0x{dev_hex})"
-                )
-            )
-            detected.append({
-                "index": len(detected),
-                "name": friendly,
-                "device_hex": dev_hex,
-                "pci_device_id": f"0x{dev_hex}10DE" if dev_hex else "",
-                "driver_version": "",
-                "gpu_unlock_supported": unlock_info is not None,
-                "gpu_unlock_family": unlock_info[0] if unlock_info else None,
-                "gpu_unlock_status": unlock_info[2] if unlock_info else "Unsupported",
-                "raw_lspci": line.strip(),
-            })
-    except Exception:
-        pass
-    return detected
+            dev = re.search(r"\[10de:([0-9a-f]{4})\]", line, re.I)
+            if not dev:
+                if "nvidia" in line.lower():
+                    raise ValueError("Missing NVIDIA PCI device ID")
+                continue
+            bus = _pci_slot(line.split()[0])
+            if not bus:
+                raise ValueError("Invalid NVIDIA PCI location")
+            model = re.search(r"NVIDIA Corporation.*?\[([^\]]+)\]\s*\[10de:", line, re.I)
+            card = _physical_board(len(cards), dev[1].upper(), f"NVIDIA {model[1]}" if model else "", bus)
+            card["raw_lspci"] = line.strip()
+            cards.append(card)
+        return cards
+    except (OSError, subprocess.SubprocessError, ValueError):
+        if strict:
+            raise
+        return []
+
+
+def _kernel_flavor() -> str | None:
+    if platform.system() != "Linux":
+        return None
+    try:
+        with open("/proc/driver/nvidia/version", encoding="utf-8") as info:
+            version = info.read()
+    except OSError:
+        return None
+    if "Open Kernel Module" in version:
+        return "open"
+    if "NVIDIA" in version and "Kernel Module" in version:
+        return "proprietary"
+    return None
 
 
 def query_ram() -> dict[str, float]:
@@ -538,12 +701,36 @@ def query_disks(paths: list[str]) -> list[dict[str, Any]]:
 
 
 def get_hardware_snapshot(extra_paths: list[str] | None = None, force: bool = False) -> dict[str, Any]:
-    now = time.time()
-    if not force and _CACHE["data"] is not None and (now - _CACHE["ts"]) < 1.5:
+    with _SNAPSHOT_LOCK:
+        return _read_snapshot(extra_paths, force)
+
+
+def _read_snapshot(extra_paths: list[str] | None, force: bool) -> dict[str, Any]:
+    if not force and _CACHE["data"] is not None and time.time() - _CACHE["ts"] < 1.5:
         return _CACHE["data"]
 
-    gpus, cuda_ver = query_gpus()
-    bare_gpus = gpus if gpus else detect_bare_nvidia_gpus()
+    gpus, cuda_ver = query_gpus(force=force)
+    physical, pci_ok = ([], True) if platform.system() == "Darwin" else _pci_inventory(force)
+    bare_gpus, consistent = _merge_boards(gpus, physical)
+    if not consistent and not force and pci_ok:
+        # PCI may be up to 30 seconds older than the last driver poll.
+        physical, pci_ok = _pci_inventory(True)
+        bare_gpus, consistent = _merge_boards(gpus, physical)
+    if not consistent:
+        # Do not hand a mismatched board back to direct query_gpus() callers.
+        with _NVSMI_LOCK:
+            _LAST_GPU_CACHE.update(ts=0.0, gpus=[], cuda_ver=None)
+    complete = pci_ok and consistent and not _NVSMI_DEGRADED
+    gpus = [g for g in bare_gpus if g["compute_available"]]
+    unavailable = [g for g in bare_gpus if not g["compute_available"]]
+    kernel = _kernel_flavor()
+    for card in unavailable:
+        card["reason"] = ("Volta 需要 NVIDIA 专有内核驱动，当前为开放版。"
+                          if kernel == "open" and card.get("volta_revive_supported")
+                          else "系统已识别，NVIDIA 驱动尚未提供计算设备。")
+    targets = {g.get("hyper_core_target") or detect_hyper_core_target(
+        str(g.get("name") or ""), str(g.get("device_hex") or "")) for g in gpus}
+    now = time.time()
     ram = query_ram()
     disk_paths = [os.path.abspath(os.sep)]
     if os.name == "nt":
@@ -565,14 +752,26 @@ def get_hardware_snapshot(extra_paths: list[str] | None = None, force: bool = Fa
         "arch": platform.machine(),
         "cpu_model": query_cpu_model(),
         "cpu_count": os.cpu_count() or 1,
-        "cuda_version": cuda_ver,
+        "cuda_version": cuda_ver if gpus else None,
         "driver_version": gpus[0]["driver_version"] if gpus else None,
         "driver_installed": bool(gpus and gpus[0].get("driver_version")),
         "gpu_driver_degraded": _NVSMI_DEGRADED,
+        "gpu_inventory_complete": complete,
+        "nvidia_kernel_flavor": kernel,
         "is_apple_silicon": is_apple,
         "unified_memory": is_apple,
+        "has_volta_gpu": any(
+            g.get("volta_revive_supported") or detect_volta_gpu(str(g.get("name") or ""), str(g.get("device_hex") or ""))
+            for g in bare_gpus
+        ),
+        "volta_driver_ok": complete and bool(gpus) and not any(g.get("volta_revive_supported") for g in unavailable)
+        and kernel != "open" and 580 <= parse_driver_num(gpus[0].get("driver_version")) < 581,
+        "hyper_core_target": next((t for t in ("rtx5090", "dgx_spark", "v100") if t in targets), None),
         "gpus": gpus,
         "bare_gpus": bare_gpus,
+        "unavailable_gpus": unavailable,
+        "gpu_count": len(bare_gpus),
+        "compute_gpu_count": len(gpus),
         "total_vram_gib": total_vram_gib,
         "free_vram_gib": free_vram_gib,
         "used_vram_gib": used_vram_gib,
@@ -609,7 +808,7 @@ def evaluate_model_fit(size_bytes: int, is_moe: bool, name: str, hw: dict[str, A
                 "fit": "unknown",
                 "badge": "查看文件规格",
                 "recommended_mode": "max_speed",
-                "recommended_engine": "Cosmic 苹果超频引擎",
+                "recommended_engine": "Cosmic 苹果极速引擎",
             }
         # Apple Silicon shares one unified memory pool (vram_gib ≈ 75–82% Metal GPU ceiling)
         if vram_gib > 0 and size_gib <= max(2.0, vram_gib - 1.2):
@@ -617,14 +816,14 @@ def evaluate_model_fit(size_bytes: int, is_moe: bool, name: str, hw: dict[str, A
                 "fit": "full_vram",
                 "badge": f"统一内存满血直出 ({size_gib:.1f} GiB)",
                 "recommended_mode": "max_speed",
-                "recommended_engine": "Cosmic 苹果超频引擎",
+                "recommended_engine": "Cosmic 苹果极速引擎",
             }
         if ram_gib > 0 and size_gib <= max(vram_gib, ram_gib - 2.0):
             return {
                 "fit": "hybrid_ok",
-                "badge": f"统一内存压缩运行 ({size_gib:.1f} GiB)",
-                "recommended_mode": "balanced",
-                "recommended_engine": "Cosmic 超级压缩引擎",
+                "badge": f"统一内存省内存运行 ({size_gib:.1f} GiB)",
+                "recommended_mode": "max_speed",
+                "recommended_engine": "Cosmic 苹果极速引擎",
             }
         return {
             "fit": "overflow",

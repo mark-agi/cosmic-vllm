@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import time
 import urllib.parse
 import urllib.request
 from typing import Any
@@ -9,7 +11,10 @@ from typing import Any
 from .downloads import open_url_resilient
 from .hardware import evaluate_model_fit
 
-USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) CosmicVLLM/3.1.0"
+USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) CosmicVLLM/4.0.1"
+
+_REMOTE_FEATURED_CACHE: dict[str, Any] = {"ts": 0.0, "items": None}
+_REMOTE_FEATURED_TTL_S = 300.0
 
 # Official verified organization/model avatars hosted on ModelScope's fast global/China CDN
 OFFICIAL_ORG_AVATARS: dict[str, str] = {
@@ -94,11 +99,165 @@ def infer_model_vendor(text: str) -> str:
 
 def guess_is_moe(text: str, tags: list[str] | None = None) -> bool:
     low = text.lower()
-    if any(k in low for k in ["moe", "a3b", "a22b", "flash-next", "deepseek-v4", "deepseek-v3", "deepseek-r1", "mixtral", "glm-5", "minimax-m"]):
+    if any(k in low for k in ["moe", "a3b", "a22b", "a2.5b", "a4b", "flash-next", "deepseek-v4", "deepseek-v3", "deepseek-r1", "mixtral", "glm-5", "minimax-m", "8x7b", "8x22b"]):
         return True
     if tags and any("moe" in str(t).lower() for t in tags):
         return True
     return False
+
+
+_MOE_MUL_RE = re.compile(r"(?<![a-z0-9])(\d+)\s*[xX]\s*(\d+(?:\.\d+)?)\s*[bB](?![a-z0-9])")
+_TRILLION_RE = re.compile(r"(?<![a-z0-9])(\d+(?:\.\d+)?)\s*[tT](?![a-z0-9])")
+_BILLION_RE = re.compile(r"(?<![a-z0-9])(?:e)?(\d+(?:\.\d+)?)\s*[bB](?![a-z0-9])")
+_MILLION_RE = re.compile(r"(?<![a-z0-9])(\d+(?:\.\d+)?)\s*[mM](?![a-z0-9])")
+
+SIZE_TIER_RANGES: dict[str, tuple[float, float]] = {
+    "tiny": (0.0, 4.5),       # <= 4B 轻量化
+    "small": (4.5, 14.5),     # 7B - 14B 主力
+    "medium": (14.5, 38.0),   # 15B - 36B 旗舰
+    "large": (38.0, 105.0),   # 38B - 100B 大模
+    "xlarge": (105.0, 99999.0),  # 100B+ 集群级
+}
+
+VENDOR_QUERY_KEYWORDS: dict[str, str] = {
+    "qwen": "Qwen",
+    "deepseek": "DeepSeek",
+    "llama": "Llama",
+    "gemma": "Gemma",
+    "glm": "GLM",
+    "minimax": "MiniMax",
+    "mistral": "Mistral",
+}
+
+
+def parse_params_b(text: str, tags: list[str] | None = None) -> float | None:
+    """Extract total model parameter size in billions (e.g. 1.7, 8.0, 35.0, 671.0) from repo/tags."""
+    hay = (text or "") + (" " + " ".join(str(t) for t in (tags or [])) if tags else "")
+    m_mul = _MOE_MUL_RE.search(hay)
+    if m_mul:
+        try:
+            return round(float(m_mul.group(1)) * float(m_mul.group(2)), 2)
+        except Exception:
+            pass
+    cleaned = re.sub(r"[-_][aA]\d+(?:\.\d+)?[bB](?![a-z0-9])", "", hay)
+    b_vals: list[float] = []
+    for m in _BILLION_RE.finditer(cleaned):
+        try:
+            v = float(m.group(1))
+            if 0.1 <= v <= 5000.0:
+                b_vals.append(v)
+        except Exception:
+            pass
+    if b_vals:
+        return round(max(b_vals), 2)
+    m_t = _TRILLION_RE.search(cleaned)
+    if m_t:
+        try:
+            v = float(m_t.group(1))
+            if 0.5 <= v <= 10.0:
+                return round(v * 1000.0, 1)
+        except Exception:
+            pass
+    m_m = _MILLION_RE.search(cleaned)
+    if m_m:
+        try:
+            v = float(m_m.group(1))
+            if 100.0 <= v <= 999.0:
+                return round(v / 1000.0, 2)
+        except Exception:
+            pass
+    return None
+
+
+def classify_size_tier(params_b: float | None) -> str:
+    if params_b is None or params_b <= 0:
+        return "unknown"
+    for tier, (lo, hi) in SIZE_TIER_RANGES.items():
+        if lo < params_b <= hi:
+            return tier
+    return "xlarge"
+
+
+def format_params_label(params_b: float | None) -> str:
+    if params_b is None or params_b <= 0:
+        return ""
+    if params_b >= 1000:
+        t = params_b / 1000.0
+        return f"{t:g}T"
+    if params_b >= 10:
+        return f"{int(round(params_b))}B"
+    return f"{params_b:g}B"
+
+
+def _sanitize_public_tags(raw_tags: list[str]) -> list[str]:
+    """Strip internal/third-party engine words from displayed hub tags for strict white-label cleanliness."""
+    forbidden = ("mlx", "llama.cpp", "llamacpp", "ggml", "vllm", "sglang", "tensorrt", "ktransformers", "unsloth", "strata", "freetoken", "ninfer", "volta-forever", "nbald", "neroued", "geoffwatts")
+    out: list[str] = []
+    for t in raw_tags:
+        s = str(t or "").strip()
+        if not s:
+            continue
+        low = s.lower()
+        if low.startswith(("region:", "license:", "arxiv:", "base_model:", "endpoints_compatible")):
+            continue
+        if any(f in low for f in forbidden):
+            continue
+        if s not in out:
+            out.append(s)
+        if len(out) >= 5:
+            break
+    return out
+
+
+def _matches_hub_filters(
+    item: dict[str, Any],
+    size_tier: str = "all",
+    format_filter: str = "all",
+    vendor: str = "all",
+) -> bool:
+    st = (size_tier or "all").strip().lower()
+    if st in SIZE_TIER_RANGES:
+        pb = item.get("params_b")
+        lo, hi = SIZE_TIER_RANGES[st]
+        if pb is None or not (lo < float(pb) <= hi):
+            return False
+    ff = (format_filter or "all").strip().lower()
+    if ff == "gguf" and not item.get("is_gguf"):
+        return False
+    if ff == "apple" and not item.get("is_apple_native"):
+        return False
+    if ff == "moe" and not item.get("is_moe"):
+        return False
+    vf = (vendor or "all").strip().lower()
+    if vf and vf != "all" and item.get("vendor") != vf:
+        return False
+    return True
+
+
+def _build_upstream_query(
+    query: str,
+    format_filter: str = "all",
+    vendor: str = "all",
+    default_keyword: str = "GGUF",
+) -> str:
+    parts: list[str] = []
+    q = (query or "").strip()
+    if q:
+        parts.append(q)
+    ql = q.lower()
+    vf = (vendor or "all").strip().lower()
+    if vf in VENDOR_QUERY_KEYWORDS and vf not in ql:
+        parts.append(VENDOR_QUERY_KEYWORDS[vf])
+    ff = (format_filter or "all").strip().lower()
+    if ff == "gguf" and "gguf" not in ql:
+        parts.append("GGUF")
+    elif ff == "apple" and "mlx" not in ql:
+        parts.append("MLX")
+    elif ff == "moe" and "moe" not in ql:
+        parts.append("MoE")
+    if not parts:
+        return default_keyword
+    return " ".join(parts)
 
 
 def pick_recommended_file(files: list[dict[str, Any]], hw: dict[str, Any], preferred_file: str = "") -> list[dict[str, Any]]:
@@ -122,6 +281,16 @@ def pick_recommended_file(files: list[dict[str, Any]], hw: dict[str, Any], prefe
         if st_files:
             return sorted(st_files, key=lambda x: x.get("path") or x.get("name") or "")
     candidates = ggufs or files
+    if ggufs:
+        non_sidecar = [
+            f for f in ggufs
+            if not any(
+                tok in (f.get("name") or f.get("path") or "").lower()
+                for tok in ("mmproj", "imatrix", "mtp-", "-mtp.", "draft-")
+            )
+        ]
+        if non_sidecar:
+            candidates = non_sidecar
 
     # Group multi-part shards together by prefix + directory so we never download orphan shard 1/N
     groups: dict[str, list[dict[str, Any]]] = {}
@@ -154,60 +323,90 @@ def pick_recommended_file(files: list[dict[str, Any]], hw: dict[str, Any], prefe
     return chosen
 
 
+def _fetch_remote_featured_override() -> list[dict[str, Any]] | None:
+    """Optionally sync dynamic featured catalog from Cosmic cloud JSON (fast timeout + 5m cache + safe fallback)."""
+    catalog_url = (os.environ.get("COSMICVLLM_CATALOG_URL") or "").strip()
+    if not catalog_url:
+        return None
+    now = time.time()
+    if _REMOTE_FEATURED_CACHE["items"] is not None and (now - float(_REMOTE_FEATURED_CACHE["ts"] or 0.0)) < _REMOTE_FEATURED_TTL_S:
+        return [dict(x) for x in _REMOTE_FEATURED_CACHE["items"]]
+    try:
+        req = urllib.request.Request(catalog_url, headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
+        with open_url_resilient(req, timeout=2.5) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        arr = data.get("items") if isinstance(data, dict) else (data if isinstance(data, list) else None)
+        if isinstance(arr, list) and arr:
+            cleaned = [dict(x) for x in arr if isinstance(x, dict) and x.get("id") and x.get("title")]
+            if cleaned:
+                _REMOTE_FEATURED_CACHE["ts"] = now
+                _REMOTE_FEATURED_CACHE["items"] = cleaned
+                return [dict(x) for x in cleaned]
+    except Exception:
+        pass
+    return None
+
+
 def get_featured_models(hw: dict[str, Any]) -> list[dict[str, Any]]:
     """Hardware-neutral featured catalog with vendor brand icons and smart one-click recommendations."""
     is_apple = bool((hw or {}).get("is_apple_silicon"))
+    remote_picks = _fetch_remote_featured_override()
+    if remote_picks:
+        for p in remote_picks:
+            p["avatar_url"] = resolve_official_avatar(p["id"], p.get("vendor", ""), p.get("avatar_url"))
+            p["fit"] = evaluate_model_fit(int(p.get("size_bytes") or 0), bool(p.get("is_moe")), p["id"], hw)
+        return remote_picks
     apple_picks: list[dict[str, Any]] = [
         {
-            "id": "mlx-community/Qwen3-4B-4bit",
-            "title": "Qwen3-4B (苹果超频版 4-bit)",
+            "id": "Qwen/Qwen3-4B-MLX-4bit",
+            "title": "Qwen3-4B (苹果极速 4-bit)",
             "vendor": "qwen",
-            "source": "huggingface",
-            "alt_modelscope_id": "mlx-community/Qwen3-4B-4bit",
+            "source": "modelscope",
+            "alt_modelscope_id": "Qwen/Qwen3-4B-MLX-4bit",
             "category": "max_speed",
-            "params": "4B · Apple 4-bit 专用格式",
+            "params": "4B · 苹果生态 4-bit",
             "recommended_file": "",
             "size_bytes": 2_450_000_000,
             "is_moe": False,
-            "benchmark_note": "16G 统一内存 Mac 首选主力 · 配合 Cosmic 苹果超频引擎极速出字",
-            "recommended_engine": "Cosmic 苹果超频引擎",
-            "tags": ["Apple 专用", "4B 极速", "4-bit"],
+            "benchmark_note": "16G 统一内存 Mac 首选主力 · 苹果极速模式省 ~35% 内存且出字更快",
+            "recommended_engine": "Cosmic 苹果极速引擎",
+            "tags": ["苹果生态", "4B 主力", "4-bit"],
         },
         {
-            "id": "mlx-community/Qwen3-8B-4bit",
-            "title": "Qwen3-8B (苹果超频版 4-bit)",
+            "id": "Qwen/Qwen3-8B-MLX-4bit",
+            "title": "Qwen3-8B (苹果极速 4-bit)",
             "vendor": "qwen",
-            "source": "huggingface",
-            "alt_modelscope_id": "mlx-community/Qwen3-8B-4bit",
+            "source": "modelscope",
+            "alt_modelscope_id": "Qwen/Qwen3-8B-MLX-4bit",
             "category": "max_speed",
-            "params": "8B · Apple 4-bit 专用格式",
+            "params": "8B · 苹果生态 4-bit",
             "recommended_file": "",
             "size_bytes": 4_850_000_000,
             "is_moe": False,
-            "benchmark_note": "全能代码与对话主力 · 16G/24G Mac 满血常驻运行",
-            "recommended_engine": "Cosmic 苹果超频引擎",
-            "tags": ["Apple 专用", "8B 全能", "4-bit"],
+            "benchmark_note": "全能代码与对话主力 · 16G/24G Mac 稳定常驻运行",
+            "recommended_engine": "Cosmic 苹果极速引擎",
+            "tags": ["苹果生态", "8B 全能", "4-bit"],
         },
         {
-            "id": "mlx-community/Qwen3-30B-A3B-4bit",
-            "title": "Qwen3-30B-A3B MoE (苹果超频版)",
+            "id": "Qwen/Qwen3-30B-A3B-MLX-4bit",
+            "title": "Qwen3-30B-A3B MoE (苹果极速)",
             "vendor": "qwen",
-            "source": "huggingface",
-            "alt_modelscope_id": "mlx-community/Qwen3-30B-A3B-4bit",
+            "source": "modelscope",
+            "alt_modelscope_id": "Qwen/Qwen3-30B-A3B-MLX-4bit",
             "category": "balanced",
             "params": "30B · 3B Active MoE · 4-bit",
             "recommended_file": "",
             "size_bytes": 17_200_000_000,
             "is_moe": True,
-            "benchmark_note": "24G–48G Mac 旗舰 MoE 稀疏模型 · 投机解码极速出字",
-            "recommended_engine": "Cosmic 苹果超频引擎",
-            "tags": ["Apple 专用", "30B MoE", "4-bit"],
+            "benchmark_note": "24G–48G Mac 旗舰 MoE 稀疏模型 · 大内存高带宽极速出字",
+            "recommended_engine": "Cosmic 苹果极速引擎",
+            "tags": ["苹果生态", "30B MoE", "4-bit"],
         },
         {
             "id": "mlx-community/DeepSeek-R1-Distill-Qwen-14B-4bit",
-            "title": "DeepSeek-R1 14B (苹果超频版)",
+            "title": "DeepSeek-R1 14B (苹果极速)",
             "vendor": "deepseek",
-            "source": "huggingface",
+            "source": "modelscope",
             "alt_modelscope_id": "mlx-community/DeepSeek-R1-Distill-Qwen-14B-4bit",
             "category": "balanced",
             "params": "14B · 深度推理 · 4-bit",
@@ -215,8 +414,8 @@ def get_featured_models(hw: dict[str, Any]) -> list[dict[str, Any]]:
             "size_bytes": 8_350_000_000,
             "is_moe": False,
             "benchmark_note": "16G–32G Mac 深度推理优选 · 原生支持思考链与工具调用",
-            "recommended_engine": "Cosmic 苹果超频引擎",
-            "tags": ["Apple 专用", "深度思考", "14B"],
+            "recommended_engine": "Cosmic 苹果极速引擎",
+            "tags": ["苹果生态", "深度思考", "14B"],
         },
     ] if is_apple else []
 
@@ -318,64 +517,158 @@ def get_featured_models(hw: dict[str, Any]) -> list[dict[str, Any]]:
     return picks
 
 
-def search_modelscope(query: str, page: int = 1, page_size: int = 20, hw: dict[str, Any] | None = None) -> dict[str, Any]:
-    url = "https://modelscope.cn/api/v1/dolphin/models"
-    payload = {
-        "PageSize": min(max(page_size, 1), 36),
-        "PageNumber": max(page, 1),
-        "SortBy": "Default",
-        "Target": "",
-        "SingleCriterion": [],
-        "Criterion": [],
-        "Name": query.strip() or "GGUF",
-    }
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(payload).encode("utf-8"),
-        method="PUT",
-        headers={
-            "Content-Type": "application/json",
-            "User-Agent": USER_AGENT,
-            "Referer": "https://modelscope.cn/models",
-        },
-    )
-    with open_url_resilient(req, timeout=15) as resp:
-        data = json.loads(resp.read().decode("utf-8", errors="replace"))
+_MS_SORT_MAP: dict[str, str] = {
+    "default": "Default",
+    "newest": "GmtModified",
+    "downloads": "DownloadsCount",
+    "likes": "StarsCount",
+}
 
-    model_block = (data.get("Data") or {}).get("Model") or {}
-    raw_models = model_block.get("Models") or []
-    total = int(model_block.get("TotalCount") or len(raw_models))
+
+def search_modelscope(
+    query: str = "",
+    page: int = 1,
+    page_size: int = 24,
+    hw: dict[str, Any] | None = None,
+    sort: str = "default",
+    size_tier: str = "all",
+    format_filter: str = "all",
+    vendor: str = "all",
+) -> dict[str, Any]:
+    url = "https://modelscope.cn/api/v1/dolphin/models"
+    sort_key = (sort or "default").strip().lower()
+    ms_sort = _MS_SORT_MAP.get(sort_key, "Default")
+    ff = (format_filter or "all").strip().lower()
+    st = (size_tier or "all").strip().lower()
+    vf = (vendor or "all").strip().lower()
+    is_apple_host = bool((hw or {}).get("is_apple_silicon"))
+    upstream_q = _build_upstream_query(query, format_filter=ff, vendor=vf, default_keyword="GGUF")
+
+    target_count = min(max(page_size, 1), 36)
+    needs_post_filter = (st in SIZE_TIER_RANGES) or (ff in ("gguf", "apple", "moe")) or (vf not in ("", "all")) or (sort_key == "newest")
+    fetch_batch_size = 36 if needs_post_filter else target_count
+    max_scans = 3 if needs_post_filter else 1
 
     items: list[dict[str, Any]] = []
-    for m in raw_models:
-        owner = m.get("Path") or ""
-        name = m.get("Name") or ""
-        repo_id = f"{owner}/{name}" if owner else name
-        tags = [str(t) for t in (m.get("Tags") or []) if t]
-        is_moe = guess_is_moe(repo_id + " " + str(m.get("Description") or ""), tags)
-        org_obj = m.get("Organization") if isinstance(m.get("Organization"), dict) else {}
-        vendor = infer_model_vendor(repo_id + " " + name)
-        avatar_url = resolve_official_avatar(repo_id, vendor, org_obj.get("Avatar") or m.get("Avatar") or m.get("ModelLogo"))
-        items.append({
-            "repo_id": repo_id,
-            "owner": owner,
-            "name": name,
-            "vendor": vendor,
-            "avatar_url": avatar_url,
-            "org_name": str(org_obj.get("FullName") or org_obj.get("Name") or owner),
-            "chinese_name": m.get("ChineseName") or "",
-            "description": (m.get("Description") or "")[:240],
-            "downloads": int(m.get("Downloads") or 0),
-            "stars": int(m.get("Stars") or 0),
-            "license": m.get("License") or "",
-            "tags": tags[:6],
-            "updated_at": m.get("LastUpdatedTime") or 0,
-            "source": "modelscope",
-            "is_moe": is_moe,
-            "is_gguf": "gguf" in repo_id.lower() or any("gguf" in t.lower() for t in tags),
-            "web_url": f"https://modelscope.cn/models/{repo_id}",
-        })
-    return {"source": "modelscope", "query": payload["Name"], "page": page, "total": total, "items": items}
+    seen_ids: set[str] = set()
+    total = 0
+    upstream_page = max(page, 1)
+    if max_scans > 1 and page > 1:
+        upstream_page = (page - 1) * 2 + 1
+
+    for _scan in range(max_scans):
+        payload = {
+            "PageSize": fetch_batch_size,
+            "PageNumber": upstream_page,
+            "SortBy": ms_sort,
+            "Target": "",
+            "SingleCriterion": [],
+            "Criterion": [],
+            "Name": upstream_q,
+        }
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            method="PUT",
+            headers={
+                "Content-Type": "application/json",
+                "User-Agent": USER_AGENT,
+                "Referer": "https://modelscope.cn/models",
+            },
+        )
+        with open_url_resilient(req, timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+
+        model_block = (data.get("Data") or {}).get("Model") or {}
+        raw_models = model_block.get("Models") or []
+        total = max(total, int(model_block.get("TotalCount") or len(raw_models)))
+        if not raw_models:
+            break
+
+        for m in raw_models:
+            owner = m.get("Path") or ""
+            name = m.get("Name") or ""
+            repo_id = f"{owner}/{name}" if owner else name
+            if not repo_id or repo_id in seen_ids:
+                continue
+            raw_tags = [str(t) for t in (m.get("Tags") or []) if t]
+            libs = [str(x).lower() for x in (m.get("Libraries") or []) if x]
+            storage_size = int(m.get("StorageSize") or 0)
+            low_all = (repo_id + " " + " ".join(raw_tags) + " " + " ".join(libs)).lower()
+            q_low = query.strip().lower()
+            is_moe = guess_is_moe(repo_id + " " + str(m.get("Description") or ""), raw_tags)
+            is_gguf = ("gguf" in low_all)
+            is_apple_native = ("mlx" in low_all)
+            # ALWAYS filter out script-only / benchmark / empty shell repos (< 50 MB or zero weight libs)
+            if storage_size > 0 and storage_size < 50_000_000:
+                continue
+            if any(
+                junk in low_all and junk not in q_low
+                for junk in ("gongfa-", "megakernel-zoo", "comfyui", "-onnx", "/onnx", "eval-suite")
+            ):
+                continue
+            has_weight_lib = any(k in libs for k in ("gguf", "safetensors", "mlx", "pytorch", "transformer", "transformers"))
+            if not has_weight_lib and not is_gguf and not is_apple_native:
+                continue
+            org_obj = m.get("Organization") if isinstance(m.get("Organization"), dict) else {}
+            vendor_inferred = infer_model_vendor(repo_id + " " + name)
+            params_b = parse_params_b(repo_id, raw_tags)
+            p_tier = classify_size_tier(params_b)
+            p_label = format_params_label(params_b)
+            avatar_url = resolve_official_avatar(repo_id, vendor_inferred, org_obj.get("Avatar") or m.get("Avatar") or m.get("ModelLogo"))
+            updated_raw = m.get("LastUpdatedTime") or m.get("CreatedTime") or 0
+            est_bytes = int(params_b * 0.58 * (1024 ** 3)) if params_b else 0
+            fit_info = evaluate_model_fit(est_bytes, is_moe, repo_id, hw) if (hw and est_bytes > 0) else None
+            row = {
+                "repo_id": repo_id,
+                "owner": owner,
+                "name": name,
+                "vendor": vendor_inferred,
+                "avatar_url": avatar_url,
+                "org_name": str(org_obj.get("FullName") or org_obj.get("Name") or owner),
+                "chinese_name": m.get("ChineseName") or "",
+                "description": (m.get("Description") or "").strip()[:240],
+                "downloads": int(m.get("Downloads") or 0),
+                "stars": int(m.get("Stars") or 0),
+                "license": m.get("License") or "",
+                "tags": _sanitize_public_tags(raw_tags),
+                "updated_at": updated_raw,
+                "source": "modelscope",
+                "is_moe": is_moe,
+                "is_gguf": is_gguf,
+                "is_apple_native": is_apple_native,
+                "params_b": params_b,
+                "params_label": p_label,
+                "size_tier": p_tier,
+                "fit": fit_info,
+                "web_url": f"https://modelscope.cn/models/{repo_id}",
+            }
+            if not _matches_hub_filters(row, size_tier=st, format_filter=ff, vendor=vf):
+                continue
+            seen_ids.add(repo_id)
+            items.append(row)
+            if len(items) >= target_count:
+                break
+
+        if len(items) >= target_count or len(raw_models) < fetch_batch_size:
+            break
+        upstream_page += 1
+
+    has_more = (upstream_page * fetch_batch_size) < total and len(items) > 0
+    return {
+        "source": "modelscope",
+        "query": query.strip(),
+        "effective_query": upstream_q,
+        "sort": sort_key,
+        "size_tier": st,
+        "format_filter": ff,
+        "vendor": vf,
+        "page": max(page, 1),
+        "total": total,
+        "has_more": has_more,
+        "is_apple_host": is_apple_host,
+        "items": items,
+    }
 
 
 _COMPANION_NAMES = {
@@ -544,7 +837,7 @@ def list_github_files(repo_id: str, hw: dict[str, Any]) -> dict[str, Any]:
         url,
         headers={"User-Agent": USER_AGENT, "Accept": "application/vnd.github+json"},
     )
-    with urllib.request.urlopen(req, timeout=15) as resp:
+    with open_url_resilient(req, timeout=15) as resp:
         releases = json.loads(resp.read().decode("utf-8", errors="replace"))
     is_moe = guess_is_moe(repo_id)
     files: list[dict[str, Any]] = []
@@ -573,7 +866,7 @@ _HF_HOST_CACHE: str = ""
 
 def _hf_candidate_bases(preferred: str = "") -> list[str]:
     out: list[str] = []
-    for base in (_HF_HOST_CACHE, "https://hf-mirror.com", "https://huggingface.co", preferred):
+    for base in (preferred, _HF_HOST_CACHE, "https://hf-mirror.com", "https://huggingface.co"):
         clean = (base or "").strip().rstrip("/")
         if clean and clean not in out:
             out.append(clean)
@@ -581,20 +874,26 @@ def _hf_candidate_bases(preferred: str = "") -> list[str]:
 
 
 def _hf_fetch_json_parallel(path_and_query: str, preferred: str = "", timeout: int = 8) -> tuple[list[dict[str, Any]], str]:
-    """Fetch JSON list from HuggingFace or hf-mirror using cached winner first, else parallel race.
+    """Fetch JSON list from user-configured mirror, cached winner, or parallel race across HF / hf-mirror.
     Ensures sub-second results both inside Mainland China (without VPN) and overseas/with VPN."""
     global _HF_HOST_CACHE
     from concurrent.futures import ThreadPoolExecutor, as_completed
 
     bases = _hf_candidate_bases(preferred)
-    if _HF_HOST_CACHE and _HF_HOST_CACHE in bases:
-        url = f"{_HF_HOST_CACHE}{path_and_query}"
+    pref_clean = (preferred or "").strip().rstrip("/")
+    fast_first = (
+        pref_clean
+        if (pref_clean and pref_clean not in ("https://hf-mirror.com", "https://huggingface.co"))
+        else (_HF_HOST_CACHE if (_HF_HOST_CACHE and _HF_HOST_CACHE in bases) else "")
+    )
+    if fast_first:
+        url = f"{fast_first}{path_and_query}"
         req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
         try:
             with open_url_resilient(req, timeout=min(timeout, 6)) as resp:
                 parsed = json.loads(resp.read().decode("utf-8", errors="replace"))
             if isinstance(parsed, list):
-                return parsed, _HF_HOST_CACHE
+                return parsed, fast_first
         except Exception:
             pass
 
@@ -624,19 +923,54 @@ def _hf_fetch_json_parallel(path_and_query: str, preferred: str = "", timeout: i
     raise RuntimeError(f"HuggingFace 检索暂不可用（huggingface.co 与镜像均连接失败：{last_err}）")
 
 
-def search_huggingface(query: str, page: int = 1, page_size: int = 20, mirror: str = "https://huggingface.co") -> dict[str, Any]:
-    q = query.strip() or "GGUF"
-    limit = min(max(page_size, 1), 36)
+_HF_SORT_MAP: dict[str, str] = {
+    "default": "trendingScore",
+    "newest": "lastModified",
+    "downloads": "downloads",
+    "likes": "likes",
+}
+
+
+def search_huggingface(
+    query: str = "",
+    page: int = 1,
+    page_size: int = 24,
+    mirror: str = "https://huggingface.co",
+    hw: dict[str, Any] | None = None,
+    sort: str = "default",
+    size_tier: str = "all",
+    format_filter: str = "all",
+    vendor: str = "all",
+) -> dict[str, Any]:
+    sort_key = (sort or "default").strip().lower()
+    hf_sort = _HF_SORT_MAP.get(sort_key, "downloads")
+    ff = (format_filter or "all").strip().lower()
+    st = (size_tier or "all").strip().lower()
+    vf = (vendor or "all").strip().lower()
+    upstream_q = _build_upstream_query(query, format_filter=ff, vendor=vf, default_keyword="GGUF")
+
+    p_num = max(page, 1)
+    p_sz = min(max(page_size, 1), 36)
+    needs_post = (st in SIZE_TIER_RANGES) or (ff in ("gguf", "apple", "moe")) or (vf not in ("", "all"))
+    req_limit = min(100, p_num * (48 if needs_post else p_sz))
+
     params = urllib.parse.urlencode({
-        "search": q,
-        "sort": "downloads",
+        "search": upstream_q,
+        "sort": hf_sort,
         "direction": "-1",
-        "limit": limit,
+        "limit": req_limit,
     })
 
-    raw_models, active_base = _hf_fetch_json_parallel(f"/api/models?{params}", preferred=mirror, timeout=8)
+    try:
+        raw_models, active_base = _hf_fetch_json_parallel(f"/api/models?{params}", preferred=mirror, timeout=8)
+    except Exception:
+        if hf_sort != "downloads":
+            params_fb = urllib.parse.urlencode({"search": upstream_q, "sort": "downloads", "direction": "-1", "limit": req_limit})
+            raw_models, active_base = _hf_fetch_json_parallel(f"/api/models?{params_fb}", preferred=mirror, timeout=8)
+        else:
+            raise
 
-    items: list[dict[str, Any]] = []
+    all_matched: list[dict[str, Any]] = []
     for m in raw_models:
         repo_id = m.get("id") or m.get("modelId") or ""
         if not repo_id:
@@ -644,18 +978,41 @@ def search_huggingface(query: str, page: int = 1, page_size: int = 20, mirror: s
         parts = repo_id.split("/", 1)
         owner = parts[0] if len(parts) == 2 else ""
         name = parts[1] if len(parts) == 2 else repo_id
-        tags = [str(t) for t in (m.get("tags") or []) if t and not str(t).startswith("region:")][:6]
-        is_moe = guess_is_moe(repo_id, tags)
-        vendor = infer_model_vendor(repo_id)
+        raw_tags = [str(t) for t in (m.get("tags") or []) if t]
+        low_all = (repo_id + " " + " ".join(raw_tags)).lower()
+        q_low = query.strip().lower()
+        is_moe = guess_is_moe(repo_id, raw_tags)
+        is_gguf = ("gguf" in low_all)
+        is_apple_native = ("mlx" in low_all)
+        if any(
+            junk in low_all and junk not in q_low
+            for junk in ("gongfa-", "megakernel-zoo", "comfyui", "-onnx", "/onnx", "eval-suite")
+        ):
+            continue
+        pipe_tag = str(m.get("pipeline_tag") or "").lower()
+        has_hf_weight_signal = (
+            is_gguf
+            or is_apple_native
+            or any(k in low_all for k in ("safetensors", "pytorch", "transformers", "diffusers"))
+            or pipe_tag in ("text-generation", "image-text-to-text", "conversational", "any-to-any")
+        )
+        if not has_hf_weight_signal:
+            continue
+        vendor_inferred = infer_model_vendor(repo_id)
+        params_b = parse_params_b(repo_id, raw_tags)
+        p_tier = classify_size_tier(params_b)
+        p_label = format_params_label(params_b)
         raw_hf_av = m.get("avatarUrl") or (m.get("authorData", {}).get("avatarUrl") if isinstance(m.get("authorData"), dict) else "")
-        avatar_url = resolve_official_avatar(repo_id, vendor, raw_hf_av if (raw_hf_av and "huggingface.co" not in str(raw_hf_av)) else "")
+        avatar_url = resolve_official_avatar(repo_id, vendor_inferred, raw_hf_av if (raw_hf_av and "huggingface.co" not in str(raw_hf_av)) else "")
         if not avatar_url and raw_hf_av:
             avatar_url = _normalize_avatar_url(raw_hf_av)
-        items.append({
+        est_bytes = int(params_b * 0.58 * (1024 ** 3)) if params_b else 0
+        fit_info = evaluate_model_fit(est_bytes, is_moe, repo_id, hw) if (hw and est_bytes > 0) else None
+        row = {
             "repo_id": repo_id,
             "owner": owner,
             "name": name,
-            "vendor": vendor,
+            "vendor": vendor_inferred,
             "avatar_url": avatar_url,
             "org_name": owner,
             "chinese_name": "",
@@ -663,19 +1020,37 @@ def search_huggingface(query: str, page: int = 1, page_size: int = 20, mirror: s
             "downloads": int(m.get("downloads") or 0),
             "stars": int(m.get("likes") or 0),
             "license": "",
-            "tags": tags,
+            "tags": _sanitize_public_tags(raw_tags),
             "updated_at": m.get("lastModified") or "",
             "source": "huggingface",
             "is_moe": is_moe,
-            "is_gguf": "gguf" in repo_id.lower() or any("gguf" in t.lower() for t in tags),
+            "is_gguf": is_gguf,
+            "is_apple_native": is_apple_native,
+            "params_b": params_b,
+            "params_label": p_label,
+            "size_tier": p_tier,
+            "fit": fit_info,
             "web_url": f"{active_base}/{repo_id}",
-        })
+        }
+        if not _matches_hub_filters(row, size_tier=st, format_filter=ff, vendor=vf):
+            continue
+        all_matched.append(row)
+
+    start_idx = (p_num - 1) * p_sz
+    page_items = all_matched[start_idx : start_idx + p_sz]
+    has_more = (len(all_matched) > start_idx + p_sz) or (len(raw_models) >= req_limit and req_limit < 100)
     return {
         "source": "huggingface",
-        "query": q,
-        "page": page,
-        "total": len(items),
-        "items": items,
+        "query": query.strip(),
+        "effective_query": upstream_q,
+        "sort": sort_key,
+        "size_tier": st,
+        "format_filter": ff,
+        "vendor": vf,
+        "page": p_num,
+        "total": len(all_matched),
+        "has_more": has_more,
+        "items": page_items,
         "host": active_base,
     }
 

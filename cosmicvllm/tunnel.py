@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import platform
+import re
 import secrets
 import shutil
 import socket
@@ -16,11 +17,13 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable
 
 import httpx
 
+from .config import BUILTIN_RELAY_ORIGINS, resolve_relay_origins, resolve_tunnel_ws_candidates
 from .downloads import open_url_resilient
 
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -33,7 +36,13 @@ def get_lan_ips() -> list[str]:
         s.connect(("223.5.5.5", 80))
         ip = s.getsockname()[0]
         s.close()
-        if ip and not ip.startswith("127."):
+        if (
+            ip
+            and not ip.startswith("127.")
+            and not ip.startswith("169.254.")
+            and not ip.startswith("198.18.")
+            and not ip.startswith("198.19.")
+        ):
             ips.append(ip)
     except Exception:
         pass
@@ -159,8 +168,11 @@ class CosmicTunnelManager:
         get_config: Callable[[], Any],
         on_config_patch: Callable[[dict[str, Any]], Any],
         on_registered: Callable[[dict[str, Any]], Any] | None = None,
+        *,
+        gateway_host: str = "127.0.0.1",
     ):
         self._get_config = get_config
+        self._gateway_host = gateway_host
         self._patch_config = on_config_patch
         self._on_registered = on_registered
         self._lock = threading.RLock()
@@ -174,6 +186,7 @@ class CosmicTunnelManager:
             "dashboard_url": "",
             "api_url": "",
             "anthropic_url": "",
+            "relay_origin": "",
             "error": "",
             "connected_at": None,
             "requests_proxied": 0,
@@ -181,7 +194,13 @@ class CosmicTunnelManager:
 
     def status(self) -> dict[str, Any]:
         cfg = self._get_config()
-        lan_ips = get_lan_ips()
+        # Report the actual listener, never a stale value from a saved profile.
+        host = self._gateway_host
+        lan_ips = get_lan_ips() if host == "0.0.0.0" else []
+        if host == "::":
+            lan_ips = get_lan_ips()
+        elif host not in ("127.0.0.1", "::1", "localhost", "0.0.0.0") and host in get_lan_ips():
+            lan_ips = [host]
         port = cfg.gateway_port
         with self._lock:
             st = dict(self._state)
@@ -192,7 +211,10 @@ class CosmicTunnelManager:
         st["local_dashboard_url"] = f"http://127.0.0.1:{port}/"
         st["local_api_url"] = f"http://127.0.0.1:{port}/v1"
         st["api_key"] = cfg.api_key
-        st["relay_origin"] = cfg.tunnel_public_origin
+        acc = getattr(cfg, "cosmic_account", None) or {}
+        acc_site = str(acc.get("site") or "").strip().lower()
+        default_origin = resolve_relay_origins(acc_site or None, getattr(cfg, "tunnel_public_origin", ""))[0]
+        st["relay_origin"] = st.get("relay_origin") or default_origin
         return st
 
     def ensure_api_key(self) -> str:
@@ -243,6 +265,30 @@ class CosmicTunnelManager:
             self._state["error"] = ""
         return self.status()
 
+    def restart(self) -> dict[str, Any]:
+        """Stop active relay worker cleanly and reconnect using the latest site/origin routing."""
+        self._stop_event.set()
+        with self._lock:
+            prev_thread = self._thread
+            self._state["connected"] = False
+            self._state["status"] = "reconnecting"
+            self._state["relay_origin"] = ""
+            self._state["error"] = ""
+        if prev_thread and prev_thread.is_alive():
+            prev_thread.join(timeout=3.0)
+        return self.start()
+
+    @staticmethod
+    def _rewrite_builtin_origin(url: str, active_origin: str) -> str:
+        clean_url = (url or "").strip()
+        clean_origin = (active_origin or "").strip().rstrip("/")
+        if not clean_url or not clean_origin:
+            return clean_url
+        for builtin in BUILTIN_RELAY_ORIGINS:
+            if clean_url == builtin or clean_url.startswith(builtin + "/"):
+                return clean_origin + clean_url[len(builtin):]
+        return clean_url
+
     def _run_loop(self) -> None:
         asyncio.run(self._async_worker())
 
@@ -260,55 +306,78 @@ class CosmicTunnelManager:
                     "secret": cfg.tunnel_secret,
                     "name": platform.node() or "CosmicVLLM",
                 })
-                ws_url = f"{cfg.tunnel_relay_ws}?{qs}"
-                client = _MinimalWSSClient(ws_url)
-                ping_task: asyncio.Task | None = None
-                try:
-                    await client.connect(timeout=15.0)
+                acc = getattr(cfg, "cosmic_account", None) or {}
+                site = str(acc.get("site") or "").strip().lower()
+                if site not in ("cn", "global"):
+                    site = detect_preferred_site()
+                candidates = resolve_tunnel_ws_candidates(
+                    site=site,
+                    configured_ws=getattr(cfg, "tunnel_relay_ws", ""),
+                    configured_origin=getattr(cfg, "tunnel_public_origin", ""),
+                )
 
-                    async def _heartbeat():
+                connected_once = False
+                for ws_base, active_origin in candidates:
+                    if self._stop_event.is_set():
+                        break
+                    ws_url = f"{ws_base}{'&' if '?' in ws_base else '?'}{qs}"
+                    client = _MinimalWSSClient(ws_url)
+                    ping_task: asyncio.Task | None = None
+                    try:
+                        await client.connect(timeout=15.0)
+                        connected_once = True
+
+                        async def _heartbeat():
+                            while not self._stop_event.is_set():
+                                await asyncio.sleep(25)
+                                await client.send_json({"type": "ping", "ts": int(time.time() * 1000)})
+
+                        ping_task = asyncio.create_task(_heartbeat())
+
                         while not self._stop_event.is_set():
-                            await asyncio.sleep(25)
-                            await client.send_json({"type": "ping", "ts": int(time.time() * 1000)})
+                            try:
+                                raw = await asyncio.wait_for(client.recv_text(), timeout=2.0)
+                            except asyncio.TimeoutError:
+                                continue
+                            if raw is None:
+                                break
+                            msg = json.loads(raw)
+                            mtype = msg.get("type")
+                            if mtype == "registered":
+                                tid = str(msg.get("tunnel_id") or cfg.tunnel_id)
+                                if tid != cfg.tunnel_id:
+                                    self._patch_config({"tunnel_id": tid})
+                                raw_dash = str(msg.get("dashboard_url") or "") or f"{active_origin}/vllm-tunnel/{tid}/"
+                                raw_api = str(msg.get("api_url") or "") or f"{active_origin}/vllm-tunnel/{tid}/v1"
+                                raw_anth = str(msg.get("anthropic_url") or "") or f"{active_origin}/vllm-tunnel/{tid}"
+                                with self._lock:
+                                    self._state["connected"] = True
+                                    self._state["status"] = "online"
+                                    self._state["tunnel_id"] = tid
+                                    self._state["relay_origin"] = active_origin
+                                    self._state["dashboard_url"] = self._rewrite_builtin_origin(raw_dash, active_origin)
+                                    self._state["api_url"] = self._rewrite_builtin_origin(raw_api, active_origin)
+                                    self._state["anthropic_url"] = self._rewrite_builtin_origin(raw_anth, active_origin)
+                                    self._state["connected_at"] = time.time()
+                                    self._state["error"] = ""
+                                if self._on_registered:
+                                    snap = self.status()
+                                    threading.Thread(target=self._safe_on_registered, args=(snap,), daemon=True).start()
+                            elif mtype == "http_request":
+                                asyncio.create_task(self._proxy_request(client, local_hc, msg))
+                    except Exception as e:
+                        with self._lock:
+                            self._state["connected"] = False
+                            self._state["status"] = "reconnecting" if not self._stop_event.is_set() else "stopped"
+                            self._state["error"] = str(e)[:200]
+                    finally:
+                        if ping_task:
+                            ping_task.cancel()
+                        await client.close()
 
-                    ping_task = asyncio.create_task(_heartbeat())
-
-                    while not self._stop_event.is_set():
-                        try:
-                            raw = await asyncio.wait_for(client.recv_text(), timeout=2.0)
-                        except asyncio.TimeoutError:
-                            continue
-                        if raw is None:
-                            break
-                        msg = json.loads(raw)
-                        mtype = msg.get("type")
-                        if mtype == "registered":
-                            tid = str(msg.get("tunnel_id") or cfg.tunnel_id)
-                            if tid != cfg.tunnel_id:
-                                self._patch_config({"tunnel_id": tid})
-                            with self._lock:
-                                self._state["connected"] = True
-                                self._state["status"] = "online"
-                                self._state["tunnel_id"] = tid
-                                self._state["dashboard_url"] = str(msg.get("dashboard_url") or "")
-                                self._state["api_url"] = str(msg.get("api_url") or "")
-                                self._state["anthropic_url"] = str(msg.get("anthropic_url") or "")
-                                self._state["connected_at"] = time.time()
-                                self._state["error"] = ""
-                            if self._on_registered:
-                                snap = self.status()
-                                threading.Thread(target=self._safe_on_registered, args=(snap,), daemon=True).start()
-                        elif mtype == "http_request":
-                            asyncio.create_task(self._proxy_request(client, local_hc, msg))
-                except Exception as e:
-                    with self._lock:
-                        self._state["connected"] = False
-                        self._state["status"] = "reconnecting" if not self._stop_event.is_set() else "stopped"
-                        self._state["error"] = str(e)[:200]
-                finally:
-                    if ping_task:
-                        ping_task.cancel()
-                    await client.close()
+                    if connected_once:
+                        # Re-evaluate primary endpoint from the top on next reconnect cycle
+                        break
 
                 if not self._stop_event.is_set():
                     await asyncio.sleep(3.0)
@@ -426,8 +495,8 @@ def import_to_local_cosmic_bot(
 
     acc = account or {}
     site = str(acc.get("site") or detect_preferred_site())
-    site_origin = str(acc.get("origin") or COSMIC_API_SITES.get(site, COSMIC_API_SITES["cn"])["origin"])
-    site_cn = "中国站 · 牛来API" if site == "cn" else "国际站 · cosmicapi.cn"
+    site_origin = COSMIC_API_SITES.get(site, COSMIC_API_SITES["cn"])["origin"]
+    site_cn = "牛来 API" if site == "cn" else "CosmicAPI"
 
     provider_file = providers_dir / "cosmicvllm.json"
     if provider_file.is_file():
@@ -448,7 +517,7 @@ def import_to_local_cosmic_bot(
         "siteOrigin": site_origin,
         "accountId": str(acc.get("account_id") or ""),
         "username": str(acc.get("username") or ""),
-        "importedBy": "CosmicVLLM/3.1.0",
+        "importedBy": "CosmicVLLM/4.0.1",
         "updatedAt": int(time.time() * 1000),
     }
     provider_file.write_text(json.dumps(provider_payload, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -527,31 +596,66 @@ def import_to_local_cosmic_bot(
 # ---------------- CosmicAPI Account OAuth & Cloud Compute Channel Binding ----------------
 
 COSMIC_API_SITES = {
-    "global": {"label": "东京国际站 (cosmicapi.cn)", "origin": "https://cosmicapi.cn"},
-    "cn": {"label": "中国广州站 (牛来API)", "origin": "https://xn--api-o99fw79b.com"},
+    "global": {"label": "CosmicAPI", "origin": "https://cosmicapi.online"},
+    "cn": {"label": "牛来 API", "origin": "https://xn--api-o99fw79b.com"},
 }
 
 _PENDING_OAUTH: dict[str, dict[str, Any]] = {}
 _PREFERRED_SITE_CACHE: dict[str, Any] = {"ts": 0.0, "site": "cn"}
 
 
+def _probe_site_status(site_key: str, timeout: int = 4) -> tuple[bool, float]:
+    origin = COSMIC_API_SITES[site_key]["origin"]
+    t0 = time.monotonic()
+    try:
+        req = urllib.request.Request(
+            f"{origin}/api/status",
+            headers={"User-Agent": "CosmicVLLM/3.1.0", "Accept": "application/json"},
+        )
+        with open_url_resilient(req, timeout=timeout) as resp:
+            ct = (resp.headers.get("content-type") or "").lower() if getattr(resp, "headers", None) else ""
+            if getattr(resp, "status", 0) == 200 and "json" in ct:
+                return True, time.monotonic() - t0
+    except Exception:
+        pass
+    return False, float("inf")
+
+
 def detect_preferred_site(force: bool = False) -> str:
-    """Detect whether the host can reach cosmicapi.cn directly; fallback cleanly to CN site when geo-restricted."""
+    """Probe both Niulai CN and CosmicAPI Global status endpoints to recommend the best default site.
+
+    - Only CN reachable -> "cn"
+    - Only Global reachable -> "global"
+    - Both reachable (e.g. CN user on VPN or overseas user) -> pick lower-latency endpoint (direct CN usually wins in China; Tokyo Global wins overseas)
+    - Neither reachable -> default "cn"
+    """
     now = time.time()
     if not force and (now - _PREFERRED_SITE_CACHE["ts"]) < 120:
         return str(_PREFERRED_SITE_CACHE["site"])
-    site = "cn"
-    try:
-        req = urllib.request.Request(
-            f"{COSMIC_API_SITES['global']['origin']}/api/status",
-            headers={"User-Agent": "CosmicVLLM/3.1.0"},
-        )
-        with open_url_resilient(req, timeout=4) as resp:
-            ct = (resp.headers.get("content-type") or "").lower()
-            if resp.status == 200 and "json" in ct:
-                site = "global"
-    except Exception:
+
+    cn_ok, cn_lat = False, float("inf")
+    gl_ok, gl_lat = False, float("inf")
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_cn = pool.submit(_probe_site_status, "cn", 4)
+        f_gl = pool.submit(_probe_site_status, "global", 4)
+        try:
+            cn_ok, cn_lat = f_cn.result(timeout=6)
+        except Exception:
+            cn_ok, cn_lat = False, float("inf")
+        try:
+            gl_ok, gl_lat = f_gl.result(timeout=6)
+        except Exception:
+            gl_ok, gl_lat = False, float("inf")
+
+    if cn_ok and not gl_ok:
         site = "cn"
+    elif gl_ok and not cn_ok:
+        site = "global"
+    elif cn_ok and gl_ok:
+        site = "cn" if cn_lat <= gl_lat else "global"
+    else:
+        site = "cn"
+
     _PREFERRED_SITE_CACHE["ts"] = now
     _PREFERRED_SITE_CACHE["site"] = site
     return site
@@ -560,54 +664,109 @@ def detect_preferred_site(force: bool = False) -> str:
 def _friendly_upstream_error(raw_text: str, status_code: int, site_key: str) -> str:
     txt = (raw_text or "").strip()
     low = txt.lower()
-    if "地区暂不支持访问" in txt or (low.startswith("<!doctype") or low.startswith("<html")):
-        if site_key == "global":
-            return "当前主机所在地区暂不支持直连国际站 (cosmicapi.cn)，请点击上方切换至「🇨🇳 中国站 (牛来API)」登录。"
-        return f"Cosmic 认证服务暂时返回异常页面 (HTTP {status_code})，请稍后重试。"
+    if "地区暂不支持访问" in txt:
+        return "当前网络暂时无法连接登录服务，请检查网络后重试。"
+    if low.startswith("<") or "unexpected endpoint" in low:
+        return "登录服务返回了异常页面，请稍后重试。"
     if "username or password is incorrect" in low or "invalid phone or password" in low:
-        return "Cosmic 账号或密码错误，请检查站点选择（中国站 / 国际站）与凭据后重试。"
+        return "账号或密码错误。"
     return txt or f"认证服务请求失败 (HTTP {status_code})"
 
 
+_OAUTH_LOCK = threading.Lock()
+_OAUTH_TTL = 300
+_FLOW_VALUE = re.compile(r"[A-Za-z0-9_-]{43}")
+
+
+def _verified_login_url(site: str, data: dict[str, Any], redirect_uri: str) -> str:
+    """Validate the server's redirect chain before constructing the canonical login URL."""
+    origin = COSMIC_API_SITES[site]["origin"]
+    state = data.get("state")
+    raw = data.get("auth_url")
+    invalid = ValueError("授权链接校验失败，请重新登录。")
+    if (not isinstance(state, str) or not _FLOW_VALUE.fullmatch(state)
+            or not isinstance(raw, str) or len(raw) > 2048
+            or data.get("redirect_uri") != redirect_uri):
+        raise invalid
+    parsed = urllib.parse.urlsplit(raw)
+    allowed_hosts = {urllib.parse.urlsplit(origin).netloc}
+    if site == "global":
+        # The international API still emits the old canonical origin in /start.
+        # Accept it only as metadata, never as a navigation or token destination.
+        allowed_hosts.add("cosmicapi.cn")
+    if parsed.scheme != "https" or parsed.netloc not in allowed_hosts or parsed.fragment:
+        raise invalid
+    if parsed.path == "/sign-in":
+        params = urllib.parse.parse_qs(parsed.query, keep_blank_values=True, strict_parsing=True)
+        if set(params) - {"mode", "redirect"} or params.get("mode", ["login"]) not in (["login"], ["register"]):
+            raise invalid
+        redirects = params.get("redirect", [])
+        if len(redirects) != 1:
+            raise invalid
+        target = redirects[0]
+    else:
+        target = parsed.path + "?" + parsed.query
+    nested = "/desktop-auth/complete?state=" + state
+    if target not in {nested, "/api" + nested}:
+        raise invalid
+    return origin + "/sign-in?" + urllib.parse.urlencode({"mode": "login", "redirect": nested})
+
+
+def _auth_post(origin: str, action: str, payload: dict[str, Any]) -> tuple[dict[str, Any], str]:
+    """Do not follow redirects or replay one-use authorization codes on transport failures."""
+    try:
+        response = httpx.post(
+            f"{origin}/api/desktop-auth/{action}", json=payload,
+            headers={"Accept": "application/json", "User-Agent": "CosmicVLLM/4"},
+            timeout=15.0, follow_redirects=False,
+        )
+    except httpx.HTTPError as exc:
+        raise RuntimeError("无法连接登录服务，请检查网络后重试。") from exc
+    if response.status_code in (401, 403):
+        raise RuntimeError("授权未通过，请重新登录。")
+    if response.status_code != 200 or "application/json" not in response.headers.get("content-type", "").lower():
+        raise RuntimeError("登录服务暂时不可用，请稍后重试。")
+    try:
+        result = response.json()
+    except ValueError as exc:
+        raise RuntimeError("登录服务没有返回有效的授权信息，请稍后重试。") from exc
+    if not isinstance(result, dict) or result.get("success") is not True or not isinstance(result.get("data"), dict):
+        raise RuntimeError("授权未完成，请重新登录。")
+    cookies = "; ".join(f"{c.name}={c.value}" for c in response.cookies.jar if c.name and c.value)
+    return result["data"], cookies
+
+
 def start_cosmicapi_oauth(site: str, gateway_port: int) -> dict[str, Any]:
-    s_key = "cn" if site == "cn" else "global"
-    origin = COSMIC_API_SITES[s_key]["origin"]
-    verifier = base64.urlsafe_b64encode(os.urandom(48)).decode("ascii").rstrip("=")
+    if site not in COSMIC_API_SITES or not 0 < gateway_port <= 65535:
+        raise ValueError("登录站点或回调端口无效。")
+    origin = COSMIC_API_SITES[site]["origin"]
+    verifier = secrets.token_urlsafe(48)
     challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).decode("ascii").rstrip("=")
     redirect_uri = f"http://127.0.0.1:{gateway_port}/callback"
-
-    payload = json.dumps({
+    data, _ = _auth_post(origin, "start", {
         "redirect_uri": redirect_uri,
         "code_challenge": challenge,
         "code_challenge_method": "S256",
-    }).encode("utf-8")
-    req = urllib.request.Request(
-        f"{origin}/api/desktop-auth/start",
-        data=payload,
-        method="POST",
-        headers={"Content-Type": "application/json", "User-Agent": "CosmicVLLM/3.1.0"},
-    )
-    try:
-        with open_url_resilient(req, timeout=12) as resp:
-            raw = resp.read().decode("utf-8", errors="replace")
-            if raw.lstrip().startswith("<"):
-                raise RuntimeError(_friendly_upstream_error(raw, resp.status, s_key))
-            data = json.loads(raw)
-    except urllib.error.HTTPError as he:
-        raw = he.read().decode("utf-8", errors="replace")
-        raise RuntimeError(_friendly_upstream_error(raw, he.code, s_key))
-    if not data.get("success") or not (data.get("data") or {}).get("auth_url"):
-        raise RuntimeError(_friendly_upstream_error(str(data.get("message") or ""), 400, s_key))
-    d = data["data"]
-    state = str(d["state"])
-    _PENDING_OAUTH[state] = {
-        "site": s_key,
-        "origin": origin,
-        "verifier": verifier,
-        "redirect_uri": redirect_uri,
-        "created_at": time.time(),
-    }
-    return {"auth_url": d["auth_url"], "state": state, "site": s_key, "origin": origin}
+    })
+    auth_url = _verified_login_url(site, data, redirect_uri)
+    state = data["state"]
+    now = time.time()
+    expires_at = min(now + _OAUTH_TTL, float(data.get("expires_at") or now + _OAUTH_TTL))
+    if expires_at <= now:
+        raise RuntimeError("登录授权已过期，请检查系统时间后重试。")
+    with _OAUTH_LOCK:
+        # A second login must not leave an older browser tab able to replace the account.
+        _PENDING_OAUTH.clear()
+        _PENDING_OAUTH[state] = {
+            "site": site, "origin": origin, "verifier": verifier,
+            "redirect_uri": redirect_uri, "expires_at": expires_at,
+        }
+    return {"auth_url": auth_url, "state": state, "site": site, "origin": origin, "expires_at": expires_at}
+
+
+def cancel_cosmicapi_oauth() -> None:
+    with _OAUTH_LOCK:
+        _PENDING_OAUTH.clear()
 
 
 def _extract_set_cookies(resp: Any, existing: str = "") -> str:
@@ -630,29 +789,20 @@ def _extract_set_cookies(resp: Any, existing: str = "") -> str:
 
 
 def exchange_cosmicapi_oauth(code: str, state: str) -> dict[str, Any]:
-    flow = _PENDING_OAUTH.pop(state, None)
-    if not flow:
-        raise RuntimeError("授权会话已过期，请重新点击登录 CosmicAPI。")
+    if not _FLOW_VALUE.fullmatch(code) or not _FLOW_VALUE.fullmatch(state):
+        raise RuntimeError("授权参数无效，请重新登录。")
+    with _OAUTH_LOCK:
+        flow = _PENDING_OAUTH.pop(state, None)
+    if not flow or flow["expires_at"] <= time.time():
+        raise RuntimeError("登录授权已过期，请重新登录。")
     origin = flow["origin"]
-    payload = json.dumps({
-        "code": code,
-        "state": state,
-        "redirect_uri": flow["redirect_uri"],
+    d, session_cookie = _auth_post(origin, "exchange", {
+        "code": code, "state": state, "redirect_uri": flow["redirect_uri"],
         "code_verifier": flow["verifier"],
-    }).encode("utf-8")
-    req = urllib.request.Request(
-        f"{origin}/api/desktop-auth/exchange",
-        data=payload,
-        method="POST",
-        headers={"Content-Type": "application/json", "User-Agent": "CosmicVLLM/3.1.0"},
-    )
-    with open_url_resilient(req, timeout=15) as resp:
-        session_cookie = _extract_set_cookies(resp)
-        data = json.loads(resp.read().decode("utf-8", errors="replace"))
-    if not data.get("success"):
-        raise RuntimeError(data.get("message") or "CosmicAPI 授权码兑换失败")
-    d = data.get("data") or {}
-    user = d.get("user") or d
+    })
+    user = d.get("user")
+    if not isinstance(user, dict) or not user.get("id") or not str(d.get("access_token") or "").strip():
+        raise RuntimeError("登录服务没有返回有效的账号凭据，请重新登录。")
     sess = d.get("session") if isinstance(d.get("session"), dict) else {}
     return {
         "logged_in": True,
@@ -712,9 +862,10 @@ def login_cosmicapi_with_password(
 
     terms_ver = _fetch_site_terms_version(origin, s_key)
     is_phone = False
-    captured_cookies: list[str] = []
+    session_cookie = ""
 
     def _post_json(path: str, body_dict: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        nonlocal session_cookie
         raw = json.dumps(body_dict).encode("utf-8")
         req = urllib.request.Request(
             f"{origin}{path}",
@@ -724,12 +875,7 @@ def login_cosmicapi_with_password(
         )
         try:
             with open_url_resilient(req, timeout=15) as resp:
-                hdrs = getattr(resp, "headers", None)
-                if hdrs is not None and hasattr(hdrs, "get_all"):
-                    for sc in hdrs.get_all("Set-Cookie") or []:
-                        kv = sc.split(";", 1)[0].strip()
-                        if kv:
-                            captured_cookies.append(kv)
+                session_cookie = _extract_set_cookies(resp, session_cookie)
                 txt = resp.read().decode("utf-8", errors="replace")
                 if txt.lstrip().startswith("<"):
                     return resp.status, {"success": False, "message": _friendly_upstream_error(txt, resp.status, s_key)}
@@ -787,6 +933,8 @@ def login_cosmicapi_with_password(
         raise RuntimeError(msg)
 
     user = d.get("user") if isinstance(d, dict) and isinstance(d.get("user"), dict) else (d if isinstance(d, dict) else {})
+    sess = d.get("session") if isinstance(d, dict) and isinstance(d.get("session"), dict) else {}
+    session_id = str(sess.get("id") or sess.get("sid") or (d.get("session_id") if isinstance(d, dict) else "") or "")
     uid = str(user.get("id") or user.get("username") or ident)
     uname = str(user.get("username") or user.get("display_name") or user.get("email") or ident)
     display = str(user.get("display_name") or uname)
@@ -804,7 +952,10 @@ def login_cosmicapi_with_password(
         "avatar_url": str(user.get("avatar_url") or ""),
         "group": str(user.get("group") or ""),
         "access_token": str(d.get("access_token") or d.get("token") or "") if isinstance(d, dict) else "",
-        "session_cookie": "; ".join(captured_cookies),
+        "session_cookie": session_cookie,
+        "session_id": session_id,
+        "cached_quota": user.get("quota"),
+        "cached_used_quota": user.get("used_quota"),
         "token_verified": True,
         "logged_in_at": time.time(),
     }
@@ -881,7 +1032,7 @@ def refresh_cosmic_session(account: dict[str, Any]) -> bool:
     if not cookie:
         return False
     site = "cn" if account.get("site") == "cn" else "global"
-    origin = str(account.get("origin") or COSMIC_API_SITES[site]["origin"]).rstrip("/")
+    origin = COSMIC_API_SITES[site]["origin"]
     hdrs = {
         "User-Agent": "CosmicVLLM/3.1.0",
         "Accept": "application/json",
@@ -943,12 +1094,14 @@ def _open_with_auto_refresh(
 def fetch_cosmic_profile(account: dict[str, Any]) -> dict[str, Any]:
     """Fetch live Cosmic account profile, wallet balance/quota, cloud/local tokens, and Coding Plan subscription."""
     site = "cn" if account.get("site") == "cn" else "global"
-    origin = str(account.get("origin") or COSMIC_API_SITES[site]["origin"]).rstrip("/")
-    currency = "¥" if site == "cn" else "$"
+    origin = COSMIC_API_SITES[site]["origin"]
     quota_per_unit = 500000.0
+    quota_display_type = "CNY" if site == "cn" else "USD"
+    parsed_exchange_rate: float | None = None
+    explicit_symbol = ""
     wallet_url = f"{origin}/wallet"
 
-    # 1. Fetch site status for quota_per_unit / currency
+    # 1. Fetch site status for quota_per_unit / quota_display_type / usd_exchange_rate
     try:
         st_req = urllib.request.Request(f"{origin}/api/status", headers={"User-Agent": "CosmicVLLM/3.1.0"})
         with open_url_resilient(st_req, timeout=6) as r:
@@ -957,10 +1110,31 @@ def fetch_cosmic_profile(account: dict[str, Any]) -> dict[str, Any]:
         if isinstance(st_d, dict):
             if float(st_d.get("quota_per_unit") or 0) > 0:
                 quota_per_unit = float(st_d["quota_per_unit"])
+            raw_disp = str(st_d.get("quota_display_type") or "").strip().upper()
+            if raw_disp:
+                quota_display_type = raw_disp
+            raw_rate = st_d.get("usd_exchange_rate")
+            try:
+                if raw_rate is not None and float(raw_rate) > 0:
+                    parsed_exchange_rate = float(raw_rate)
+            except (TypeError, ValueError):
+                pass
             if st_d.get("currency_symbol"):
-                currency = str(st_d["currency_symbol"])
+                explicit_symbol = str(st_d["currency_symbol"])
     except Exception:
         pass
+
+    is_cny = (quota_display_type == "CNY") or (site == "cn")
+    if is_cny:
+        usd_exchange_rate = parsed_exchange_rate if (parsed_exchange_rate is not None and parsed_exchange_rate > 0) else 7.0
+        currency = "¥"
+        currency_code = "CNY"
+        display_multiplier = usd_exchange_rate
+    else:
+        usd_exchange_rate = parsed_exchange_rate if (parsed_exchange_rate is not None and parsed_exchange_rate > 0) else 1.0
+        currency = explicit_symbol or "$"
+        currency_code = quota_display_type or "USD"
+        display_multiplier = 1.0
 
     cached_q = account.get("cached_quota")
     cached_uq = account.get("cached_used_quota")
@@ -970,6 +1144,8 @@ def fetch_cosmic_profile(account: dict[str, Any]) -> dict[str, Any]:
         "origin": origin,
         "wallet_url": wallet_url,
         "currency": currency,
+        "currency_code": currency_code,
+        "usd_exchange_rate": usd_exchange_rate,
         "quota_per_unit": quota_per_unit,
         "account_id": str(account.get("account_id") or ""),
         "username": str(account.get("username") or "Cosmic 用户"),
@@ -983,8 +1159,8 @@ def fetch_cosmic_profile(account: dict[str, Any]) -> dict[str, Any]:
         "needs_reauth": False,
         "quota": int(float(cached_q)) if cached_q is not None else None,
         "used_quota": int(float(cached_uq)) if cached_uq is not None else None,
-        "balance_amount": round(float(cached_q) / quota_per_unit, 2) if cached_q is not None else None,
-        "used_amount": round(float(cached_uq) / quota_per_unit, 2) if cached_uq is not None else None,
+        "balance_amount": round((float(cached_q) / quota_per_unit) * display_multiplier, 2) if cached_q is not None else None,
+        "used_amount": round((float(cached_uq) / quota_per_unit) * display_multiplier, 2) if cached_uq is not None else None,
         "cloud_request_count": int(account.get("cached_request_count") or 0),
         "cloud_total_tokens": int(account.get("cached_cloud_total_tokens") or 0),
         "cloud_local_vllm_tokens": int(account.get("cached_cloud_local_vllm_tokens") or 0),
@@ -1023,12 +1199,12 @@ def fetch_cosmic_profile(account: dict[str, Any]) -> dict[str, Any]:
             if u_d.get("quota") is not None:
                 q_val = float(u_d["quota"])
                 result["quota"] = int(q_val)
-                result["balance_amount"] = round(q_val / quota_per_unit, 2)
+                result["balance_amount"] = round((q_val / quota_per_unit) * display_multiplier, 2)
                 account["cached_quota"] = int(q_val)
             if u_d.get("used_quota") is not None:
                 uq_val = float(u_d["used_quota"])
                 result["used_quota"] = int(uq_val)
-                result["used_amount"] = round(uq_val / quota_per_unit, 2)
+                result["used_amount"] = round((uq_val / quota_per_unit) * display_multiplier, 2)
                 account["cached_used_quota"] = int(uq_val)
             if u_d.get("request_count") is not None:
                 result["cloud_request_count"] = int(u_d["request_count"])
@@ -1086,7 +1262,7 @@ def sync_local_vllm_usage_to_cloud(
     if not has_session or not device_id:
         return None
     site = "cn" if account.get("site") == "cn" else "global"
-    origin = str(account.get("origin") or COSMIC_API_SITES[site]["origin"]).rstrip("/")
+    origin = COSMIC_API_SITES[site]["origin"]
     payload = {
         "device_id": str(device_id),
         "machine_name": str(machine_name or platform.node() or "Cosmic vLLM"),
@@ -1120,32 +1296,36 @@ def update_cosmic_display_name(account: dict[str, Any], display_name: str) -> di
     if not clean or len(clean) > 40:
         raise RuntimeError("昵称长度需在 1–40 个字符之间")
     site = "cn" if account.get("site") == "cn" else "global"
-    origin = str(account.get("origin") or COSMIC_API_SITES[site]["origin"]).rstrip("/")
+    origin = COSMIC_API_SITES[site]["origin"]
     has_session = bool(str(account.get("access_token") or "").strip() or str(account.get("session_cookie") or "").strip())
     synced = False
     note = "已更新本地显示昵称"
     if has_session:
-        hdrs = _auth_headers_for_account(account)
-        hdrs["Content-Type"] = "application/json"
         body = json.dumps({"display_name": clean}).encode("utf-8")
         try:
-            req = urllib.request.Request(f"{origin}/api/user/self", data=body, method="PUT", headers=hdrs)
-            with open_url_resilient(req, timeout=10) as r:
-                resp_data = json.loads(r.read().decode("utf-8", errors="replace"))
-            if resp_data.get("success", True):
+            resp_data = _open_with_auto_refresh(
+                account,
+                f"{origin}/api/user/self",
+                method="PUT",
+                body=body,
+                extra_headers={"Content-Type": "application/json"},
+                timeout=10,
+            )
+            if isinstance(resp_data, dict) and resp_data.get("success", True):
                 synced = True
                 note = "已同步修改 Cosmic 云端昵称"
             else:
-                note = f"本地已保存，云端返回：{resp_data.get('message') or '未同步'}"
+                msg = resp_data.get("message") if isinstance(resp_data, dict) else None
+                note = f"本地已保存，云端返回：{msg or '未同步'}"
         except Exception as e:
             note = f"本地已保存，云端暂未同步（{str(e)[:60]}）"
     return {"ok": True, "display_name": clean, "cloud_synced": synced, "message": note}
 
 
 def upload_cosmic_avatar(account: dict[str, Any], img_bytes: bytes, content_type: str = "image/png", filename: str = "avatar.png") -> dict[str, Any]:
-    """Best-effort upstream avatar upload to /api/user/avatar."""
+    """Best-effort upstream avatar upload to /api/user/avatar with transparent 401 JWT auto-refresh."""
     site = "cn" if account.get("site") == "cn" else "global"
-    origin = str(account.get("origin") or COSMIC_API_SITES[site]["origin"]).rstrip("/")
+    origin = COSMIC_API_SITES[site]["origin"]
     has_session = bool(str(account.get("access_token") or "").strip() or str(account.get("session_cookie") or "").strip())
     if not has_session:
         return {"cloud_synced": False, "avatar_url": "", "message": "已保存本地头像（一键登录授权后可同步云端）"}
@@ -1155,17 +1335,20 @@ def upload_cosmic_avatar(account: dict[str, Any], img_bytes: bytes, content_type
         f'Content-Disposition: form-data; name="file"; filename="{filename}"\r\n'
         f"Content-Type: {content_type}\r\n\r\n"
     ).encode("utf-8") + img_bytes + f"\r\n--{boundary}--\r\n".encode("utf-8")
-    hdrs = _auth_headers_for_account(account)
-    hdrs["Content-Type"] = f"multipart/form-data; boundary={boundary}"
     try:
-        req = urllib.request.Request(f"{origin}/api/user/avatar", data=body, method="POST", headers=hdrs)
-        with open_url_resilient(req, timeout=15) as r:
-            resp_data = json.loads(r.read().decode("utf-8", errors="replace"))
+        resp_data = _open_with_auto_refresh(
+            account,
+            f"{origin}/api/user/avatar",
+            method="POST",
+            body=body,
+            extra_headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+            timeout=15,
+        )
         d = resp_data.get("data") if isinstance(resp_data, dict) else {}
         av = str((d or {}).get("avatar_url") or "") if isinstance(d, dict) else ""
         if av.startswith("/"):
             av = f"{origin}{av}"
-        return {"cloud_synced": bool(resp_data.get("success", True)), "avatar_url": av, "message": "已上传并同步 Cosmic 云端头像"}
+        return {"cloud_synced": bool(isinstance(resp_data, dict) and resp_data.get("success", True)), "avatar_url": av, "message": "已上传并同步 Cosmic 云端头像"}
     except Exception as e:
         return {"cloud_synced": False, "avatar_url": "", "message": f"已保存本地头像（云端同步稍后重试：{str(e)[:60]}）"}
 
@@ -1186,10 +1369,11 @@ def bind_cloud_compute_channel(
     os_info: str = "",
     vram_gb: float = 0.0,
 ) -> dict[str, Any]:
+    site = "cn" if account.get("site") == "cn" else "global"
     body = json.dumps({
         "account_id": account.get("account_id") or account.get("username"),
         "username": account.get("username") or account.get("display_name"),
-        "site": account.get("site") or "global",
+        "site": site,
         "device_id": device_id,
         "machine_name": machine_name,
         "channel_name": machine_name,
@@ -1207,14 +1391,23 @@ def bind_cloud_compute_channel(
     headers = {"Content-Type": "application/json", "User-Agent": "CosmicVLLM/3.1.0"}
     if tunnel_secret:
         headers["X-Cosmic-Tunnel-Secret"] = tunnel_secret
-    req = urllib.request.Request(
-        f"{relay_origin.rstrip('/')}/vllm-cloud/bind",
-        data=body,
-        method="POST",
-        headers=headers,
-    )
-    with open_url_resilient(req, timeout=12) as resp:
-        return json.loads(resp.read().decode("utf-8", errors="replace"))
+    origins = resolve_relay_origins(site, relay_origin)
+    last_err: Exception | None = None
+    for origin in origins:
+        req = urllib.request.Request(
+            f"{origin.rstrip('/')}/vllm-cloud/bind",
+            data=body,
+            method="POST",
+            headers=headers,
+        )
+        try:
+            with open_url_resilient(req, timeout=12) as resp:
+                return json.loads(resp.read().decode("utf-8", errors="replace"))
+        except Exception as e:
+            last_err = e
+            continue
+    assert last_err is not None
+    raise last_err
 
 
 def unbind_cloud_compute_channel(
@@ -1222,31 +1415,55 @@ def unbind_cloud_compute_channel(
     account_id: str,
     device_id: str,
     tunnel_secret: str = "",
+    site: str | None = None,
 ) -> dict[str, Any]:
-    body = json.dumps({
+    payload: dict[str, Any] = {
         "account_id": account_id,
         "device_id": device_id,
         "tunnel_secret": tunnel_secret,
-    }).encode("utf-8")
+    }
+    s_key = (site or "").strip().lower()
+    if s_key in ("cn", "global"):
+        payload["site"] = s_key
+    body = json.dumps(payload).encode("utf-8")
     headers = {"Content-Type": "application/json", "User-Agent": "CosmicVLLM/3.1.0"}
     if tunnel_secret:
         headers["X-Cosmic-Tunnel-Secret"] = tunnel_secret
-    req = urllib.request.Request(
-        f"{relay_origin.rstrip('/')}/vllm-cloud/unbind",
-        data=body,
-        method="POST",
-        headers=headers,
-    )
-    with open_url_resilient(req, timeout=12) as resp:
-        return json.loads(resp.read().decode("utf-8", errors="replace"))
+    origins = resolve_relay_origins(s_key or None, relay_origin)
+    last_err: Exception | None = None
+    for origin in origins:
+        req = urllib.request.Request(
+            f"{origin.rstrip('/')}/vllm-cloud/unbind",
+            data=body,
+            method="POST",
+            headers=headers,
+        )
+        try:
+            with open_url_resilient(req, timeout=12) as resp:
+                return json.loads(resp.read().decode("utf-8", errors="replace"))
+        except Exception as e:
+            last_err = e
+            continue
+    assert last_err is not None
+    raise last_err
 
 
 def fetch_cloud_compute_channels(relay_origin: str, account_id: str, site: str | None = None) -> list[dict[str, Any]]:
     params: dict[str, str] = {"account_id": account_id}
-    if site in ("cn", "global"):
-        params["site"] = site
-    url = f"{relay_origin.rstrip('/')}/vllm-cloud/channels?{urllib.parse.urlencode(params)}"
-    req = urllib.request.Request(url, headers={"User-Agent": "CosmicVLLM/3.1.0"})
-    with open_url_resilient(req, timeout=10) as resp:
-        data = json.loads(resp.read().decode("utf-8", errors="replace"))
-    return list(data.get("channels") or [])
+    s_key = (site or "").strip().lower()
+    if s_key in ("cn", "global"):
+        params["site"] = s_key
+    origins = resolve_relay_origins(s_key or None, relay_origin)
+    last_err: Exception | None = None
+    for origin in origins:
+        url = f"{origin.rstrip('/')}/vllm-cloud/channels?{urllib.parse.urlencode(params)}"
+        req = urllib.request.Request(url, headers={"User-Agent": "CosmicVLLM/3.1.0"})
+        try:
+            with open_url_resilient(req, timeout=10) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            return list(data.get("channels") or [])
+        except Exception as e:
+            last_err = e
+            continue
+    assert last_err is not None
+    raise last_err

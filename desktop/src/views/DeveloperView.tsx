@@ -42,7 +42,8 @@ interface Props {
   account: CosmicAccountStatus | null;
   models: LocalModel[];
   onOpenLoadModal?: () => void;
-  onEject?: () => Promise<void>;
+  onEject?: (slotId?: string) => Promise<void>;
+  onSetPrimary?: (slotId: string) => Promise<void>;
   onRefreshAll: () => void;
 }
 
@@ -56,6 +57,7 @@ export const DeveloperView: React.FC<Props> = ({
   models,
   onOpenLoadModal,
   onEject,
+  onSetPrimary,
   onRefreshAll,
 }) => {
   const rootRef = useRef<HTMLDivElement | null>(null);
@@ -73,11 +75,6 @@ export const DeveloperView: React.FC<Props> = ({
   const [tunnelBusy, setTunnelBusy] = useState<boolean>(false);
   const [botBusy, setBotBusy] = useState<boolean>(false);
   const [botUseTunnel, setBotUseTunnel] = useState<boolean>(true);
-  const [site, setSite] = useState<"global" | "cn">(() =>
-    account?.account?.site === "global" ? "global" : "cn",
-  );
-  const [username, setUsername] = useState<string>("");
-  const [userToken, setUserToken] = useState<string>("");
   const [accountBusy, setAccountBusy] = useState<boolean>(false);
 
   useGSAP(
@@ -226,34 +223,6 @@ export const DeveloperView: React.FC<Props> = ({
     }
   };
 
-  const handleOAuthLogin = async () => {
-    setAccountBusy(true);
-    try {
-      const res = await api.accountOAuthStart(site);
-      window.open(res.auth_url, "_blank", "noopener,noreferrer");
-      notify("已打开 Cosmic 授权页面");
-    } catch (e) {
-      notify(e instanceof Error ? e.message : String(e), "err");
-    } finally {
-      setAccountBusy(false);
-    }
-  };
-
-  const handleTokenLogin = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setAccountBusy(true);
-    try {
-      const res = await api.accountLoginToken({ site, username, api_token: userToken });
-      notify(`已绑定账号 ${res.account?.username}`);
-      setUserToken("");
-      onRefreshAll();
-    } catch (err) {
-      notify(err instanceof Error ? err.message : String(err), "err");
-    } finally {
-      setAccountBusy(false);
-    }
-  };
-
   const handleSyncCloudChannel = async () => {
     setAccountBusy(true);
     try {
@@ -389,12 +358,8 @@ MODEL=${modelId}`,
     <div ref={rootRef} className="page-scroll scroll-area" style={{ gap: 24 }}>
       {/* Clean Page Header */}
       <div className="page-header dev-stagger">
-        <div>
-          <p className="page-eyebrow">API GATEWAY</p>
-          <h1 className="page-title">API 网关与内网穿透</h1>
-          <p className="page-sub">本地接口、公网直连与 Cosmic Bot 一键接入</p>
-        </div>
-        <button type="button" className="btn" onClick={onRefreshAll}>
+        <h1 className="page-title">API 网关</h1>
+        <button type="button" className="btn btn-sm" onClick={onRefreshAll}>
           <IconRefresh size={14} /> 刷新
         </button>
       </div>
@@ -422,17 +387,14 @@ MODEL=${modelId}`,
       {/* SECTION 1: Running Service & Concurrency */}
       <section className="dev-stagger" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
         <div className="section-heading">
-          <div>
-            <h2 className="section-title">服务状态</h2>
-            <p className="section-desc">当前挂载模型与实时请求速度</p>
-          </div>
+          <h2 className="section-title">服务状态</h2>
           <span className={`tag ${tunnel?.connected ? "ok" : ""}`}>
             <span className={`status-dot ${tunnel?.connected ? "ready" : "idle"}`} style={{ width: 6, height: 6 }} />
             {tunnel?.connected ? `穿透在线 · 已转发 ${tunnel.requests_proxied} 次` : "仅本地监听 :1234"}
           </span>
         </div>
 
-        <div className="glass-card" style={{ padding: "18px 20px", display: "flex", flexDirection: "column", gap: 16 }}>
+        <div className="apple-titanium-card" style={{ display: "flex", flexDirection: "column", gap: 16 }}>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 12 }}>
             <div style={{ display: "flex", alignItems: "center", gap: 14, minWidth: 0 }}>
               <ModelAvatar
@@ -468,7 +430,7 @@ MODEL=${modelId}`,
               {onOpenLoadModal && (
                 <button type="button" className="btn btn-primary" onClick={onOpenLoadModal}>
                   <IconBolt size={14} />
-                  {runtime?.status === "ready" ? "切换模型" : "加载模型"}
+                  {runtime?.status === "ready" ? "并发挂载 / 管理" : "加载模型"}
                 </button>
               )}
               {runtime?.status === "ready" && onEject && (
@@ -478,6 +440,67 @@ MODEL=${modelId}`,
               )}
             </div>
           </div>
+
+          {/* Multi-Model Concurrent Pool Strip */}
+          {runtime?.slots && runtime.slots.length > 1 && (
+            <div style={{ display: "flex", flexDirection: "column", gap: 8, paddingTop: 4, borderTop: "1px solid var(--line)" }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 12, color: "var(--ink-secondary)" }}>
+                <span>并发在线模型槽位（按请求 <code className="md-inline-code">model</code> 名称自动路由）</span>
+                <span className="tag ok">{runtime.slots.filter((s) => s.status === "ready").length} / {runtime.slots.length} 就绪</span>
+              </div>
+              <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+                {runtime.slots.map((slot) => (
+                  <div
+                    key={slot.slot_id}
+                    className="glass-card-subtle"
+                    style={{
+                      padding: "8px 11px",
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: 8,
+                      borderColor: slot.is_primary ? "var(--accent-border)" : "var(--line)",
+                    }}
+                  >
+                    <span className={`status-dot ${slot.status}`} style={{ width: 7, height: 7 }} />
+                    <span style={{ fontWeight: 600, fontSize: 12.5, color: "var(--ink)" }}>
+                      {slot.served_model_id || slot.model?.name}
+                    </span>
+                    {slot.gpu_ids && <span className="tag indigo" style={{ height: 19, fontSize: 10 }}>GPU {slot.gpu_ids}</span>}
+                    {slot.is_primary ? (
+                      <span className="tag ok" style={{ height: 19, fontSize: 10 }}>主</span>
+                    ) : onSetPrimary ? (
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        style={{ minHeight: 22, padding: "0 7px", fontSize: 10.5 }}
+                        onClick={() => void onSetPrimary(slot.slot_id)}
+                      >
+                        设为主
+                      </button>
+                    ) : null}
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      style={{ minHeight: 22, padding: "0 7px", fontSize: 10.5 }}
+                      onClick={() => copyText(`slot-${slot.slot_id}`, slot.served_model_id || slot.model?.name || "")}
+                    >
+                      {copiedId === `slot-${slot.slot_id}` ? <IconCheck size={10} /> : <IconCopy size={10} />}
+                    </button>
+                    {onEject && (
+                      <button
+                        type="button"
+                        className="btn btn-danger btn-sm"
+                        style={{ minHeight: 22, padding: "0 7px", fontSize: 10.5 }}
+                        onClick={() => void onEject(slot.slot_id)}
+                      >
+                        <IconStop size={9} />
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
 
           <div className="grid-4">
             <div className="glass-card-subtle" style={{ padding: "12px 14px" }}>
@@ -496,8 +519,8 @@ MODEL=${modelId}`,
             <div className="glass-card-subtle" style={{ padding: "12px 14px" }}>
               <div style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>显存占用</div>
               <div style={{ fontSize: 18, fontWeight: 600, fontFamily: "var(--font-mono)", color: "var(--ink)", marginTop: 6 }}>
-                {live?.hardware?.gpus?.[0]
-                  ? `${(live.hardware.gpus[0].vram_used_mib / 1024).toFixed(1)} / ${(live.hardware.gpus[0].vram_total_mib / 1024).toFixed(0)}G`
+                {live?.hardware?.gpus?.length
+                  ? `${(live.hardware.gpus.reduce((m, g) => m + g.vram_used_mib, 0) / 1024).toFixed(1)} / ${live.hardware.total_vram_gib.toFixed(0)}G`
                   : "--"}
               </div>
             </div>
@@ -541,10 +564,7 @@ MODEL=${modelId}`,
       {/* SECTION 2: Tunnel Addresses & Cosmic Bot Import */}
       <section className="dev-stagger" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
         <div className="section-heading">
-          <div>
-            <h2 className="section-title">远程穿透与接入</h2>
-            <p className="section-desc">手机、Mac 或 Cosmic Bot 随地直连本机算力</p>
-          </div>
+          <h2 className="section-title">远程穿透与接入</h2>
         </div>
 
         <div className="grid-2">
@@ -553,7 +573,7 @@ MODEL=${modelId}`,
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
               <span style={{ fontWeight: 600, fontSize: 15, display: "inline-flex", alignItems: "center", gap: 8 }}>
                 <IconGlobe size={16} />
-                公网与局域网地址
+                连接地址
               </span>
               <button
                 type="button"
@@ -584,7 +604,7 @@ MODEL=${modelId}`,
                 },
                 {
                   id: "lan-url",
-                  label: "局域网直连",
+                  label: tunnel?.lan_ips?.length ? "局域网直连" : "本机地址",
                   val: tunnel?.lan_dashboard_url || "http://127.0.0.1:1234/",
                   ready: true,
                   openable: true,
@@ -746,10 +766,7 @@ MODEL=${modelId}`,
       {/* SECTION 3: Cloud Account Binding & API Keys */}
       <section className="dev-stagger" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
         <div className="section-heading">
-          <div>
-            <h2 className="section-title">云端通道与密钥</h2>
-            <p className="section-desc">绑定个人云端分区，按设备签发独立 API Key</p>
-          </div>
+          <h2 className="section-title">云端通道与密钥</h2>
         </div>
 
         <div className="grid-2">
@@ -770,7 +787,7 @@ MODEL=${modelId}`,
                 <div className="glass-card-subtle" style={{ padding: "11px 13px", display: "flex", flexDirection: "column", gap: 6, fontSize: 12.5 }}>
                   <div>
                     <span style={{ color: "var(--ink-muted)" }}>绑定账号：</span>
-                    <strong>{account.account.username}</strong> ({account.account.site === "cn" ? "中国站" : "国际站"})
+                    <strong>{account.account.username}</strong> ({account.account.site === "cn" ? "牛来 API" : "CosmicAPI"})
                   </div>
                   <div style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                     <span style={{ color: "var(--ink-muted)" }}>通道地址：</span>
@@ -790,14 +807,7 @@ MODEL=${modelId}`,
               </>
             ) : (
               <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                <button type="button" className="btn btn-primary" onClick={handleOAuthLogin} disabled={accountBusy}>
-                  <IconCloud size={15} /> 一键登录并绑定云端
-                </button>
-                <form onSubmit={handleTokenLogin} style={{ display: "flex", gap: 6 }}>
-                  <input type="text" className="input" placeholder="用户名" value={username} onChange={(e) => setUsername(e.target.value)} />
-                  <input type="password" className="input" placeholder="sk-..." value={userToken} onChange={(e) => setUserToken(e.target.value)} />
-                  <button type="submit" className="btn btn-sm" disabled={accountBusy}>绑定</button>
-                </form>
+                请在主机端登录后绑定。
               </div>
             )}
           </div>
@@ -873,10 +883,7 @@ MODEL=${modelId}`,
       {/* SECTION 4: Code Snippets & Live Request Logs */}
       <section className="dev-stagger" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
         <div className="section-heading">
-          <div>
-            <h2 className="section-title">代码调用与日志</h2>
-            <p className="section-desc">兼容 OpenAI 与 Anthropic 双协议</p>
-          </div>
+          <h2 className="section-title">代码调用与日志</h2>
         </div>
 
         <div className="grid-2">

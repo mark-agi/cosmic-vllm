@@ -2,7 +2,10 @@ import type {
   AddonItem,
   AddonTask,
   AppEdition,
+  AppUpdateCheckResult,
+  AppUpdateStatus,
   BenchmarkResult,
+  ChatFileExtractResult,
   CloudChannel,
   CosmicAccountStatus,
   CosmicProfilePayload,
@@ -12,6 +15,7 @@ import type {
   EngineInfo,
   EngineInstallState,
   FeaturedModel,
+  FinetunePreset,
   FinetuneStatus,
   GateInfo,
   GatewayApiKeyItem,
@@ -21,7 +25,11 @@ import type {
   HardwareSnapshot,
   HardwareSpeedMatrix,
   HubFileItem,
+  HubFormatFilter,
   HubModelItem,
+  HubSizeTier,
+  HubSortKey,
+  HubVendorFilter,
   LoadPlanPreview,
   LocalModel,
   PerformanceMode,
@@ -36,7 +44,17 @@ declare global {
     cosmic?: {
       apiBase: string;
       platform: string;
+      systemLanguage?: string;
+      openLogin?: (url: string) => Promise<void>;
       setTheme?: (theme: "dark" | "light") => void;
+      getDesktopPrefs?: () => Promise<{ closeToTray: boolean; autoStart: boolean; supported: boolean }>;
+      setDesktopPrefs?: (patch: { closeToTray?: boolean; autoStart?: boolean }) => Promise<{ closeToTray: boolean; autoStart: boolean; supported: boolean }>;
+      updateTrayStatus?: (info: { modelName?: string; status?: string; tunnelConnected?: boolean }) => void;
+      hideToTray?: () => void;
+      quitApp?: () => void;
+      openUpdateInstaller?: (filePath: string) => Promise<{ ok: boolean; error?: string }>;
+      onNavigate?: (cb: (payload: { tab: string; action?: string }) => void) => () => void;
+      onPrefsChanged?: (cb: (prefs: { closeToTray: boolean; autoStart: boolean; supported: boolean }) => void) => () => void;
     };
     __COSMIC_BASE_PATH__?: string;
   }
@@ -66,9 +84,9 @@ export function formatEngineLabel(engineId?: string | null, edition?: AppEdition
   if (!engineId) return "未加载";
   switch (engineId.toLowerCase()) {
     case "cosmic_turbo":
-      return edition === "macos" ? "Cosmic 苹果超频引擎" : "Cosmic 极速狂飙";
+      return edition === "macos" ? "Cosmic 苹果极速引擎" : "Cosmic 极速狂飙";
     case "cosmic_compress":
-      return "Cosmic 超级压缩";
+      return edition === "macos" ? "Cosmic 苹果极速引擎" : "Cosmic 超级压缩";
     case "cosmic_universe":
       return "压缩宇宙";
     case "vllm":
@@ -113,7 +131,11 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
     }
     throw new Error(msg);
   }
-  return res.json() as Promise<T>;
+  try {
+    return await res.json() as T;
+  } catch {
+    throw new Error("本机服务没有返回有效数据，请重启 Cosmic vLLM 后重试。");
+  }
 }
 
 export const api = {
@@ -131,8 +153,10 @@ export const api = {
   library: () => req<{ models: LocalModel[]; model_dirs: string[]; count: number }>("/api/library"),
   deleteModel: (id: string) => req<{ deleted: boolean }>(`/api/library/${encodeURIComponent(id)}`, { method: "DELETE" }),
   runtimeStatus: () => req<RuntimeStatus>("/api/runtime/status"),
-  runtimeLogs: (tail = 120) => req<{ lines: string[] }>(`/api/runtime/logs?tail=${tail}`),
+  runtimeLogs: (tail = 120, slotId?: string) =>
+    req<{ lines: string[] }>(slotId ? `/api/runtime/logs?tail=${tail}&slot_id=${encodeURIComponent(slotId)}` : `/api/runtime/logs?tail=${tail}`),
   runtimePlan: (payload: {
+    gpu_ids?: string;
     model_id: string;
     mode: PerformanceModeId;
     engine?: string;
@@ -148,8 +172,16 @@ export const api = {
     kv_cache?: string;
     speculative?: boolean;
     engine_config?: EngineCustomConfig;
+    keep_existing?: boolean;
+    gpu_ids?: string;
   }) => req<RuntimeStatus>("/api/runtime/load", { method: "POST", body: JSON.stringify(payload) }),
-  ejectModel: () => req<RuntimeStatus>("/api/runtime/eject", { method: "POST" }),
+  ejectModel: (slotId?: string) =>
+    req<RuntimeStatus>("/api/runtime/eject", {
+      method: "POST",
+      body: slotId ? JSON.stringify({ slot_id: slotId }) : JSON.stringify({}),
+    }),
+  setPrimarySlot: (slot_id: string) =>
+    req<RuntimeStatus>("/api/runtime/set-primary", { method: "POST", body: JSON.stringify({ slot_id }) }),
   runtimeBenchmark: () => req<BenchmarkResult>("/api/runtime/benchmark", { method: "POST" }),
   hardwareSpeedMatrix: (modelId = "", contextLength = 32768) => {
     const qs = new URLSearchParams({ context_length: String(contextLength) });
@@ -159,15 +191,25 @@ export const api = {
   config: () => req<Record<string, unknown>>("/api/config"),
   patchConfig: (patch: Record<string, unknown>) =>
     req<Record<string, unknown>>("/api/config", { method: "PATCH", body: JSON.stringify(patch) }),
+  appUpdateCheck: (edition?: AppEdition) =>
+    req<AppUpdateCheckResult>(edition ? `/api/app/update-check?edition=${edition}` : "/api/app/update-check"),
+  appUpdateDownload: (payload: { download_url: string; mirrors?: string[]; version?: string; filename?: string; sha256?: string }) =>
+    req<AppUpdateStatus>("/api/app/update-download", { method: "POST", body: JSON.stringify(payload) }),
+  appUpdateStatus: () => req<AppUpdateStatus>("/api/app/update-status"),
+  chatExtractFile: (filename: string, content_base64: string) =>
+    req<ChatFileExtractResult>("/api/chat/extract-file", {
+      method: "POST",
+      body: JSON.stringify({ filename, content_base64 }),
+    }),
   plugins: (edition?: AppEdition) =>
     req<PluginsPayload>(edition ? `/api/plugins?edition=${edition}` : "/api/plugins"),
   addons: (edition?: AppEdition) =>
     req<{ edition: string; addons: AddonItem[] }>(edition ? `/api/addons?edition=${edition}` : "/api/addons"),
-  checkDriver: (edition?: AppEdition) =>
-    req<DriverCheckResult>(edition ? `/api/addons/check-driver?edition=${edition}` : "/api/addons/check-driver", { method: "POST" }),
+  checkDriver: (edition?: AppEdition, signal?: AbortSignal) =>
+    req<DriverCheckResult>(edition ? `/api/addons/check-driver?edition=${edition}` : "/api/addons/check-driver", { method: "POST", signal }),
   addonTasks: () => req<{ tasks: AddonTask[] }>("/api/addons/tasks"),
   addonTaskDetail: (taskId: string) => req<AddonTask>(`/api/addons/tasks/${encodeURIComponent(taskId)}`),
-  installAddon: (addon_id: string, edition?: AppEdition, sudo_password = "") =>
+  installAddon: (addon_id: string, edition?: AppEdition, sudo_password = "", driver_plan?: string) =>
     req<{
       ok: boolean;
       message: string;
@@ -180,7 +222,7 @@ export const api = {
       output?: string;
     }>(
       "/api/addons/install",
-      { method: "POST", body: JSON.stringify({ addon_id, edition, sudo_password }) },
+      { method: "POST", body: JSON.stringify({ addon_id, edition, sudo_password, driver_plan }) },
     ),
   // Zero-Login Built-in Tunnel
   tunnelStatus: () => req<TunnelStatus>("/api/tunnel/status"),
@@ -203,45 +245,24 @@ export const api = {
   // CosmicAPI Account Login & Cloud Compute Binding
   gateInfo: (edition?: AppEdition) =>
     req<GateInfo>(edition ? `/api/account/gate-info?edition=${edition}` : "/api/account/gate-info"),
-  accountStatus: () => req<CosmicAccountStatus>("/api/account/status"),
+  accountPreferredSite: (force = false) =>
+    req<{ site: "global" | "cn"; default_site?: "global" | "cn" }>(
+      force ? "/api/account/preferred-site?force=true" : "/api/account/preferred-site",
+    ),
+  accountStatus: (brief = false) => req<CosmicAccountStatus>(brief ? "/api/account/status?brief=true" : "/api/account/status"),
   accountOAuthStart: (site: "global" | "cn") =>
-    req<{ auth_url: string; state: string; site: string; origin: string }>("/api/account/oauth/start", {
+    req<{ auth_url: string; state: string; site: string; origin: string; expires_at: number }>("/api/account/oauth/start", {
       method: "POST",
       body: JSON.stringify({ site }),
     }),
-  accountLoginPassword: (payload: {
-    site: "global" | "cn";
-    identifier: string;
-    password: string;
-    terms_accepted: boolean;
-    totp_code?: string;
-    flow_token?: string;
-  }) =>
-    req<{
-      ok: boolean;
-      two_fa_required?: boolean;
-      flow_token?: string;
-      message?: string;
-      account?: CosmicAccountStatus["account"];
-      tunnel?: TunnelStatus;
-      cloud_binding?: { ok?: boolean; channel?: CloudChannel };
-    }>("/api/account/login-password", { method: "POST", body: JSON.stringify(payload) }),
-  accountLoginToken: (payload: { site: "global" | "cn"; username: string; api_token: string }) =>
-    req<{ ok: boolean; account: CosmicAccountStatus["account"]; dashboard_pin?: string; tunnel: TunnelStatus; cloud_binding: { ok?: boolean; channel?: CloudChannel } }>(
-      "/api/account/login-token",
-      { method: "POST", body: JSON.stringify(payload) },
-    ),
-  accountRemoteUnlock: (payload: {
-    method: "pin" | "password";
-    pin?: string;
-    password?: string;
-    totp_code?: string;
-    flow_token?: string;
-  }) =>
-    req<{ ok: boolean; remote_unlocked?: boolean; two_fa_required?: boolean; flow_token?: string; message?: string }>(
-      "/api/account/remote-unlock",
-      { method: "POST", body: JSON.stringify(payload) },
-    ),
+  accountOAuthStatus: (state: string, signal: AbortSignal) =>
+    req<{ status: "pending" | "complete" | "failed" | "expired" }>("/api/account/oauth/status", {
+      method: "POST", body: JSON.stringify({ state }), signal,
+    }),
+  accountRemoteUnlock: (payload: { method: "pin"; pin: string }) =>
+    req<{ ok: boolean; remote_unlocked: boolean }>("/api/account/remote-unlock", {
+      method: "POST", body: JSON.stringify(payload),
+    }),
   accountRemoteLock: () => req<{ ok: boolean; remote_unlocked: boolean }>("/api/account/remote-lock", { method: "POST" }),
   getDashboardPin: () => req<{ pin: string; version: number }>("/api/account/dashboard-pin"),
   setDashboardPin: (pin: string) =>
@@ -268,7 +289,7 @@ export const api = {
       { method: "POST", body: JSON.stringify({ data_url, filename }) },
     ),
   accountSwitchSite: (site: "global" | "cn") =>
-    req<{ ok: boolean; auth_url: string; state: string; site: string; origin: string }>("/api/account/switch-site", {
+    req<{ ok: boolean; auth_url: string; state: string; site: string; origin: string; expires_at: number }>("/api/account/switch-site", {
       method: "POST",
       body: JSON.stringify({ site }),
     }),
@@ -297,7 +318,7 @@ export const api = {
     linux_gpu_unlock: boolean;
     edition?: AppEdition;
     arch_filter?: "all" | "dense" | "moe";
-    inference_mode?: "auto" | "cosmic_turbo" | "cosmic_compress" | "cosmic_universe" | "standard" | "vllm";
+    inference_mode?: "auto" | "cosmic_turbo" | "cosmic_compress" | "cosmic_hyper" | "cosmic_universe" | "standard" | "vllm";
     custom_params_b?: number | null;
     custom_is_moe?: boolean;
     custom_active_b?: number | null;
@@ -308,10 +329,38 @@ export const api = {
     }),
   // Triple Hub: ModelScope + GitHub + HuggingFace
   hubFeatured: () => req<{ items: FeaturedModel[] }>("/api/hub/featured"),
-  hubSearch: (source: "modelscope" | "github" | "huggingface", q: string, page = 1) =>
-    req<{ source: string; query: string; total: number; items: HubModelItem[]; notice?: string }>(
-      `/api/hub/search?source=${source}&q=${encodeURIComponent(q)}&page=${page}&page_size=18`,
-    ),
+  hubSearch: (
+    source: "modelscope" | "github" | "huggingface",
+    q: string,
+    page = 1,
+    opts?: {
+      pageSize?: number;
+      sort?: HubSortKey;
+      sizeTier?: HubSizeTier;
+      formatFilter?: HubFormatFilter;
+      vendor?: HubVendorFilter;
+    },
+  ) => {
+    const sp = new URLSearchParams({
+      source,
+      q,
+      page: String(page),
+      page_size: String(opts?.pageSize ?? 24),
+    });
+    if (opts?.sort && opts.sort !== "default") sp.set("sort", opts.sort);
+    if (opts?.sizeTier && opts.sizeTier !== "all") sp.set("size_tier", opts.sizeTier);
+    if (opts?.formatFilter && opts.formatFilter !== "all") sp.set("format_filter", opts.formatFilter);
+    if (opts?.vendor && opts.vendor !== "all") sp.set("vendor", opts.vendor);
+    return req<{
+      source: string;
+      query: string;
+      total: number;
+      page?: number;
+      has_more?: boolean;
+      items: HubModelItem[];
+      notice?: string;
+    }>(`/api/hub/search?${sp.toString()}`);
+  },
   hubQuickDownload: (source: "modelscope" | "github" | "huggingface", repo_id: string, preferred_file = "", avatar_url = "") =>
     req<{ ok: boolean; source: string; repo_id: string; selected_files: HubFileItem[]; tasks: DownloadTask[] }>(
       "/api/hub/quick-download",
@@ -346,23 +395,82 @@ export const api = {
     req<{ ok: boolean; keys: GatewayApiKeyItem[] }>(`/api/gateway/keys/${encodeURIComponent(id)}`, { method: "DELETE" }),
   finetuneStatus: (edition?: AppEdition) =>
     req<FinetuneStatus>(edition ? `/api/finetune/status?edition=${edition}` : "/api/finetune/status"),
-  finetuneInstall: (edition?: AppEdition) =>
-    req<{ ok: boolean; already_running?: boolean; status: FinetuneStatus }>(
-      edition ? `/api/finetune/install?edition=${edition}` : "/api/finetune/install",
+  finetunePreset: (edition: AppEdition, paradigm: string, modelSizeGib = 8) =>
+    req<FinetunePreset>(
+      `/api/finetune/preset?edition=${edition}&paradigm=${encodeURIComponent(paradigm)}&model_size_gib=${modelSizeGib}`,
+    ),
+  finetuneInstall: (edition?: AppEdition, upgradeExtras = false) => {
+    const qs = new URLSearchParams();
+    if (edition) qs.set("edition", edition);
+    if (upgradeExtras) qs.set("upgrade_extras", "true");
+    const q = qs.toString();
+    return req<{ ok: boolean; already_running?: boolean; status: FinetuneStatus }>(
+      q ? `/api/finetune/install?${q}` : "/api/finetune/install",
       { method: "POST" },
+    );
+  },
+  finetuneSampleDataset: (paradigm = "sft", edition?: AppEdition) =>
+    req<{ ok: boolean; data_dir: string; train_file?: string; train_samples: number; valid_samples: number; message: string }>(
+      edition ? `/api/finetune/sample-dataset?edition=${edition}` : "/api/finetune/sample-dataset",
+      { method: "POST", body: JSON.stringify({ paradigm, edition }) },
+    ),
+  finetuneUploadDataset: (payload: { filename: string; content_base64: string; paradigm: string; edition?: AppEdition }) =>
+    req<{ ok: boolean; data_dir: string; train_file?: string; train_samples: number; valid_samples: number; message: string }>(
+      "/api/finetune/upload-dataset",
+      { method: "POST", body: JSON.stringify(payload) },
+    ),
+  finetuneTrain: (payload: {
+    paradigm: string;
+    model_path: string;
+    model_name?: string;
+    data_dir: string;
+    train_type: string;
+    distributed: string;
+    gpu_ids?: string;
+    epochs?: number;
+    max_steps?: number;
+    batch_size?: number;
+    grad_accum?: number;
+    learning_rate?: number;
+    max_length?: number;
+    lora_rank?: number;
+    lora_alpha?: number;
+    target_modules?: string;
+    warmup_ratio?: number;
+    save_steps?: number;
+    eval_steps?: number;
+    precision?: string;
+    grad_checkpoint?: boolean;
+    use_fast_kernel?: boolean;
+    reward_funcs?: string[];
+    custom_reward_code?: string;
+    num_generations?: number;
+    beta?: number;
+    temperature?: number;
+    max_completion_length?: number;
+    use_vllm_rollout?: boolean;
+    freeze_vit?: boolean;
+    extra_args?: string;
+    auto_eject_runtime?: boolean;
+  }) => req<FinetuneStatus>("/api/finetune/train", { method: "POST", body: JSON.stringify(payload) }),
+  finetuneFuse: (output_name = "", edition?: AppEdition) =>
+    req<{ ok: boolean; fused_path: string; model_name: string; status: FinetuneStatus }>(
+      "/api/finetune/fuse",
+      { method: "POST", body: JSON.stringify({ output_name, edition }) },
     ),
   finetuneStart: (port = 7860) => req<FinetuneStatus>("/api/finetune/start", { method: "POST", body: JSON.stringify({ port }) }),
   finetuneStop: (edition?: AppEdition) =>
     req<FinetuneStatus>(edition ? `/api/finetune/stop?edition=${edition}` : "/api/finetune/stop", { method: "POST" }),
-  finetuneAppleSampleDataset: () =>
+  finetuneAppleSampleDataset: (paradigm = "sft") =>
     req<{ ok: boolean; data_dir: string; train_samples: number; valid_samples: number; message: string }>(
       "/api/finetune/apple/sample-dataset",
-      { method: "POST" },
+      { method: "POST", body: JSON.stringify({ paradigm }) },
     ),
   finetuneAppleTrain: (payload: {
     model_path: string;
     model_name?: string;
     data_dir: string;
+    paradigm?: string;
     fine_tune_type?: string;
     iters?: number;
     batch_size?: number;
@@ -370,6 +478,10 @@ export const api = {
     num_layers?: number;
     max_seq_length?: number;
     grad_checkpoint?: boolean;
+    beta?: number;
+    num_generations?: number;
+    temperature?: number;
+    max_completion_length?: number;
     auto_eject_runtime?: boolean;
   }) =>
     req<FinetuneStatus>("/api/finetune/apple/train", { method: "POST", body: JSON.stringify(payload) }),

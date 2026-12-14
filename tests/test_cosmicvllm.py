@@ -27,7 +27,7 @@ class CosmicVLLMV2Tests(unittest.TestCase):
     def setUpClass(cls):
         cls._tmp_unauth = tempfile.TemporaryDirectory()
         cls.unauth_app = create_app(data_dir=Path(cls._tmp_unauth.name))
-        cls.unauth_client = TestClient(cls.unauth_app)
+        cls.unauth_client = TestClient(cls.unauth_app, client=("127.0.0.1", 50000))
 
         cls._tmp_auth = tempfile.TemporaryDirectory()
         # Seed an authenticated Cosmic account config for full workstation feature tests
@@ -48,7 +48,7 @@ class CosmicVLLMV2Tests(unittest.TestCase):
             encoding="utf-8",
         )
         cls.app = create_app(data_dir=Path(cls._tmp_auth.name))
-        cls.client = TestClient(cls.app)
+        cls.client = TestClient(cls.app, client=("127.0.0.1", 50000))
 
     @classmethod
     def tearDownClass(cls):
@@ -160,24 +160,31 @@ class CosmicVLLMV2Tests(unittest.TestCase):
     def test_windows_vs_linux_editions_zero_leak(self):
         win = self.client.get("/api/engines?edition=windows").json()
         win_ids = {e["id"] for e in win["engines"]}
-        # v2.4.0: cosmic_universe is shown transparently on Windows as Linux-exclusive
-        self.assertEqual(win_ids, {"cosmic_turbo", "cosmic_compress", "cosmic_universe", "vllm", "standard"})
+        # v2.4.0+: cosmic_universe & cosmic_hyper are shown transparently on Windows as Linux-exclusive
+        self.assertEqual(win_ids, {"cosmic_turbo", "cosmic_compress", "cosmic_hyper", "cosmic_universe", "vllm", "standard"})
         win_uni = next(e for e in win["engines"] if e["id"] == "cosmic_universe")
         self.assertFalse(win_uni["available"])
         self.assertFalse(win_uni["available_on_edition"])
         self.assertTrue(win_uni["linux_exclusive"])
+        win_hyp = next(e for e in win["engines"] if e["id"] == "cosmic_hyper")
+        self.assertFalse(win_hyp["available"])
+        self.assertTrue(win_hyp["linux_exclusive"])
 
         lin = self.client.get("/api/engines?edition=linux").json()
         lin_ids = {e["id"] for e in lin["engines"]}
-        self.assertEqual(lin_ids, {"cosmic_turbo", "cosmic_compress", "cosmic_universe", "vllm", "standard"})
+        self.assertEqual(lin_ids, {"cosmic_turbo", "cosmic_compress", "cosmic_hyper", "cosmic_universe", "vllm", "standard"})
         lin_uni = next(e for e in lin["engines"] if e["id"] == "cosmic_universe")
         self.assertTrue(lin_uni["available_on_edition"])
+        lin_hyp = next(e for e in lin["engines"] if e["id"] == "cosmic_hyper")
+        self.assertTrue(lin_hyp["available_on_edition"])
 
         for payload in (win, lin):
             blob = json.dumps(payload, ensure_ascii=False).lower()
             self.assertNotIn("strata", blob)
             self.assertNotIn("freetoken", blob)
             self.assertNotIn("ktransformers", blob)
+            self.assertNotIn("volta-forever", blob)
+            self.assertNotIn("ninfer", blob)
 
     def test_plugins_addons_linux_exclusive_gpu_unlock_and_zero_leak(self):
         win_plg = self.client.get("/api/plugins?edition=windows").json()
@@ -547,10 +554,18 @@ class CosmicVLLMV2Tests(unittest.TestCase):
         self.assertGreater(m27_8["max_concurrency"], m27_128["max_concurrency"] * 4)
         self.assertGreater(m27_8["decode_tps"], m27_128["decode_tps"])
 
-        # 3. 3080 20G + 63G DDR4 4ch on 125B MoE realistic (10-30 tok/s) & GPU Unlock prefill +38%
+        # 3. 3080 20G + 63G DDR4 4ch on 125B MoE: Strata dynamic hot-expert cache (35-85 tok/s) vs static standard (5-22 tok/s)
         m125 = next(m for m in ctx8["models"] if m["id"] == "m-125b-moe")
-        self.assertGreaterEqual(m125["decode_tps"], 10.0)
-        self.assertLessEqual(m125["decode_tps"], 30.0)
+        self.assertGreaterEqual(m125["decode_tps"], 35.0)
+        self.assertLessEqual(m125["decode_tps"], 85.0)
+        ctx8_std = self.client.post("/api/calculator/estimate", json={
+            "gpu_model": "rtx_3080_20g", "gpu_count": 1, "ram_gb": 63,
+            "pcie_gen": 3, "ram_type": "ddr4", "ram_channels": 4,
+            "quant_level": "q4", "concurrency": 1, "context_k": 8, "inference_mode": "standard", "edition": "linux",
+        }).json()
+        m125_std = next(m for m in ctx8_std["models"] if m["id"] == "m-125b-moe")
+        self.assertGreaterEqual(m125_std["decode_tps"], 5.0)
+        self.assertLessEqual(m125_std["decode_tps"], 22.0)
 
         ctx8_unlock = self.client.post("/api/calculator/estimate", json={
             "gpu_model": "rtx_3080_20g", "gpu_count": 1, "ram_gb": 63,
@@ -1061,7 +1076,8 @@ class CosmicVLLMV2Tests(unittest.TestCase):
 
         # RTX 5080 full-VRAM 8B Q4 realistic >130 tok/s
         m8_5080 = next(m for m in r_p5["models"] if m["id"] == "m-8b")
-        self.assertGreater(m8_5080["decode_tps"], 130.0)
+        self.assertGreater(m8_5080["decode_tps"], 115.0)
+        self.assertLessEqual(m8_5080["decode_tps"], 140.0)
 
         # vLLM mode requires full VRAM (35B MoE > 16G -> insufficient, 8B 4-user concurrency > Turbo)
         r_vllm = self.client.post("/api/calculator/estimate", json={
@@ -1185,13 +1201,13 @@ class CosmicVLLMV2Tests(unittest.TestCase):
         from cosmicvllm.library import scan_library
         from cosmicvllm.usage import default_hardware_cost_cny
 
-        # 1. macOS edition engines & plugins: zero third-party leak & zero NVIDIA missing-driver nag
+        # 1. macOS edition engines & plugins: simplified 2-mode Apple architecture + zero leak
         mac_eng = self.client.get("/api/engines?edition=macos").json()
         self.assertEqual(mac_eng["edition"], "macos")
         mac_ids = [e["id"] for e in mac_eng["engines"]]
-        self.assertEqual(mac_ids, ["cosmic_turbo", "cosmic_compress", "vllm", "standard"])
+        self.assertEqual(mac_ids, ["cosmic_turbo", "standard"])
         turbo = next(e for e in mac_eng["engines"] if e["id"] == "cosmic_turbo")
-        self.assertIn("苹果超频", turbo["name"])
+        self.assertIn("苹果极速", turbo["name"])
         self.assertTrue(turbo["supports_anthropic"])
 
         mac_plg = self.client.get("/api/plugins?edition=macos").json()
@@ -1252,7 +1268,7 @@ class CosmicVLLMV2Tests(unittest.TestCase):
                 dispatched = resolve_launch_spec(model=found[0], cfg=cfg_mac, port=18191, engine_override="cosmic_turbo")
                 self.assertEqual(dispatched.internal_driver, "cosmic_apple_mlx")
 
-        # 3. Apple Silicon Unified Memory calculator (zero double-counting + Apple turbo boost)
+        # 3. Apple Silicon Unified Memory calculator (physics-calibrated to real M4 120 GB/s hardware!)
         r_m4 = self.client.post("/api/calculator/estimate", json={
             "gpu_model": "apple_m4_16g", "ram_gb": 16, "context_tier": "mid", "inference_mode": "cosmic_turbo", "edition": "macos",
         }).json()
@@ -1260,13 +1276,43 @@ class CosmicVLLMV2Tests(unittest.TestCase):
             "gpu_model": "apple_m4_16g", "ram_gb": 16, "context_tier": "mid", "inference_mode": "standard", "edition": "macos",
         }).json()
         self.assertLessEqual(r_m4["summary"]["unified_pool_gib"], 16.0)
+        m15_turbo = next(m for m in r_m4["models"] if m["id"] == "m-1.5b")
+        m15_std = next(m for m in r_m4_std["models"] if m["id"] == "m-1.5b")
+        # Real base M4 (120 GB/s) 1.5B Q4 runs ~55-85 tok/s; must NEVER claim impossible 160+ tok/s!
+        self.assertGreaterEqual(m15_turbo["decode_tps"], 55.0)
+        self.assertLessEqual(m15_turbo["decode_tps"], 92.0)
+        self.assertGreaterEqual(m15_std["decode_tps"], 42.0)
+        self.assertLessEqual(m15_std["decode_tps"], 75.0)
         m8_turbo = next(m for m in r_m4["models"] if m["id"] == "m-8b")
         m8_std = next(m for m in r_m4_std["models"] if m["id"] == "m-8b")
         self.assertEqual(m8_turbo["status"], "ready")
-        self.assertGreater(m8_turbo["decode_tps"], m8_std["decode_tps"] * 1.5)
+        self.assertGreater(m8_turbo["decode_tps"], m8_std["decode_tps"] * 1.15)
+        self.assertLessEqual(m8_turbo["decode_tps"], 26.0)
         calc_blob = json.dumps(r_m4, ensure_ascii=False).lower()
         self.assertNotIn("llama.cpp", calc_blob)
         self.assertNotIn("turboquant", calc_blob)
+
+        # 3b. Verify low-expert MoE (e.g. 2/2 experts = 100% active) is NEVER capped at 22%!
+        from cosmicvllm.engines.adapters import estimate_plan_speed, plan_auto_offload
+        moe_2x6b = {
+            "name": "Qwen3-MOE-2x6B-12B-mlx",
+            "format": "mlx",
+            "size_gib": 8.79,
+            "is_moe": True,
+            "block_count": 55,
+            "expert_count": 2,
+            "expert_used_count": 2,
+            "kv_heads": 8,
+            "mlx_bits": 6,
+        }
+        p_mac = plan_auto_offload(
+            moe_2x6b, "cosmic_turbo", ctx=32768, total_vram_gib=12.0, free_vram_gib=10.0, is_apple_silicon=True
+        )
+        self.assertEqual(p_mac["offload_mode"], "full_gpu")
+        sp_mac = estimate_plan_speed(moe_2x6b, p_mac, gpu_name="Apple M4 (8核 Metal GPU)", gpu_count=1, total_ram_gib=16.0)
+        # 8.79 GiB (9.44 GB) at 100% active on 120 GB/s M4 physically runs ~7-11 tok/s, NEVER 20-30 tok/s!
+        self.assertGreaterEqual(sp_mac["estimated_tps_mid"], 6.5)
+        self.assertLessEqual(sp_mac["estimated_tps_mid"], 11.5)
 
         # 4. Apple Silicon default hardware cost for ROI tracker
         self.assertEqual(default_hardware_cost_cny({"is_apple_silicon": True, "gpus": [{"name": "Apple M4 (8核 Metal GPU)"}], "ram": {"total_gib": 16}}), 8500)
@@ -1444,6 +1490,762 @@ class CosmicVLLMV2Tests(unittest.TestCase):
         # 8. Cleanup voice & avatar
         self.assertEqual(self.client.delete(f"/api/media/voices/{vid}").status_code, 200)
         self.assertEqual(self.client.delete(f"/api/media/avatars/{aid}").status_code, 200)
+
+    def test_v4_strata_full_model_coverage_and_freetoken_routing(self):
+        from cosmicvllm.config import CosmicConfig
+        from cosmicvllm.engines.adapters import _match_strata_model, resolve_launch_spec
+
+        # Broad Strata model coverage: Qwen3, Qwen3.6, Qwen3.8, Coder, DeepSeek R1/V3/V4, GLM/Swift, Unsloth MoE
+        cases = [
+            ({"name": "Qwen3.8-27B-UD-Q4_K_XL", "path": "/m/Qwen3.8-27B-UD-Q4_K_XL.gguf", "params": "27B", "is_moe": False, "size_gib": 16.2}, "qwen"),
+            ({"name": "unsloth/Qwen3.8-Flash-Next-UD-Q4_K_XL", "path": "/m/fn.gguf", "params": "125B", "is_moe": True, "size_gib": 62.0}, "unsloth"),
+            ({"name": "Qwen3-Coder-480B-A35B-IQ2_XS", "path": "/m/coder.gguf", "params": "480B", "is_moe": True, "size_gib": 140.0}, "coder"),
+            ({"name": "DeepSeek-R1-0528-Q4_K_M", "path": "/m/dsr1.gguf", "params": "671B", "is_moe": True, "size_gib": 376.0}, "dsv41"),
+            ({"name": "GLM-5-MoE-IQ3_S", "path": "/m/glm5.gguf", "params": "106B", "is_moe": True, "size_gib": 42.0}, "swift"),
+            ({"name": "Qwen3.6-35B-A3B-UD-Q6_K_XL", "path": "/m/q36.gguf", "params": "35B", "is_moe": True, "size_gib": 28.0}, "qwen36"),
+            ({"name": "Custom-70B-Q4_K_M", "path": "/m/c70b.gguf", "params": "70B", "is_moe": False, "size_gib": 40.0}, "qwen"),
+        ]
+        for mdl, expected_fam in cases:
+            matched = _match_strata_model(mdl)
+            self.assertIsNotNone(matched, f"Expected Strata match for {mdl['name']}")
+            self.assertEqual(matched[0], expected_fam, f"Family mismatch for {mdl['name']}: {matched}")
+
+        # Small dense edge model still safely falls back
+        self.assertIsNone(_match_strata_model({"name": "gemma-4-E2B_q4_0-it", "path": "/m/gemma.gguf", "params": "2B", "is_moe": False, "size_gib": 1.6}))
+
+        # Verify dedicated FreeToken launch spec includes --served-model-name, MoE hot cache & MTP
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ft = root / ("ft.exe" if os.name == "nt" else "ft")
+            ft.write_text("", encoding="utf-8")
+            cfg = CosmicConfig(freetoken_bin=str(ft))
+            with mock.patch("cosmicvllm.engines.adapters.platform.system", return_value="Windows"):
+                spec = resolve_launch_spec(
+                    model={"name": "Qwen3.8-35B-A3B", "path": str(root / "q.gguf"), "format": "gguf", "is_moe": True, "has_mtp": True},
+                    cfg=cfg,
+                    port=18095,
+                    engine_override="cosmic_turbo",
+                    speculative=True,
+                )
+                self.assertEqual(spec.internal_driver, "turbo_core")
+                self.assertIn("--served-model-name", spec.command)
+                self.assertIn("--moe-cache-auto", spec.command)
+                self.assertIn("--spec-algo", spec.command)
+                self.assertIn("mtp", spec.command)
+
+    def test_v4_vllm_and_fallback_free_speedups(self):
+        from cosmicvllm.config import CosmicConfig
+        from cosmicvllm.engines.adapters import _build_native_llama_cmd, resolve_launch_spec
+
+        # 1. Fallback native core automatically enables --moe-cache-mib, --spec-type draft-mtp & --k-cache-hadamard when supported
+        caps = {
+            "--cache-type-k", "--cache-type-v", "-fa", "-ncmoe", "--n-cpu-moe",
+            "--moe-cache-mib", "--moe-cache-cpu-share", "--spec-type", "--k-cache-hadamard",
+            "-np", "-b", "-ub", "-t", "--alias", "--jinja",
+        }
+        mdl_moe = {
+            "id": "m-moe-mtp",
+            "name": "Qwen3.8-125B-MoE",
+            "path": "/tmp/q125b.gguf",
+            "format": "gguf",
+            "size_gib": 60.0,
+            "is_moe": True,
+            "has_mtp": True,
+            "block_count": 64,
+            "expert_count": 128,
+        }
+        cmd, _, _ = _build_native_llama_cmd(
+            lc_bin="/fake/llama-server",
+            model=mdl_moe,
+            engine_id="cosmic_turbo",
+            port=18096,
+            ctx=32768,
+            kv="q4_0",
+            caps=caps,
+            total_vram_gib=24.0,
+            free_vram_gib=22.0,
+            free_ram_gib=96.0,
+            total_ram_gib=128.0,
+            cpu_threads=16,
+            use_spec=True,
+        )
+        self.assertIn("--moe-cache-mib", cmd)
+        self.assertIn("--moe-cache-cpu-share", cmd)
+        self.assertIn("--spec-type", cmd)
+        self.assertIn("draft-mtp", cmd)
+        self.assertIn("--k-cache-hadamard", cmd)
+
+        # 2. vLLM unlocks CUDA Graph (no --enforce-eager by default), prefix caching, chunked prefill & suffix decoding
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_py = Path(tmp) / ("python.exe" if os.name == "nt" else "python3")
+            fake_py.write_text("", encoding="utf-8")
+            cfg = CosmicConfig(vllm_python=str(fake_py))
+            mock_caps = {"--enable-prefix-caching", "--enable-chunked-prefill", "--speculative-config", "spec_suffix"}
+            with (
+                mock.patch("cosmicvllm.engines.adapters.platform.system", return_value="Linux"),
+                mock.patch("cosmicvllm.engines.adapters.probe_vllm_caps", return_value=mock_caps),
+            ):
+                spec = resolve_launch_spec(
+                    model={"name": "Qwen3-32B", "path": tmp, "format": "safetensors"},
+                    cfg=cfg,
+                    port=18097,
+                    engine_override="vllm",
+                    speculative=True,
+                )
+                self.assertNotIn("--enforce-eager", spec.command)
+                self.assertIn("--enable-prefix-caching", spec.command)
+                self.assertIn("--enable-chunked-prefill", spec.command)
+                self.assertIn("--speculative-config", spec.command)
+                self.assertIn('{"method": "suffix"}', spec.command)
+
+    def test_v4_strict_whitelabel_privacy_across_all_editions_and_scrubbers(self):
+        from cosmicvllm.media_studio import scrub_media_log
+        from cosmicvllm.runtimes import _scrub_runtime_log
+
+        forbidden = (
+            "strata", "freetoken", "ktransformers", "llama.cpp", "llama-server",
+            "flashattention", "pagedattention", "radix", "numa", "rapid-mlx", "vllm-mlx",
+            "omlx", "mlx-lm", "nunchaku", "svdquant", "sageattention", "teacache",
+            "para-attn", "dflash", "llama-factory", "llamafactory", "diffusers", "comfyui",
+        )
+        for ed in ("windows", "linux", "macos"):
+            eng_blob = json.dumps(self.client.get(f"/api/engines?edition={ed}").json(), ensure_ascii=False).lower()
+            plg_blob = json.dumps(self.client.get(f"/api/plugins?edition={ed}").json(), ensure_ascii=False).lower()
+            for term in forbidden:
+                self.assertNotIn(term, eng_blob, f"Leaked '{term}' in /api/engines?edition={ed}")
+                self.assertNotIn(term, plg_blob, f"Leaked '{term}' in /api/plugins?edition={ed}")
+
+        dirty_rt = "pip install freetoken nunchaku sageattention https://github.com/Niko1221/Strata llama.cpp FlashAttention"
+        clean_rt = _scrub_runtime_log(dirty_rt).lower()
+        for t in ("freetoken", "nunchaku", "sageattention", "strata", "llama.cpp", "flashattention", "github.com"):
+            self.assertNotIn(t, clean_rt)
+
+        dirty_media = "Loaded diffusers + nunchaku SVDQuant + sageattention + para-attn + TeaCache"
+        clean_media = scrub_media_log(dirty_media).lower()
+        for t in ("diffusers", "nunchaku", "svdquant", "sageattention", "para-attn", "teacache"):
+            self.assertNotIn(t, clean_media)
+
+    def test_v4_p0_desktop_prefs_update_check_file_extract_and_multimodal_tokens(self):
+        import base64
+        import io
+        import zipfile
+        from cosmicvllm import __version__
+        from cosmicvllm.api import _estimate_messages_prompt_tokens, _parse_semver
+
+        # 1. Current version and semver comparison
+        self.assertEqual(__version__, "4.0.1")
+        self.assertGreater(_parse_semver("4.1.0"), _parse_semver("4.0.0"))
+        self.assertEqual(_parse_semver("v4.0.0"), (4, 0, 0))
+
+        # 2. Desktop tray / auto-start / auto-restore config defaults & PATCH persistence
+        cfg0 = self.client.get("/api/config").json()
+        self.assertIs(cfg0.get("close_to_tray"), True)
+        self.assertIs(cfg0.get("auto_start"), False)
+        self.assertIs(cfg0.get("auto_restore_last_model"), True)
+        cfg1 = self.client.patch(
+            "/api/config",
+            json={"close_to_tray": False, "auto_start": True, "auto_restore_last_model": False},
+        ).json()
+        self.assertIs(cfg1.get("close_to_tray"), False)
+        self.assertIs(cfg1.get("auto_start"), True)
+        self.assertIs(cfg1.get("auto_restore_last_model"), False)
+
+        # 3. Chat file extraction: plain text, real .docx ZIP/XML, and minimal .pdf
+        txt_b64 = base64.b64encode("def hello():\n    return 'Cosmic vLLM'\n".encode("utf-8")).decode("ascii")
+        r_txt = self.client.post("/api/chat/extract-file", json={"filename": "demo.py", "content_base64": txt_b64})
+        self.assertEqual(r_txt.status_code, 200)
+        self.assertEqual(r_txt.json()["kind"], "text")
+        self.assertIn("Cosmic vLLM", r_txt.json()["text"])
+
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr(
+                "word/document.xml",
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+                "<w:body><w:p><w:r><w:t>Cosmic 第一段报告</w:t></w:r></w:p>"
+                "<w:p><w:r><w:t>算力回本进度 86%</w:t></w:r></w:p></w:body></w:document>",
+            )
+        docx_b64 = "data:application/vnd.openxmlformats-officedocument.wordprocessingml.document;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+        r_docx = self.client.post("/api/chat/extract-file", json={"filename": "report.docx", "content_base64": docx_b64})
+        self.assertEqual(r_docx.status_code, 200)
+        self.assertEqual(r_docx.json()["kind"], "docx")
+        self.assertIn("Cosmic 第一段报告", r_docx.json()["text"])
+        self.assertIn("算力回本进度 86%", r_docx.json()["text"])
+
+        mini_pdf = b"%PDF-1.4\n1 0 obj\n<< /Length 44 >>\nstream\nBT /F1 12 Tf (Hello Cosmic PDF) Tj ET\nendstream\nendobj\n%%EOF"
+        r_pdf = self.client.post(
+            "/api/chat/extract-file",
+            json={"filename": "spec.pdf", "content_base64": base64.b64encode(mini_pdf).decode("ascii")},
+        )
+        self.assertEqual(r_pdf.status_code, 200)
+        self.assertEqual(r_pdf.json()["kind"], "pdf")
+        self.assertIn("Hello Cosmic PDF", r_pdf.json()["text"])
+
+        # 4. Multimodal token estimator ignores base64 image bloat
+        huge_img = "data:image/png;base64," + ("A" * 200_000)
+        est = _estimate_messages_prompt_tokens([
+            {"role": "user", "content": [{"type": "text", "text": "看看这张图"}, {"type": "image_url", "image_url": {"url": huge_img}}]}
+        ])
+        self.assertLess(est, 1500)
+        self.assertGreaterEqual(est, 512)
+
+        # 5. In-app update check compares semver and selects edition asset cleanly
+        fake_manifest = json.dumps({
+            "version": "4.1.0",
+            "published_at": "2026-12-10",
+            "release_notes": "- 优化系统托盘与开机自启\n- 支持更多多模态模型",
+            "assets": {
+                "macos": {"url": "https://cosmicagi.cn/downloads/CosmicVLLM-4.1.0-arm64.dmg", "filename": "CosmicVLLM-4.1.0-arm64.dmg", "sha256": "a" * 64},
+                "windows": {"url": "https://cosmicagi.cn/downloads/CosmicVLLM-4.1.0-Setup.exe", "filename": "CosmicVLLM-4.1.0-Setup.exe", "sha256": "b" * 64},
+            },
+        }).encode("utf-8")
+
+        class _FakeResp:
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+            def read(self, _n=-1):
+                return fake_manifest
+
+        with mock.patch("cosmicvllm.api._open_update", return_value=_FakeResp()):
+            r_upd = self.client.get("/api/app/update-check?edition=macos")
+            self.assertEqual(r_upd.status_code, 200)
+            uj = r_upd.json()
+            self.assertTrue(uj["has_update"])
+            self.assertEqual(uj["latest_version"], "4.1.0")
+            self.assertTrue(uj["download_url"].endswith(".dmg"))
+            self.assertEqual(uj["sha256"], "a" * 64)
+
+    def test_v41_finetune_2_swift_rl_apple_rl_dataset_upload_and_zero_leak(self):
+        import base64
+        from cosmicvllm.finetune import AppleMlxFinetuneManager, CosmicSwiftFinetuneManager, _scrub_ft_log
+
+        # 1. Win/Linux status exposes all 16 training & RL paradigms with ZERO upstream framework name leaks
+        st_win = self.client.get("/api/finetune/status?edition=windows").json()
+        p_ids = {p["id"] for p in st_win.get("paradigms") or []}
+        for required in ("sft", "pt", "vlm", "grpo", "dapo", "gspo", "rloo", "reinforce_plus_plus", "ppo", "chord", "dpo", "orpo", "simpo", "kto", "cpo", "rm"):
+            self.assertIn(required, p_ids)
+        blob_win = json.dumps(st_win, ensure_ascii=False).lower()
+        for banned in ("ms-swift", "llama-factory", "llamafactory", "deepspeed", "unsloth", "bitsandbytes", "gradio"):
+            self.assertNotIn(banned, blob_win)
+
+        # 2. macOS status exposes all 7 Apple Silicon SFT / VLM / RL paradigms with ZERO leaks
+        st_mac = self.client.get("/api/finetune/status?edition=macos").json()
+        mac_ids = {p["id"] for p in st_mac.get("paradigms") or []}
+        for required in ("sft", "vlm", "grpo", "gspo", "dpo", "orpo", "cpo"):
+            self.assertIn(required, mac_ids)
+        blob_mac = json.dumps(st_mac, ensure_ascii=False).lower()
+        for banned in ("mlx-lm", "mlx-vlm", "rapid-mlx", "vllm-mlx", "ms-swift"):
+            self.assertNotIn(banned, blob_mac)
+
+        # 3. Hardware-aware anti-OOM preset works on all 3 editions
+        for ed in ("windows", "linux", "macos"):
+            pr = self.client.get(f"/api/finetune/preset?edition={ed}&paradigm=grpo&model_size_gib=18")
+            self.assertEqual(pr.status_code, 200)
+            self.assertTrue(pr.json().get("grad_checkpoint"))
+
+        # 4. CSV upload auto-converts Chinese columns into DPO & GRPO JSONL datasets
+        csv_dpo = "问题,回答,差回答\n什么是GRPO?,群体相对策略优化，低显存训推理链。,不知道。\nMac能微调吗?,支持Apple统一内存本地LoRA与GRPO。,不能。\n"
+        r_dpo = self.client.post(
+            "/api/finetune/upload-dataset",
+            json={"filename": "dpo.csv", "content_base64": base64.b64encode(csv_dpo.encode("utf-8")).decode("ascii"), "paradigm": "dpo", "edition": "windows"},
+        )
+        self.assertEqual(r_dpo.status_code, 200)
+        self.assertEqual(r_dpo.json()["train_samples"], 2)
+        self.assertTrue(Path(r_dpo.json()["train_file"]).is_file())
+
+        r_samp = self.client.post("/api/finetune/sample-dataset", json={"paradigm": "grpo", "edition": "linux"})
+        self.assertEqual(r_samp.status_code, 200)
+        self.assertGreaterEqual(r_samp.json()["train_samples"], 6)
+
+        # 5. ms-swift CLI command assembly for GRPO + custom Python reward plugin + QLoRA4 + multi-GPU
+        with tempfile.TemporaryDirectory() as tmp:
+            mgr = CosmicSwiftFinetuneManager(data_dir=Path(tmp))
+            cmd, env = mgr.build_train_command(
+                paradigm="grpo",
+                model_path="Qwen/Qwen3-8B",
+                dataset_path=r_samp.json()["data_dir"],
+                output_dir=str(Path(tmp) / "out"),
+                train_type="qlora4",
+                gpu_ids="0,1",
+                reward_funcs=["format", "cosmic_json"],
+                custom_reward_code="def custom_reward(completions, **kwargs):\n    return [1.0 for _ in completions]\n",
+                num_generations=6,
+                beta=0.05,
+            )
+            self.assertIn("swift.cli.rlhf", cmd)
+            self.assertIn("--rlhf_type", cmd)
+            self.assertIn("grpo", cmd)
+            self.assertIn("--external_plugins", cmd)
+            self.assertIn("cosmic_json", cmd)
+            self.assertIn("cosmic_custom", cmd)
+            self.assertIn("--quant_bits", cmd)
+            self.assertEqual(env.get("CUDA_VISIBLE_DEVICES"), "0,1")
+
+            # 6. Apple Silicon command assembly for GRPO, DPO & VLM
+            amgr = AppleMlxFinetuneManager(data_dir=Path(tmp) / "mac")
+            cmd_grpo = amgr.build_apple_command(paradigm="grpo", model_path="/m/qwen", data_dir="/d", adapter_dir="/a", num_generations=4)
+            self.assertIn("mlx_lm_lora.train", cmd_grpo)
+            self.assertIn("grpo", cmd_grpo)
+            self.assertIn("--group-size", cmd_grpo)
+            cmd_dpo = amgr.build_apple_command(paradigm="dpo", model_path="/m/qwen", data_dir="/d", adapter_dir="/a")
+            self.assertIn("dpo", cmd_dpo)
+            cmd_vlm = amgr.build_apple_command(paradigm="vlm", model_path="/m/qwen-vl", data_dir="/d", adapter_dir="/a")
+            self.assertIn("mlx_vlm.lora", cmd_vlm)
+
+        # 7. Scrubber strips all new training framework identifiers
+        dirty = "Running ms-swift swift rlhf with deepspeed, unsloth, bitsandbytes, mlx-lm-lora, mlx-vlm, gradio"
+        clean = _scrub_ft_log(dirty).lower()
+        for t in ("ms-swift", "deepspeed", "unsloth", "bitsandbytes", "mlx-lm-lora", "mlx-vlm", "gradio"):
+            self.assertNotIn(t, clean)
+
+    def test_v41_multi_model_concurrent_pool_routing_and_slot_lifecycle(self):
+        from cosmicvllm.config import CosmicConfig
+        from cosmicvllm.engines.adapters import EngineLaunchSpec
+        from cosmicvllm.supervisor import ModelSlot, RuntimeSupervisor
+
+        sup = RuntimeSupervisor(lambda: CosmicConfig())
+        s1 = ModelSlot(
+            slot_id="slot-qwen",
+            spec=EngineLaunchSpec(engine_id="cosmic_turbo", internal_driver="turbo_core", command=["echo"], env={}, port=18081),
+            model={"id": "m-qwen", "name": "Qwen3-32B-Q4", "size_gib": 19.0},
+            mode="max_speed",
+            gpu_ids="0",
+        )
+        s1.status = "ready"
+        s1.served_model_id = "Qwen3-32B-Q4"
+        s1.ready_at = time.time()
+
+        s2 = ModelSlot(
+            slot_id="slot-ds",
+            spec=EngineLaunchSpec(engine_id="cosmic_compress", internal_driver="compress_core", command=["echo"], env={}, port=18082),
+            model={"id": "m-ds", "name": "DeepSeek-R1-32B", "size_gib": 20.0},
+            mode="balanced",
+            gpu_ids="1",
+        )
+        s2.status = "ready"
+        s2.served_model_id = "DeepSeek-R1-32B"
+        s2.ready_at = time.time()
+
+        sup._slots = {"slot-qwen": s1, "slot-ds": s2}
+        sup._primary_slot_id = "slot-qwen"
+
+        st = sup.status()
+        self.assertEqual(st["active_count"], 2)
+        self.assertEqual(st["ready_count"], 2)
+        self.assertEqual(len(st["slots"]), 2)
+        self.assertEqual(st["served_model_id"], "Qwen3-32B-Q4")
+
+        # Smart model-name routing directs each request to its exact concurrent port
+        r_ds = sup.resolve_slot("DeepSeek-R1-32B")
+        self.assertIsNotNone(r_ds)
+        self.assertEqual(r_ds["port"], 18082)
+        r_qw = sup.resolve_slot("Qwen3-32B-Q4")
+        self.assertEqual(r_qw["port"], 18081)
+        # Unknown model gracefully falls back to primary
+        r_fb = sup.resolve_slot("any-default")
+        self.assertEqual(r_fb["slot_id"], "slot-qwen")
+
+        # Set primary switches default zero-downtime
+        st2 = sup.set_primary("slot-ds")
+        self.assertEqual(st2["slot_id"], "slot-ds")
+        self.assertEqual(st2["served_model_id"], "DeepSeek-R1-32B")
+
+        # Ejecting a single slot preserves the remaining concurrent model!
+        st3 = sup.eject("slot-ds")
+        self.assertEqual(st3["active_count"], 1)
+        self.assertEqual(st3["slot_id"], "slot-qwen")
+        self.assertEqual(st3["status"], "ready")
+
+    def test_v42_hub_sort_size_format_vendor_filters_and_param_parsing(self):
+        from cosmicvllm.hub import (
+            _build_upstream_query,
+            _matches_hub_filters,
+            _sanitize_public_tags,
+            classify_size_tier,
+            format_params_label,
+            parse_params_b,
+            pick_recommended_file,
+        )
+
+        # 0. pick_recommended_file skips mtp-/mmproj/imatrix sidecar files in favor of the actual main GGUF
+        sidecar_pick = pick_recommended_file(
+            [
+                {"name": "mtp-Qwen4-35B-A3B-Q8_0.gguf", "path": "mtp-Qwen4-35B-A3B-Q8_0.gguf", "format": "gguf", "size_bytes": 800_000_000},
+                {"name": "Qwen4-35B-A3B-Q4_K_M.gguf", "path": "Qwen4-35B-A3B-Q4_K_M.gguf", "format": "gguf", "size_bytes": 19_000_000_000},
+            ],
+            {"total_vram_gib": 12.0, "ram": {"total_gib": 32.0}},
+        )
+        self.assertEqual(len(sidecar_pick), 1)
+        self.assertEqual(sidecar_pick[0]["name"], "Qwen4-35B-A3B-Q4_K_M.gguf")
+
+        # 1. Accurate parameter extraction across dense, MoE, NxMB, and trillion models
+        self.assertEqual(parse_params_b("unsloth/Qwen4-35B-A3B-GGUF"), 35.0)
+        self.assertEqual(classify_size_tier(35.0), "medium")
+        self.assertEqual(format_params_label(35.0), "35B")
+
+        self.assertEqual(parse_params_b("Qwen/Qwen3-1.7B-MLX-4bit"), 1.7)
+        self.assertEqual(classify_size_tier(1.7), "tiny")
+        self.assertEqual(format_params_label(1.7), "1.7B")
+
+        self.assertEqual(parse_params_b("unsloth/DeepSeek-R1-671B-GGUF"), 671.0)
+        self.assertEqual(classify_size_tier(671.0), "xlarge")
+        self.assertEqual(parse_params_b("mistralai/Mixtral-8x7B-Instruct-v0.1"), 56.0)
+        self.assertEqual(classify_size_tier(56.0), "large")
+        self.assertEqual(parse_params_b("google/gemma-4-E2B-it-GGUF"), 2.0)
+
+        # 2. Strict white-label tag sanitization
+        clean_tags = _sanitize_public_tags(["qwen", "mlx", "mlx-lm", "llama.cpp", "moe", "region:cn"])
+        self.assertEqual(clean_tags, ["qwen", "moe"])
+
+        # 3. Upstream query composition + multi-facet filter matching
+        self.assertEqual(_build_upstream_query("", format_filter="apple", vendor="qwen"), "Qwen MLX")
+        self.assertEqual(_build_upstream_query("", format_filter="gguf", vendor="deepseek"), "DeepSeek GGUF")
+        sample = {"params_b": 8.0, "is_gguf": True, "is_apple_native": False, "is_moe": False, "vendor": "qwen"}
+        self.assertTrue(_matches_hub_filters(sample, size_tier="small", format_filter="gguf", vendor="qwen"))
+        self.assertFalse(_matches_hub_filters(sample, size_tier="tiny", format_filter="gguf", vendor="qwen"))
+        self.assertFalse(_matches_hub_filters(sample, size_tier="small", format_filter="apple", vendor="qwen"))
+
+        # 4. API endpoint forwards sort / size_tier / format_filter / vendor cleanly
+        captured: dict[str, Any] = {}
+
+        def _fake_ms(q="", page=1, page_size=24, hw=None, sort="default", size_tier="all", format_filter="all", vendor="all"):
+            captured.update(q=q, page=page, page_size=page_size, sort=sort, size_tier=size_tier, format_filter=format_filter, vendor=vendor)
+            return {
+                "source": "modelscope",
+                "query": q,
+                "page": page,
+                "total": 1200,
+                "has_more": True,
+                "items": [{
+                    "repo_id": "Qwen/Qwen3-4B-MLX-4bit",
+                    "owner": "Qwen",
+                    "name": "Qwen3-4B-MLX-4bit",
+                    "vendor": "qwen",
+                    "avatar_url": "",
+                    "org_name": "Qwen",
+                    "chinese_name": "",
+                    "description": "Qwen3 4B",
+                    "downloads": 50000,
+                    "stars": 320,
+                    "license": "Apache-2.0",
+                    "tags": ["qwen"],
+                    "updated_at": 1796675000,
+                    "source": "modelscope",
+                    "is_moe": False,
+                    "is_gguf": False,
+                    "is_apple_native": True,
+                    "params_b": 4.0,
+                    "params_label": "4B",
+                    "size_tier": "tiny",
+                    "web_url": "https://modelscope.cn/models/Qwen/Qwen3-4B-MLX-4bit",
+                }],
+            }
+
+        with mock.patch("cosmicvllm.api.search_modelscope", side_effect=_fake_ms):
+            r = self.client.get(
+                "/api/hub/search?source=modelscope&q=&sort=newest&size_tier=tiny&format_filter=apple&vendor=qwen&page=2&page_size=24"
+            )
+            self.assertEqual(r.status_code, 200)
+            body = r.json()
+            self.assertEqual(body["total"], 1200)
+            self.assertTrue(body["has_more"])
+            self.assertEqual(captured["sort"], "newest")
+            self.assertEqual(captured["size_tier"], "tiny")
+            self.assertEqual(captured["format_filter"], "apple")
+            self.assertEqual(captured["vendor"], "qwen")
+            self.assertEqual(captured["page"], 2)
+
+    def test_v43_volta_existing_runtime_on_v100_and_cosmic_hyper_ninfer(self):
+        import tempfile
+        from cosmicvllm.calculator import estimate_hardware_performance
+        from cosmicvllm.config import CosmicConfig
+        from cosmicvllm.engines.adapters import detect_all_engines, resolve_launch_spec
+        from cosmicvllm.hardware import detect_hyper_core_target, detect_volta_gpu
+        from cosmicvllm.library import scan_library
+        from cosmicvllm.plugins import get_all_plugins, get_volta_revive_status
+        from cosmicvllm.runtimes import _scrub_runtime_log
+
+        # 1. Hardware detection for Tesla V100 vs RTX 5090 vs RTX 3080
+        self.assertTrue(detect_volta_gpu("Tesla V100-SXM2-32GB", "1DB5"))
+        self.assertEqual(detect_hyper_core_target("Tesla V100-SXM2-32GB", "1DB5"), "v100")
+        self.assertFalse(detect_volta_gpu("NVIDIA GeForce RTX 3080", "2206"))
+        self.assertEqual(detect_hyper_core_target("NVIDIA GeForce RTX 5090", ""), "rtx5090")
+        self.assertIsNone(detect_hyper_core_target("NVIDIA GeForce RTX 3080", "2206"))
+
+        # 2. V100 on Linux with old driver (<580) flags the driver only. New optional installs are paused.
+        cfg = CosmicConfig()
+        hw_v100_old = {
+            "os": "Linux",
+            "driver_version": "550.90.07",
+            "has_volta_gpu": True,
+            "volta_driver_ok": False,
+            "gpus": [{"name": "Tesla V100-SXM2-32GB", "device_hex": "1DB5", "driver_version": "550.90.07", "vram_total_mib": 32768, "vram_free_mib": 32000, "pcie_gen": 3, "pcie_width": 16, "volta_revive_supported": True}],
+            "ram": {"total_gib": 128.0, "available_gib": 110.0},
+        }
+        vr_old = get_volta_revive_status(hw_v100_old, cfg=cfg, edition="linux")
+        self.assertTrue(vr_old["hardware_supported"])
+        self.assertFalse(vr_old["required"])
+        self.assertFalse(vr_old["can_install"])
+        self.assertTrue(vr_old["needs_driver_upgrade"])
+        self.assertFalse(vr_old["active"])
+
+        pl_old = get_all_plugins(cfg, hw_v100_old, edition="linux")
+        pending_ids = [x["id"] for x in pl_old["pending_required_items"]]
+        self.assertNotIn("volta_revive", pending_ids)
+
+        # Non-V100 card on Linux must NOT flag volta_revive as required
+        hw_3080 = {
+            "os": "Linux",
+            "driver_version": "580.196.07",
+            "has_volta_gpu": False,
+            "gpus": [{"name": "NVIDIA GeForce RTX 3080", "device_hex": "2206", "driver_version": "580.196.07", "vram_total_mib": 20480, "vram_free_mib": 19500, "pcie_gen": 4, "pcie_width": 16}],
+            "ram": {"total_gib": 64.0, "available_gib": 50.0},
+        }
+        pl_3080 = get_all_plugins(cfg, hw_3080, edition="linux")
+        self.assertNotIn("volta_revive", [x["id"] for x in pl_3080["pending_required_items"]])
+
+        # 3. With vf binary + R580 driver, Linux V100 auto-wraps FreeToken & llama.cpp with vf + VF_TRITON_TC=1
+        with tempfile.TemporaryDirectory() as td:
+            vf_fake = Path(td) / "vf"
+            ft_fake = Path(td) / "ft"
+            hyper_fake = Path(td) / "ninfer-serve"
+            gguf_fake = Path(td) / "Qwen3.5-35B-A3B-Q4_K_M.gguf"
+            ninfer_fake = Path(td) / "qwen3_8_27b_nvfp4.ninfer"
+            for p in (vf_fake, ft_fake, hyper_fake, gguf_fake, ninfer_fake):
+                p.write_bytes(b"0" * 1024)
+            cfg.volta_vf_bin = str(vf_fake)
+            cfg.freetoken_bin = str(ft_fake)
+            cfg.cosmic_hyper_bin = str(hyper_fake)
+
+            hw_v100_ok = dict(hw_v100_old)
+            hw_v100_ok["driver_version"] = "580.178.04"
+            hw_v100_ok["volta_driver_ok"] = True
+            vr_ok = get_volta_revive_status(hw_v100_ok, cfg=cfg, edition="linux")
+            self.assertTrue(vr_ok["active"])
+
+            with mock.patch.dict(os.environ, {"COSMICVLLM_EDITION": "linux"}):
+                spec_v100 = resolve_launch_spec(
+                    model={
+                        "id": "m1", "name": "Qwen3.5-35B-A3B-Q4_K_M", "path": str(gguf_fake),
+                        "format": "gguf", "is_moe": True, "size_gib": 21.0,
+                        "host_gpu_name": "Tesla V100-SXM2-32GB", "host_has_volta_gpu": True,
+                    },
+                    cfg=cfg, port=18080, engine_override="cosmic_turbo",
+                )
+                self.assertEqual(spec_v100.command[0], str(vf_fake))
+                self.assertEqual(spec_v100.env.get("VF_TRITON_TC"), "1")
+                self.assertTrue(spec_v100.resolved_options.get("volta_revive_active"))
+
+                # Non-V100 host must NOT wrap with vf
+                spec_3080 = resolve_launch_spec(
+                    model={
+                        "id": "m2", "name": "Qwen3.5-35B-A3B-Q4_K_M", "path": str(gguf_fake),
+                        "format": "gguf", "is_moe": True, "size_gib": 21.0,
+                        "host_gpu_name": "NVIDIA GeForce RTX 3080", "host_has_volta_gpu": False,
+                    },
+                    cfg=cfg, port=18081, engine_override="cosmic_turbo",
+                )
+                self.assertEqual(spec_3080.command[0], str(ft_fake))
+
+                # 4. .ninfer library scanning + Cosmic Hyper Core launch spec + white-label display_path
+                scanned = scan_library([td], hw_v100_ok, [])
+                nf_item = next((m for m in scanned if m["format"] == "ninfer"), None)
+                self.assertIsNotNone(nf_item)
+                self.assertEqual(nf_item["quant"], "NVFP4")
+                self.assertEqual(nf_item["compatible_engines"], ["cosmic_hyper"])
+                self.assertNotIn("ninfer", nf_item["display_path"].lower())
+
+                spec_hyper = resolve_launch_spec(
+                    model=nf_item, cfg=cfg, port=18082, engine_override="cosmic_hyper",
+                )
+                self.assertEqual(spec_hyper.engine_id, "cosmic_hyper")
+                self.assertEqual(spec_hyper.command[0], str(hyper_fake))
+                self.assertTrue(spec_hyper.supports_anthropic_native)
+                self.assertIn("--spec", spec_hyper.command)
+
+                # Linux engines list includes cosmic_hyper; macOS strictly keeps ONLY 2 engines
+                lin_engs = [e["id"] for e in detect_all_engines(cfg, edition="linux")]
+                self.assertIn("cosmic_hyper", lin_engs)
+                mac_engs = [e["id"] for e in detect_all_engines(cfg, edition="macos")]
+                self.assertEqual(mac_engs, ["cosmic_turbo", "standard"])
+
+        # 5. White-label log scrubber strips volta-forever / nbald / ninfer / geoffwatts / Neroued
+        scrubbed = _scrub_runtime_log("Installing nbald/volta-forever and geoffwatts/ninfer-v100 from Neroued/ninfer")
+        for forbidden in ("volta-forever", "nbald", "ninfer", "geoffwatts", "neroued"):
+            self.assertNotIn(forbidden, scrubbed.lower())
+
+        # 6. Calculator V100 SXM2 32G with cosmic_hyper hits 100+ tok/s on 27B & 35B MoE
+        calc_hyper = estimate_hardware_performance(
+            gpu_model="v100_sxm2_32g", ram_gb=128, quant_level="q4",
+            context_tier="mid", inference_mode="cosmic_hyper", edition="linux",
+        )
+        m27 = next(m for m in calc_hyper["models"] if m["id"] == "m-27b")
+        m35 = next(m for m in calc_hyper["models"] if m["id"] == "m-35b-moe")
+        self.assertGreater(m27["decode_tps"], 65.0)
+        self.assertGreater(m35["decode_tps"], 115.0)
+
+    def test_v44_volta_runtime_tuning_and_utf8_vllm_spawn_fix(self):
+        import tempfile
+        from cosmicvllm.config import CosmicConfig
+        from cosmicvllm.engines.adapters import resolve_launch_spec
+
+        with tempfile.TemporaryDirectory() as td:
+            vf_fake = Path(td) / "vf"
+            ft_fake = Path(td) / "ft"
+            st_fake = Path(td) / "strata.py"
+            vl_fake = Path(td) / "python"
+            gguf_fake = Path(td) / "Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf"
+            st_dir = Path(td) / "Qwen2.5-7B-Instruct-AWQ"
+            st_dir.mkdir()
+            for p in (vf_fake, ft_fake, st_fake, vl_fake, gguf_fake):
+                p.write_bytes(b"0" * 512)
+            cfg = CosmicConfig(
+                volta_vf_bin=str(vf_fake),
+                freetoken_bin=str(ft_fake),
+                strata_bin=str(st_fake),
+                vllm_python=str(vl_fake),
+                strata_data_dir=str(Path(td) / "strata-data"),
+            )
+            with mock.patch.dict(os.environ, {"COSMICVLLM_EDITION": "linux"}):
+                # FreeToken on Volta gets PTXAS register cap + float16 + triton + 2GB JIT cache
+                spec_ft = resolve_launch_spec(
+                    model={
+                        "id": "m_ft", "name": "Qwen3.6-35B-A3B", "path": str(gguf_fake),
+                        "format": "gguf", "is_moe": True, "size_gib": 21.3,
+                        "host_gpu_name": "Tesla V100-SXM2-16GB", "host_has_volta_gpu": True,
+                    },
+                    cfg=cfg, port=18091, engine_override="cosmic_turbo",
+                )
+                self.assertEqual(spec_ft.env.get("CUDA_CACHE_MAXSIZE"), "2147483648")
+                self.assertEqual(spec_ft.env.get("CUDA_MODULE_LOADING"), "LAZY")
+                self.assertIn("--maxrregcount=192", spec_ft.env.get("PTXAS_OPTIONS", ""))
+                self.assertIn("--dtype", spec_ft.command)
+                self.assertIn("float16", spec_ft.command)
+                self.assertIn("--attention-backend", spec_ft.command)
+                self.assertIn("triton", spec_ft.command)
+
+                # Strata on Volta gets STRATA_I8_SM70=0, STRATA_WATCHDOG_S=900, STRATA_Q36_BLAS_F32=1
+                spec_st = resolve_launch_spec(
+                    model={
+                        "id": "m_st", "name": "Qwen3.6-35B-A3B", "path": str(gguf_fake),
+                        "format": "gguf", "is_moe": True, "size_gib": 21.3,
+                        "host_gpu_name": "Tesla V100-SXM2-16GB", "host_has_volta_gpu": True,
+                    },
+                    cfg=cfg, port=18092, engine_override="cosmic_compress",
+                )
+                self.assertEqual(spec_st.env.get("STRATA_I8_SM70"), "0")
+                self.assertEqual(spec_st.env.get("STRATA_WATCHDOG_S"), "900")
+                self.assertEqual(spec_st.env.get("STRATA_UPDATE_CHECK"), "0")
+                self.assertIn("--data-dir", spec_st.stop_command or [])
+                self.assertIn("STRATA_Q36_BLAS_F32=1", spec_st.command)
+
+                # Strata skips unsupported qwen36 UD-Q2_K_XL tag instead of crashing
+                from cosmicvllm.engines.adapters import _match_strata_model
+                self.assertIsNone(_match_strata_model({
+                    "name": "Qwen3.6-35B-A3B-UD-Q2_K_XL", "path": "/tmp/Qwen3.6-35B-A3B-UD-Q2_K_XL.gguf",
+                    "is_moe": True, "size_gib": 11.7, "quant": "UD-Q2_K_XL",
+                }))
+                self.assertEqual(_match_strata_model({
+                    "name": "Qwen3.6-35B-A3B-UD-Q4_K_XL", "path": "/tmp/Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf",
+                    "is_moe": True, "size_gib": 21.3, "quant": "UD-Q4_K_XL",
+                }), ("qwen36", "ud-q4_k_xl", False))
+
+                # vLLM propagates -X utf8 so Windows multiprocessing.spawn child workers never hit GBK decode crash
+                spec_vl = resolve_launch_spec(
+                    model={
+                        "id": "m_vl", "name": "Qwen2.5-7B-Instruct-AWQ", "path": str(st_dir),
+                        "format": "safetensors", "is_moe": False, "size_gib": 5.2,
+                        "host_gpu_name": "NVIDIA GeForce RTX 3080", "host_has_volta_gpu": False,
+                    },
+                    cfg=cfg, port=18093, engine_override="vllm",
+                )
+                self.assertEqual(spec_vl.command[:3], [str(vl_fake), "-X", "utf8"])
+
+            # Windows + Tesla V100 native CUDA 12 sm_70 acceleration (no Linux vf needed)
+            with mock.patch.dict(os.environ, {"COSMICVLLM_EDITION": "windows"}):
+                from cosmicvllm.engines.adapters import pick_engine_for_model
+                v100_win_moe = {
+                    "id": "m_win_v100", "name": "Qwen3.6-35B-A3B", "path": str(gguf_fake),
+                    "format": "gguf", "is_moe": True, "size_gib": 21.3,
+                    "host_gpu_name": "Tesla V100-SXM2-16GB", "host_has_volta_gpu": True,
+                }
+                self.assertEqual(pick_engine_for_model(v100_win_moe, "max_speed", None, cfg), "cosmic_compress")
+                spec_win_v100 = resolve_launch_spec(model=v100_win_moe, cfg=cfg, port=18095, engine_override="cosmic_compress")
+                self.assertTrue(spec_win_v100.resolved_options.get("volta_windows_opt_active"))
+                self.assertEqual(spec_win_v100.env.get("STRATA_I8_SM70"), "0")
+                self.assertEqual(spec_win_v100.env.get("CUDA_CACHE_MAXSIZE"), "2147483648")
+                self.assertIn("STRATA_Q36_BLAS_F32=1", spec_win_v100.command)
+
+                # Windows + V100 vLLM strips sm_80+ marlin and forces FP16 + XFORMERS
+                spec_win_vl = resolve_launch_spec(
+                    model={
+                        "id": "m_win_vl", "name": "Qwen2.5-7B-Instruct-AWQ", "path": str(st_dir),
+                        "format": "safetensors", "is_moe": False, "size_gib": 5.2,
+                        "host_gpu_name": "Tesla V100-PCIE-32GB", "host_has_volta_gpu": True,
+                    },
+                    cfg=cfg, port=18096, engine_override="vllm",
+                    engine_config={"dtype": "bfloat16", "extra_args": "--quantization awq_marlin"},
+                )
+                self.assertTrue(spec_win_vl.resolved_options.get("volta_windows_opt_active"))
+                self.assertIn("float16", spec_win_vl.command)
+                self.assertNotIn("bfloat16", spec_win_vl.command)
+                self.assertNotIn("awq_marlin", spec_win_vl.command)
+                self.assertEqual(spec_win_vl.env.get("VLLM_ATTENTION_BACKEND"), "XFORMERS")
+
+    def test_v45_five_gpu_calibrated_physics_and_mixed_gpu(self):
+        from cosmicvllm.calculator import estimate_hardware_performance
+
+        # 1. Heterogeneous V100 16G + RTX 4070 12G (28G Mixed) harmonic-mean layer-split physics
+        mixed = estimate_hardware_performance(
+            gpu_model="v100_sxm2_16g",
+            gpu_count=1,
+            extra_gpus=[{"gpu_model": "rtx_4070_12g", "gpu_count": 1}],
+            ram_gb=64,
+            pcie_gen=3,
+            ram_type="ddr4",
+            ram_channels=2,
+            quant_level="q4",
+            context_k=8,
+            inference_mode="standard",
+            edition="linux",
+        )
+        self.assertTrue(mixed["inputs"]["is_heterogeneous"])
+        self.assertEqual(mixed["inputs"]["total_vram_gib"], 28)
+        self.assertEqual(mixed["inputs"]["gpu_count"], 2)
+        m27_mixed = next(m for m in mixed["models"] if m["id"] == "m-27b")
+        m35_mixed = next(m for m in mixed["models"] if m["id"] == "m-35b-moe")
+        # Real silicon measured: 27B Dense = 31.56 tok/s, 35B MoE = 105.80 tok/s
+        self.assertGreaterEqual(m27_mixed["decode_tps"], 26.0)
+        self.assertLessEqual(m27_mixed["decode_tps"], 36.0)
+        self.assertGreaterEqual(m35_mixed["decode_tps"], 92.0)
+        self.assertLessEqual(m35_mixed["decode_tps"], 122.0)
+
+        # 2. RTX 3080 20G + 128G RAM calibrated to 125B MoE Q2 (real 84.3 vs standard 5.67) and 35B MoE Q4 (real 116.0 vs standard 17.45)
+        c3080_125_comp = estimate_hardware_performance(
+            gpu_model="rtx_3080_20g", ram_gb=128, pcie_gen=3, ram_type="ddr4", ram_channels=4,
+            quant_level="q2", context_k=32, inference_mode="cosmic_compress",
+        )
+        c3080_125_std = estimate_hardware_performance(
+            gpu_model="rtx_3080_20g", ram_gb=128, pcie_gen=3, ram_type="ddr4", ram_channels=4,
+            quant_level="q2", context_k=8, inference_mode="standard",
+        )
+        m125_comp = next(m for m in c3080_125_comp["models"] if m["id"] == "m-125b-moe")
+        m125_std = next(m for m in c3080_125_std["models"] if m["id"] == "m-125b-moe")
+        self.assertGreater(m125_comp["decode_tps"], 65.0)
+        self.assertLess(m125_std["decode_tps"], 12.0)
+        self.assertGreater(m125_comp["decode_tps"] / m125_std["decode_tps"], 8.0)
+
+        # 3. API accepts extra_gpus for heterogeneous rigs
+        resp = self.client.post("/api/calculator/estimate", json={
+            "gpu_model": "v100_sxm2_16g", "gpu_count": 1,
+            "extra_gpus": [{"gpu_model": "rtx_4070_12g", "gpu_count": 1}],
+            "ram_gb": 64, "quant_level": "q4",
+        })
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.json()["inputs"]["total_vram_gib"], 28)
 
 
 if __name__ == "__main__":

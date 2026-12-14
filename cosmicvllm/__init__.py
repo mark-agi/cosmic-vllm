@@ -1,3 +1,3 @@
 """Cosmic vLLM - Multi-Mode Local LLM Workstation (Windows, macOS Apple Silicon & Linux Independent Editions)."""
 
-__version__ = "3.1.0"
+__version__ = "4.0.1"

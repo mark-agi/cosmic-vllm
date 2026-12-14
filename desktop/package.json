@@ -1,6 +1,6 @@
 {
   "name": "cosmicvllm-desktop",
-  "version": "3.1.0",
+  "version": "4.0.1",
   "description": "Cosmic vLLM - Minimalist Local LLM Inference Workstation",
   "main": "dist/electron/main.js",
   "scripts": {
@@ -10,7 +10,8 @@
     "build": "npm run typecheck && npm run build:renderer && npm run build:main",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "start": "electron .",
-    "package:win": "node build/installer/build-win-installer.mjs",
+    "signing:check": "node build/windows-release/windows-release.cjs --preflight",
+    "package:win": "node build/windows-release/windows-release.cjs --preflight && npm run build && node build/windows-release/windows-release.cjs",
     "package:mac": "npm run build && electron-builder --mac dmg --arm64",
     "package:linux": "npm run build && electron-builder --linux AppImage deb --x64"
   },
@@ -48,8 +49,14 @@
       }
     ],
     "win": {
+      "signtoolOptions": {
+        "signingHashAlgorithms": ["sha256"],
+        "rfc3161TimeStampServer": "http://timestamp.digicert.com"
+      },
       "artifactName": "CosmicVLLM-Windows-${version}-${arch}-Setup.${ext}",
-      "signAndEditExecutable": false,
+      "signAndEditExecutable": true,
+      "forceCodeSigning": true,
+      "verifyUpdateCodeSignature": true,
       "target": [
         {
           "target": "nsis",
@@ -81,7 +88,8 @@
           "from": ".py-runtime-cache/win",
           "to": "py-runtime"
         }
-      ]
+      ],
+      "signExecutable": true
     },
     "nsis": {
       "oneClick": false,
@@ -89,7 +97,8 @@
       "allowToChangeInstallationDirectory": true,
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true,
-      "runAfterFinish": true,
+      "runAfterFinish": false,
+      "allowElevation": false,
       "shortcutName": "Cosmic vLLM",
       "installerIcon": "build/icon.ico",
       "uninstallerIcon": "build/icon.ico",
@@ -101,8 +110,9 @@
       "artifactName": "CosmicVLLM-macOS-${version}-${arch}.${ext}",
       "icon": "build/icon.icns",
       "category": "public.app-category.developer-tools",
-      "identity": null,
-      "hardenedRuntime": false,
+      "forceCodeSigning": true,
+      "hardenedRuntime": true,
+      "notarize": true,
       "gatekeeperAssess": false,
       "target": [
         {
@@ -140,7 +150,13 @@
         }
       ]
     },
+    "appImage": {
+      "executableArgs": [
+        "--enable-sandbox"
+      ]
+    },
     "dmg": {
+      "sign": true,
       "title": "Cosmic vLLM ${version} (Apple Silicon)",
       "icon": "build/icon.icns",
       "contents": [
@@ -205,6 +221,7 @@
       ]
     },
     "deb": {
+      "afterInstall": "build/linux-after-install.sh",
       "depends": [],
       "recommends": [
         "python3",
@@ -227,8 +244,8 @@
     "@types/react": "^18.3.17",
     "@types/react-dom": "^18.3.5",
     "@vitejs/plugin-react": "^4.3.4",
-    "electron": "^33.3.1",
-    "electron-builder": "^25.1.8",
+    "electron": "45.7.0",
+    "electron-builder": "26.18.0",
     "resedit": "^3.1.1",
     "typescript": "^5.7.2",
     "vite": "^5.4.11"

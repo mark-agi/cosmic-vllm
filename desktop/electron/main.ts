@@ -1,13 +1,22 @@
-import { app, BrowserWindow, dialog, ipcMain, shell } from "electron";
+import { verifyFile, verifyMacPublisher, verifyWindowsPublisher } from "./update-trust";
+import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, shell, Tray } from "electron";
 import { ChildProcess, spawn, spawnSync } from "node:child_process";
-import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, unlinkSync } from "node:fs";
+import { chmodSync, closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { delimiter, dirname, join, resolve } from "node:path";
 
-const APP_VERSION = "3.1.0";
+const APP_VERSION = "4.0.1";
 const IS_DEV = !app.isPackaged;
 const DEFAULT_GATEWAY_PORT = Number(process.env.COSMICVLLM_PORT || "1234");
+const START_HIDDEN = process.argv.includes("--hidden") || (process.platform === "darwin" && app.isPackaged && app.getLoginItemSettings().wasOpenedAtLogin);
 
+if (process.platform === "linux" && process.env.APPIMAGE) {
+  if (app.commandLine.hasSwitch("no-sandbox")) {
+    dialog.showErrorBox("Cosmic vLLM", "无法安全启用应用沙箱，已停止启动。请使用已验证的系统安装包或联系支持。");
+    app.exit(1);
+  }
+  app.enableSandbox();
+}
 app.setName("Cosmic vLLM");
 if (process.platform === "win32") {
   app.setAppUserModelId("ai.cosmic.vllm");
@@ -25,10 +34,418 @@ if (!gotSingleInstanceLock) {
 
 let splashWindow: BrowserWindow | null = null;
 let mainWindow: BrowserWindow | null = null;
+let tray: Tray | null = null;
 let backend: ChildProcess | null = null;
 let activeGatewayPort = DEFAULT_GATEWAY_PORT;
 let lastBootstrapError = "";
 let activeLogFile = "";
+let isQuitting = false;
+
+interface DesktopPrefs {
+  closeToTray: boolean;
+  autoStart: boolean;
+}
+
+let desktopPrefs: DesktopPrefs = {
+  closeToTray: true,
+  autoStart: false,
+};
+
+let trayStatus: { modelName: string; status: string; tunnelConnected: boolean } = {
+  modelName: "",
+  status: "idle",
+  tunnelConnected: false,
+};
+
+function getDesktopPrefsPath(): string {
+  return join(app.getPath("userData"), "desktop-prefs.json");
+}
+
+function loadDesktopPrefs(): DesktopPrefs {
+  try {
+    const p = getDesktopPrefsPath();
+    if (existsSync(p)) {
+      const parsed = JSON.parse(readFileSync(p, "utf-8")) as Partial<DesktopPrefs>;
+      desktopPrefs = {
+        closeToTray: parsed.closeToTray !== undefined ? Boolean(parsed.closeToTray) : true,
+        autoStart: Boolean(parsed.autoStart),
+      };
+    }
+  } catch {
+    /* keep defaults */
+  }
+  return desktopPrefs;
+}
+
+function saveDesktopPrefs(next: DesktopPrefs): void {
+  desktopPrefs = {
+    closeToTray: Boolean(next.closeToTray),
+    autoStart: Boolean(next.autoStart),
+  };
+  try {
+    const p = getDesktopPrefsPath();
+    mkdirSync(dirname(p), { recursive: true });
+    writeFileSync(p, JSON.stringify(desktopPrefs, null, 2), "utf-8");
+  } catch {
+    /* noop */
+  }
+}
+
+function applyAutoStart(enabled: boolean): void {
+  try {
+    if (process.platform === "darwin" || process.platform === "win32") {
+      app.setLoginItemSettings({
+        openAtLogin: enabled,
+        args: ["--hidden"],
+      });
+    } else if (process.platform === "linux") {
+      const autoDir = join(app.getPath("home"), ".config", "autostart");
+      const desktopFile = join(autoDir, "cosmic-vllm.desktop");
+      if (enabled) {
+        mkdirSync(autoDir, { recursive: true });
+        const execPath = process.env.APPIMAGE || process.execPath;
+        const entry = [
+          "[Desktop Entry]",
+          "Type=Application",
+          "Version=1.0",
+          "Name=Cosmic vLLM",
+          "Comment=Cosmic vLLM Local AI Workstation",
+          `Exec="${execPath}" --hidden`,
+          "Icon=cosmic-vllm",
+          "Terminal=false",
+          "Categories=Development;Science;",
+          "X-GNOME-Autostart-enabled=true",
+          "",
+        ].join("\n");
+        writeFileSync(desktopFile, entry, "utf-8");
+      } else if (existsSync(desktopFile)) {
+        unlinkSync(desktopFile);
+      }
+    }
+  } catch {
+    /* ignore OS permission errors in unpackaged dev sessions */
+  }
+}
+
+function showMainWindow(): void {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    if (activeGatewayPort) createWindow(activeGatewayPort);
+    return;
+  }
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.show();
+  mainWindow.focus();
+  refreshTrayMenu();
+}
+
+function hideMainWindow(): void {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.hide();
+  }
+  refreshTrayMenu();
+}
+
+function resolveTrayIcon(): Electron.NativeImage {
+  const candidates = [
+    join(__dirname, "..", "renderer", "cosmic-logo.png"),
+    join(__dirname, "..", "..", "public", "cosmic-logo.png"),
+    join(__dirname, "..", "..", "build", "icon.png"),
+  ];
+  for (const p of candidates) {
+    if (existsSync(p)) {
+      const img = nativeImage.createFromPath(p);
+      if (!img.isEmpty()) {
+        const size = process.platform === "darwin" ? 18 : 24;
+        return img.resize({ width: size, height: size, quality: "best" });
+      }
+    }
+  }
+  return nativeImage.createEmpty();
+}
+
+function refreshTrayMenu(): void {
+  if (!tray) return;
+  const visible = Boolean(mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible());
+  const statusText =
+    trayStatus.status === "ready" && trayStatus.modelName
+      ? `运行中：${trayStatus.modelName}`
+      : trayStatus.status === "loading"
+        ? "模型加载中…"
+        : "待机 · 本地网关在线";
+  const tunnelSuffix = trayStatus.tunnelConnected ? " · 穿透在线" : "";
+  tray.setToolTip(`Cosmic vLLM v${APP_VERSION} · ${statusText}${tunnelSuffix}`);
+
+  const menu = Menu.buildFromTemplate([
+    { label: `Cosmic vLLM v${APP_VERSION}`, enabled: false },
+    { label: `${statusText}${tunnelSuffix}`, enabled: false },
+    { type: "separator" },
+    {
+      label: visible ? "隐藏到后台托盘" : "打开主窗口",
+      click: () => {
+        if (visible) hideMainWindow();
+        else showMainWindow();
+      },
+    },
+    {
+      label: "关闭窗口后后台运行（不断网）",
+      type: "checkbox",
+      checked: desktopPrefs.closeToTray,
+      click: (item) => {
+        saveDesktopPrefs({ ...desktopPrefs, closeToTray: item.checked });
+        mainWindow?.webContents.send("cosmic:desktop-prefs-changed", { ...desktopPrefs, supported: true });
+        refreshTrayMenu();
+      },
+    },
+    {
+      label: "开机自动启动",
+      type: "checkbox",
+      checked: desktopPrefs.autoStart,
+      click: (item) => {
+        saveDesktopPrefs({ ...desktopPrefs, autoStart: item.checked });
+        applyAutoStart(item.checked);
+        mainWindow?.webContents.send("cosmic:desktop-prefs-changed", { ...desktopPrefs, supported: true });
+        refreshTrayMenu();
+      },
+    },
+    {
+      label: "检查更新…",
+      click: () => {
+        showMainWindow();
+        mainWindow?.webContents.send("cosmic:navigate", { tab: "profile", action: "check-update" });
+      },
+    },
+    { type: "separator" },
+    {
+      label: "彻底退出 Cosmic vLLM",
+      click: () => {
+        isQuitting = true;
+        app.quit();
+      },
+    },
+  ]);
+  tray.setContextMenu(menu);
+}
+
+function createTray(): void {
+  if (tray) return;
+  try {
+    tray = new Tray(resolveTrayIcon());
+    tray.on("click", () => {
+      if (process.platform !== "darwin") {
+        if (mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible()) {
+          mainWindow.focus();
+        } else {
+          showMainWindow();
+        }
+      }
+    });
+    tray.on("double-click", () => showMainWindow());
+    refreshTrayMenu();
+  } catch {
+    tray = null;
+  }
+}
+
+function registerDesktopIpc(): void {
+  ipcMain.handle("cosmic:open-login", async (event, url: string) => {
+    const target = new URL(url);
+    if (event.sender !== mainWindow?.webContents ||
+        !["https://xn--api-o99fw79b.com", "https://cosmicapi.online"].includes(target.origin) ||
+        target.username || target.password || target.hash || target.pathname !== "/sign-in" ||
+        target.searchParams.get("mode") !== "login" || [...target.searchParams].length !== 2 ||
+        !/^\/desktop-auth\/complete\?state=[\w-]{43}$/.test(target.searchParams.get("redirect") || "")) {
+      throw new Error("登录地址无效");
+    }
+    await shell.openExternal(target.href);
+  });
+
+  ipcMain.removeHandler("cosmic:get-desktop-prefs");
+  ipcMain.handle("cosmic:get-desktop-prefs", () => ({
+    ...desktopPrefs,
+    supported: true,
+  }));
+
+  ipcMain.removeHandler("cosmic:set-desktop-prefs");
+  ipcMain.handle("cosmic:set-desktop-prefs", (_event, patch: Partial<DesktopPrefs>) => {
+    const next: DesktopPrefs = {
+      closeToTray: patch?.closeToTray !== undefined ? Boolean(patch.closeToTray) : desktopPrefs.closeToTray,
+      autoStart: patch?.autoStart !== undefined ? Boolean(patch.autoStart) : desktopPrefs.autoStart,
+    };
+    const autoChanged = next.autoStart !== desktopPrefs.autoStart;
+    saveDesktopPrefs(next);
+    if (autoChanged) applyAutoStart(next.autoStart);
+    refreshTrayMenu();
+    return { ...desktopPrefs, supported: true };
+  });
+
+  ipcMain.removeAllListeners("cosmic:update-tray-status");
+  ipcMain.on("cosmic:update-tray-status", (_event, info: { modelName?: string; status?: string; tunnelConnected?: boolean }) => {
+    trayStatus = {
+      modelName: String(info?.modelName || ""),
+      status: String(info?.status || "idle"),
+      tunnelConnected: Boolean(info?.tunnelConnected),
+    };
+    refreshTrayMenu();
+  });
+
+  ipcMain.removeAllListeners("cosmic:hide-to-tray");
+  ipcMain.on("cosmic:hide-to-tray", () => hideMainWindow());
+
+  ipcMain.removeAllListeners("cosmic:quit-app");
+  ipcMain.on("cosmic:quit-app", () => {
+    isQuitting = true;
+    app.quit();
+  });
+
+  ipcMain.removeHandler("cosmic:open-update-installer");
+  ipcMain.handle("cosmic:open-update-installer", async (_event, filePath: string) => {
+    try {
+      const target = resolve(String(filePath || ""));
+      const allowedRoots = [
+        resolve(join(app.getPath("home"), ".cosmicvllm", "updates")),
+        resolve(join(findProjectRoot(), "var", "updates")),
+      ];
+      if (process.env.COSMICVLLM_DATA_DIR) {
+        allowedRoots.push(resolve(join(process.env.COSMICVLLM_DATA_DIR, "updates")));
+      }
+      const allowed = allowedRoots.includes(dirname(target));
+      if (!allowed || !existsSync(target) || !lstatSync(target).isFile()) {
+        return { ok: false, error: "更新包路径校验未通过或文件不存在" };
+      }
+
+      const lower = target.toLowerCase();
+      const status = await fetch(`http://127.0.0.1:${activeGatewayPort}/api/app/update-status`, {
+        redirect: "error", signal: AbortSignal.timeout(5000),
+      });
+      if (!status.ok) throw new Error("无法复核下载状态");
+      const verified = await status.json() as {
+        status: string; file_path: string; sha256: string; sha256_verified: boolean;
+      };
+      if (verified.status !== "ready" || verified.sha256_verified !== true || typeof verified.sha256 !== "string"
+          || resolve(verified.file_path) !== target) throw new Error("当前安装包未通过服务端验证");
+      await verifyFile(target, verified.sha256);
+
+      if (process.platform === "win32" && lower.endsWith(".exe")) {
+        await verifyWindowsPublisher(target);
+        const error = await shell.openPath(target);
+        if (error) throw new Error(error);
+        return { ok: true, mode: "external-open" };
+      }
+
+      if (process.platform === "darwin" && lower.endsWith(".dmg")) {
+        let appBundle: string | null = null;
+        let cur = resolve(process.execPath);
+        for (let i = 0; i < 8; i += 1) {
+          if (cur.endsWith(".app")) {
+            appBundle = cur;
+            break;
+          }
+          const parent = dirname(cur);
+          if (parent === cur) break;
+          cur = parent;
+        }
+        if (appBundle && app.isPackaged) {
+          const requirement = await verifyMacPublisher(target, appBundle);
+          const helperScript = `
+set -eu
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+PID="$1"
+DMG="$2"
+APP="$3"
+REQ="$4"
+EXPECTED="$5"
+MNT="$(mktemp -d /tmp/cosmic-update.XXXXXXXX)"
+cleanup() {
+  hdiutil detach "$MNT" >/dev/null 2>&1 || true
+  rmdir "$MNT" 2>/dev/null || true
+}
+trap cleanup EXIT
+[ "$(shasum -a 256 "$DMG" | cut -d ' ' -f1)" = "$EXPECTED" ] || exit 4
+hdiutil attach "$DMG" -mountpoint "$MNT" -noautoopen -nobrowse -readonly >/dev/null
+SRC="$MNT/Cosmic vLLM.app"
+[ -d "$SRC" ] && [ ! -L "$SRC" ] || exit 2
+codesign --verify --strict --deep -R "$REQ" "$SRC"
+spctl --assess --type execute "$SRC"
+i=0
+while kill -0 "$PID" 2>/dev/null && [ "$i" -lt 80 ]; do sleep 0.25; i=$((i+1)); done
+if kill -0 "$PID" 2>/dev/null; then exit 5; fi
+STAGE="$(mktemp -d "$(dirname "$APP")/.cosmic-stage.XXXXXXXX")"
+NEW_APP="$STAGE/new.app"
+BAK_APP="$STAGE/old.app"
+ditto "$SRC" "$NEW_APP"
+codesign --verify --deep --strict -R "$REQ" "$NEW_APP"
+mv "$APP" "$BAK_APP"
+if ! mv "$NEW_APP" "$APP"; then
+  mv "$BAK_APP" "$APP"
+  exit 3
+fi
+if ! open -n "$APP"; then
+  mv "$APP" "$NEW_APP"
+  mv "$BAK_APP" "$APP"
+  exit 6
+fi
+rm -rf "$BAK_APP"
+rmdir "$STAGE"
+`;
+          isQuitting = true;
+          stopBackend();
+          app.releaseSingleInstanceLock();
+          const child = spawn("/bin/sh", ["-c", helperScript, "cosmicvllm-updater", String(process.pid), target, appBundle, requirement + ' and identifier "ai.cosmic.vllm"', verified.sha256], {
+            detached: true,
+            stdio: "ignore",
+          });
+          child.unref();
+          setTimeout(() => app.quit(), 250);
+          return { ok: true, mode: "inplace-relaunch" };
+        }
+      }
+
+      // 3. Linux: AppImage atomic replace + relaunch, or .deb elevated pkexec install + relaunch
+      if (process.platform === "linux") {
+        const appImagePath = (process.env.APPIMAGE || "").trim();
+        if (lower.endsWith(".appimage") && appImagePath && existsSync(appImagePath)) {
+          chmodSync(target, 0o755);
+          const stagedTmp = `${appImagePath}.cosmic-new`;
+          copyFileSync(target, stagedTmp);
+          chmodSync(stagedTmp, 0o755);
+          renameSync(stagedTmp, appImagePath);
+          isQuitting = true;
+          stopBackend();
+          app.releaseSingleInstanceLock();
+          const child = spawn(appImagePath, [], {
+            detached: true,
+            stdio: "ignore",
+            env: { ...process.env, APPIMAGE: appImagePath },
+          });
+          child.unref();
+          setTimeout(() => app.quit(), 250);
+          return { ok: true, mode: "inplace-relaunch" };
+        }
+        if (lower.endsWith(".deb")) {
+          const checkPkexec = spawnSync("which", ["pkexec"], { encoding: "utf-8" });
+          if (checkPkexec.status === 0) {
+            const res = spawnSync("pkexec", ["apt-get", "install", "-y", target], { encoding: "utf-8" });
+            if (res.status === 0) {
+              isQuitting = true;
+              stopBackend();
+              app.releaseSingleInstanceLock();
+              app.relaunch();
+              app.quit();
+              return { ok: true, mode: "inplace-relaunch" };
+            }
+          }
+        }
+      }
+
+      if (process.platform !== "linux" || !lower.endsWith(".deb")) throw new Error("更新文件与本机平台不匹配");
+      const errMsg = await shell.openPath(target);
+      if (errMsg) return { ok: false, error: errMsg };
+      return { ok: true, mode: "external-open" };
+    } catch (e) {
+      return { ok: false, error: e instanceof Error ? e.message : String(e) };
+    }
+  });
+}
 
 function resolveAppIcon(): string | undefined {
   const iconFile = process.platform === "win32" ? "icon.ico" : "icon.png";
@@ -72,31 +489,31 @@ function createSplashWindow(): void {
   }
   .card {
     width: 100%; height: 100%;
-    border-radius: 20px;
-    background: #FAF9F5;
-    border: 1px solid #E5E1D8;
-    box-shadow: 0 18px 50px rgba(25, 24, 21, 0.11), inset 0 1px 0 rgba(255, 255, 255, 0.85);
+    border-radius: 24px;
+    background: #F5F5F7;
+    border: 1px solid rgba(0, 0, 0, 0.08);
+    box-shadow: 0 22px 54px rgba(0, 0, 0, 0.14), inset 0 1px 0 rgba(255, 255, 255, 0.96);
     display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 15px;
-    padding: 32px 38px; color: #191815;
+    padding: 32px 38px; color: #1D1D1F;
   }
   .logo {
     width: 68px; height: 68px; border-radius: 16px;
     display: block; object-fit: cover;
-    box-shadow: 0 8px 22px rgba(25, 24, 21, 0.16);
+    box-shadow: 0 8px 22px rgba(0, 0, 0, 0.15);
   }
   .title-row { display: flex; align-items: baseline; gap: 8px; }
   .title {
-    font-family: "Newsreader", "Iowan Old Style", "Songti SC", Georgia, serif;
-    font-size: 24px; font-weight: 500; letter-spacing: -0.02em; color: #191815;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", "Segoe UI Variable Display", "Microsoft YaHei UI", system-ui, sans-serif;
+    font-size: 23px; font-weight: 600; letter-spacing: -0.03em; color: #1D1D1F;
   }
   .ver {
-    font-family: "JetBrains Mono", "SF Mono", ui-monospace, monospace;
-    font-size: 11px; font-weight: 500; color: #7C776C;
-    background: #F1EEE6; border: 1px solid #E3DFD5;
+    font-family: "SF Mono", "JetBrains Mono", ui-monospace, monospace;
+    font-size: 11px; font-weight: 500; color: #6E6E73;
+    background: rgba(0, 0, 0, 0.045); border: 1px solid rgba(0, 0, 0, 0.08);
     border-radius: 999px; padding: 2px 8px;
   }
-  .status { font-size: 12.5px; color: #6B665C; text-align: center; min-height: 18px; }
-  .bar { width: 100%; height: 3px; border-radius: 999px; background: #E7E3DA; overflow: hidden; margin-top: 4px; }
+  .status { font-size: 12.5px; color: #6E6E73; text-align: center; min-height: 18px; }
+  .bar { width: 100%; height: 3px; border-radius: 999px; background: rgba(0, 0, 0, 0.10); overflow: hidden; margin-top: 4px; }
   .bar > div {
     width: 36%; height: 100%; border-radius: 999px;
     background: #C96442;
@@ -130,7 +547,7 @@ function createSplashWindow(): void {
     movable: true,
     center: true,
     show: false,
-    backgroundColor: process.platform === "linux" ? "#FAF9F5" : "#00000000",
+    backgroundColor: process.platform === "linux" ? "#F5F5F7" : "#00000000",
     icon: resolveAppIcon(),
     skipTaskbar: false,
     webPreferences: {
@@ -162,6 +579,7 @@ function buildBackendEnv(isolatedBundled: boolean, pythonCmd?: string): NodeJS.P
     PYTHONUNBUFFERED: "1",
     PYTHONUTF8: "1",
     PYTHONIOENCODING: "utf-8",
+    PYTHONDONTWRITEBYTECODE: "1",
     COSMICVLLM_EDITION:
       process.env.COSMICVLLM_EDITION ||
       (process.platform === "darwin" ? "macos" : process.platform === "linux" ? "linux" : "windows"),
@@ -441,10 +859,7 @@ function canBindHost(port: number, host: string): Promise<boolean> {
 }
 
 async function isTcpPortFree(port: number): Promise<boolean> {
-  // Check BOTH loopback and wildcard (prevents Windows dual-bind false positives when another service holds 127.0.0.1:1234)
-  if (!(await canBindHost(port, "127.0.0.1"))) return false;
-  if (!(await canBindHost(port, "0.0.0.0"))) return false;
-  return true;
+  return canBindHost(port, "127.0.0.1");
 }
 
 async function resolveGatewayPort(preferred: number): Promise<{ port: number; alreadyRunning: boolean }> {
@@ -544,7 +959,7 @@ async function ensureBackend(preferredPort: number): Promise<number> {
     let spawnErr: string | null = null;
     const child = spawnBackendProcess(
       cand.command,
-      [...cand.args, "-m", "cosmicvllm", "serve", "--host", "0.0.0.0", "--port", String(port)],
+      [...cand.args, "-B", "-m", "cosmicvllm", "serve", "--host", "127.0.0.1", "--port", String(port)],
       cwd,
       env,
     );
@@ -574,7 +989,7 @@ async function ensureBackend(preferredPort: number): Promise<number> {
     let spawnErr: string | null = null;
     const child = spawnBackendProcess(
       bootstrappedPy,
-      ["-m", "cosmicvllm", "serve", "--host", "0.0.0.0", "--port", String(port)],
+      ["-B", "-m", "cosmicvllm", "serve", "--host", "127.0.0.1", "--port", String(port)],
       cwd,
       env,
     );
@@ -629,7 +1044,7 @@ function createWindow(port: number): void {
     minWidth: 960,
     minHeight: 640,
     show: false,
-    backgroundColor: "#FAF9F5",
+    backgroundColor: "#F5F5F7",
     title: `Cosmic vLLM v${APP_VERSION}`,
     icon: resolveAppIcon(),
     autoHideMenuBar: true,
@@ -638,7 +1053,7 @@ function createWindow(port: number): void {
           titleBarStyle: "hidden" as const,
           titleBarOverlay: {
             color: "#00000000",
-            symbolColor: "#191815",
+            symbolColor: "#1D1D1F",
             height: 48,
           },
         }
@@ -649,8 +1064,8 @@ function createWindow(port: number): void {
       preload: join(__dirname, "preload.js"),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false,
-      additionalArguments: [`--cosmic-api=http://127.0.0.1:${port}`],
+      sandbox: true,
+      additionalArguments: [`--cosmic-api=http://127.0.0.1:${port}`, `--cosmic-language=${app.getPreferredSystemLanguages()[0] || app.getLocale()}`],
     },
   });
 
@@ -658,13 +1073,13 @@ function createWindow(port: number): void {
   ipcMain.on("cosmic:set-theme", (_event, nextTheme: string) => {
     if (!mainWindow || mainWindow.isDestroyed()) return;
     const isLight = nextTheme !== "dark";
-    mainWindow.setBackgroundColor(isLight ? "#FAF9F5" : "#1F1E1B");
+    mainWindow.setBackgroundColor(isLight ? "#F5F5F7" : "#0C0C0E");
     if (process.platform === "win32" && typeof mainWindow.setTitleBarOverlay === "function") {
       try {
         mainWindow.setTitleBarOverlay({
           color: "#00000000",
-          symbolColor: isLight ? "#191815" : "#E5E1D8",
-          height: 48,
+          symbolColor: isLight ? "#1D1D1F" : "#F5F5F7",
+          height: 54,
         });
       } catch {
         // ignore if unsupported
@@ -688,7 +1103,19 @@ function createWindow(port: number): void {
 
   mainWindow.once("ready-to-show", () => {
     closeSplashWindow();
-    mainWindow?.show();
+    if (!START_HIDDEN) {
+      mainWindow?.show();
+    }
+    refreshTrayMenu();
+  });
+  mainWindow.on("show", () => refreshTrayMenu());
+  mainWindow.on("hide", () => refreshTrayMenu());
+  mainWindow.on("close", (event) => {
+    if (!isQuitting && desktopPrefs.closeToTray) {
+      event.preventDefault();
+      mainWindow?.hide();
+      refreshTrayMenu();
+    }
   });
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
     if (url.startsWith("http://") || url.startsWith("https://")) void shell.openExternal(url);
@@ -703,26 +1130,34 @@ function createWindow(port: number): void {
   }
   mainWindow.on("closed", () => {
     mainWindow = null;
+    refreshTrayMenu();
   });
 }
 
 if (gotSingleInstanceLock) {
   app.on("second-instance", () => {
-    if (mainWindow) {
-      if (mainWindow.isMinimized()) mainWindow.restore();
-      mainWindow.focus();
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      showMainWindow();
     } else if (splashWindow && !splashWindow.isDestroyed()) {
       splashWindow.focus();
+    } else if (activeGatewayPort) {
+      createWindow(activeGatewayPort);
     }
   });
 
   app.whenReady().then(async () => {
-    createSplashWindow();
+    loadDesktopPrefs();
+    registerDesktopIpc();
+    createTray();
+    if (!START_HIDDEN) {
+      createSplashWindow();
+    }
     try {
       activeGatewayPort = await ensureBackend(DEFAULT_GATEWAY_PORT);
     } catch (err) {
       closeSplashWindow();
       dialog.showErrorBox("CosmicVLLM 启动失败", String(err));
+      isQuitting = true;
       app.quit();
       return;
     }
@@ -733,13 +1168,26 @@ if (gotSingleInstanceLock) {
     if (BrowserWindow.getAllWindows().length === 0 && activeGatewayPort) {
       createWindow(activeGatewayPort);
     } else if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.show();
+      showMainWindow();
     }
   });
 
   app.on("window-all-closed", () => {
-    if (process.platform !== "darwin") app.quit();
+    if (!desktopPrefs.closeToTray && process.platform !== "darwin") {
+      isQuitting = true;
+      app.quit();
+    }
   });
-  app.on("before-quit", stopBackend);
-  app.on("will-quit", stopBackend);
+  app.on("before-quit", () => {
+    isQuitting = true;
+    stopBackend();
+  });
+  app.on("will-quit", () => {
+    isQuitting = true;
+    if (tray) {
+      tray.destroy();
+      tray = null;
+    }
+    stopBackend();
+  });
 }

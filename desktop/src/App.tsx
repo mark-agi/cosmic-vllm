@@ -4,6 +4,7 @@ import { useGSAP } from "@gsap/react";
 import { api, formatEngineLabel, getApiBase } from "./lib/api";
 import type {
   AppEdition,
+  AppUpdateCheckResult,
   CosmicAccountStatus,
   DownloadTask,
   EngineCustomConfig,
@@ -24,13 +25,13 @@ import {
   IconChat,
   IconChevronDown,
   IconDiscover,
+  IconDownload,
   IconFinetune,
   IconLock,
   IconLogOut,
   IconModels,
   IconMoon,
   IconPlugins,
-  IconPlus,
   IconSettings,
   IconStop,
   IconSun,
@@ -99,6 +100,8 @@ export const App: React.FC = () => {
   const [downloads, setDownloads] = useState<DownloadTask[]>([]);
   const [loadModalOpen, setLoadModalOpen] = useState(false);
   const [preselectModelId, setPreselectModelId] = useState<string | null>(null);
+  const [updateInfo, setUpdateInfo] = useState<AppUpdateCheckResult | null>(null);
+  const [updateCheckNonce, setUpdateCheckNonce] = useState<number>(0);
 
   const isRemote = Boolean(gateInfo?.is_remote || account?.is_remote);
   const isLoggedIn = Boolean(account?.logged_in);
@@ -132,17 +135,17 @@ export const App: React.FC = () => {
   const toggleTheme = () => setTheme((t) => (t === "dark" ? "light" : "dark"));
 
   const workspaceNav: { id: NavTab; label: string; title: string; icon: React.FC<{ size?: number }> }[] = [
-    { id: "chat", label: "对话", title: "本地大模型对话工作台", icon: IconChat },
-    { id: "media", label: "多模态工坊", title: "口播数字人 · 视频生成 · 语音合成与克隆本地部署", icon: IconVideo },
-    { id: "models", label: "模型库", title: "已下载的本地模型库", icon: IconModels },
-    { id: "discover", label: "模型广场", title: "ModelScope · GitHub · HuggingFace 模型广场", icon: IconDiscover },
-    { id: "calculator", label: "算力计算器", title: "显存占用、Tokens 速度与并发测算", icon: IconCalculator },
+    { id: "chat", label: "对话", title: "本地大模型对话", icon: IconChat },
+    { id: "media", label: "多模态工坊", title: "图片 · 视频 · 语音 · 数字人", icon: IconVideo },
+    { id: "models", label: "模型库", title: "本地模型库", icon: IconModels },
+    { id: "discover", label: "模型广场", title: "开源模型广场", icon: IconDiscover },
+    { id: "calculator", label: "算力计算器", title: "显存与速度测算", icon: IconCalculator },
   ];
 
   const systemNav: { id: NavTab; label: string; title: string; icon: React.FC<{ size?: number }> }[] = [
-    { id: "developer", label: "API 网关", title: "OpenAI 兼容接口 · 内网穿透 · Cosmic Bots 一键接入", icon: IconTerminal },
-    { id: "finetune", label: "模型微调", title: "Cosmic 模型微调工坊", icon: IconFinetune },
-    { id: "plugins", label: "引擎与组件", title: "推理引擎 · 运行环境 · 硬件速度基准矩阵", icon: IconPlugins },
+    { id: "developer", label: "API 网关", title: "接口与内网穿透", icon: IconTerminal },
+    { id: "finetune", label: "模型微调", title: "本地微调", icon: IconFinetune },
+    { id: "plugins", label: "引擎与硬件", title: "引擎、硬件与组件", icon: IconPlugins },
   ];
 
   // Calm entrance animation
@@ -162,7 +165,7 @@ export const App: React.FC = () => {
   );
 
   const checkAccountGate = useCallback(() => {
-    Promise.allSettled([api.accountStatus(), api.gateInfo()]).then(([accRes, gateRes]) => {
+    Promise.allSettled([api.accountStatus(true), api.gateInfo()]).then(([accRes, gateRes]) => {
       if (accRes.status === "fulfilled") setAccount(accRes.value);
       if (gateRes.status === "fulfilled") setGateInfo(gateRes.value);
       setAccountChecked(true);
@@ -206,6 +209,48 @@ export const App: React.FC = () => {
     return () => window.clearInterval(timer);
   }, [canAccessWorkspace, refreshStatic, refreshLive]);
 
+  // Silent background check for new Cosmic vLLM desktop releases
+  useEffect(() => {
+    if (!canAccessWorkspace) return;
+    const t = window.setTimeout(() => {
+      api.appUpdateCheck(edition).then((res) => {
+        setUpdateInfo(res);
+      }).catch(() => {});
+    }, 3200);
+    return () => window.clearTimeout(t);
+  }, [canAccessWorkspace, edition]);
+
+  // Sync live model + tunnel status to OS system tray tooltip & menu
+  useEffect(() => {
+    window.cosmic?.updateTrayStatus?.({
+      modelName: runtime?.model?.name || "",
+      status: runtime?.status || "idle",
+      tunnelConnected: Boolean(tunnel?.connected),
+    });
+  }, [runtime?.model?.name, runtime?.status, tunnel?.connected]);
+
+  // Handle native OS tray navigation & preference toggles
+  useEffect(() => {
+    const offNav = window.cosmic?.onNavigate?.((payload) => {
+      if (payload?.tab === "profile") {
+        setTab("profile");
+        if (payload.action === "check-update") {
+          setUpdateCheckNonce((n) => n + 1);
+        }
+      }
+    });
+    const offPrefs = window.cosmic?.onPrefsChanged?.((prefs) => {
+      api.patchConfig({
+        close_to_tray: prefs.closeToTray,
+        auto_start: prefs.autoStart,
+      }).catch(() => {});
+    });
+    return () => {
+      offNav?.();
+      offPrefs?.();
+    };
+  }, []);
+
   // Fast 800ms runtime progress polling while a model is loading
   useEffect(() => {
     if (!canAccessWorkspace || runtime?.status !== "loading") return;
@@ -247,6 +292,8 @@ export const App: React.FC = () => {
     kv_cache: string;
     speculative: boolean;
     engine_config?: EngineCustomConfig;
+    keep_existing?: boolean;
+    gpu_ids?: string;
   }) => {
     setActiveMode(opts.mode);
     const next = await api.loadModel(opts);
@@ -255,18 +302,29 @@ export const App: React.FC = () => {
     refreshStatic();
   };
 
-  const handleEject = async () => {
-    const next = await api.ejectModel();
+  const handleEject = async (slotId?: string) => {
+    const cleanSlotId = typeof slotId === "string" && slotId.trim() ? slotId.trim() : undefined;
+    const next = await api.ejectModel(cleanSlotId);
+    setRuntime(next);
+    refreshLive();
+  };
+
+  const handleSetPrimarySlot = async (slotId: string) => {
+    const next = await api.setPrimarySlot(slotId);
     setRuntime(next);
     refreshLive();
   };
 
   const primaryGpu = hardware?.gpus?.[0];
-  const vramPct = primaryGpu && primaryGpu.vram_total_mib > 0
-    ? Math.round((primaryGpu.vram_used_mib / primaryGpu.vram_total_mib) * 100)
+  const vramPct = hardware && hardware.total_vram_gib > 0
+    ? Math.round((hardware.used_vram_gib / hardware.total_vram_gib) * 100)
     : 0;
   const ramPct = hardware ? Math.round(hardware.ram.used_pct) : 0;
-  const activeDownloadsCount = downloads.filter((d) => ["queued", "downloading", "verifying"].includes(d.status)).length;
+  const activeDownloadsCount = new Set(
+    downloads
+      .filter((d) => ["queued", "downloading", "verifying"].includes(d.status))
+      .map((d) => `${d.source || "hub"}::${d.repo_id || d.id}`),
+  ).size;
   const pendingComponentsCount = plugins?.pending_required_count || 0;
   const runtimeModeLabel = runtime?.engine_label || formatEngineLabel(runtime?.engine_id, edition);
   const isModelLoaded = runtime?.status === "ready" && Boolean(runtime.model);
@@ -278,44 +336,14 @@ export const App: React.FC = () => {
       : `${getApiBase()}${account.account.avatar_url}`
     : "";
 
-  const currentTabTitle: Record<NavTab, string> = {
-    chat: "对话工作台",
-    media: "多模态工坊",
-    models: "本地模型库",
-    discover: "模型广场",
-    calculator: "算力计算器",
-    developer: "API 网关与穿透",
-    finetune: "模型微调",
-    plugins: "引擎与组件",
-    profile: "账号与偏好设置",
-  };
-
   if (!accountChecked) {
-    return (
-      <div
-        style={{
-          width: "100dvw",
-          height: "100dvh",
-          display: "grid",
-          placeItems: "center",
-          background: "var(--bg-canvas)",
-        }}
-      >
-        <div className="glass-card" style={{ display: "flex", alignItems: "center", gap: 12, padding: "16px 24px" }}>
-          <CosmicLogo size={32} />
-          <span style={{ fontWeight: 500, fontSize: 13.5, color: "var(--ink)" }}>正在连接 Cosmic 账号…</span>
-        </div>
-      </div>
-    );
+    return <div className="signin-screen" role="status" aria-label="正在连接"><CosmicLogo size={80} /></div>;
   }
 
   if (!canAccessWorkspace) {
     return (
       <CosmicLoginGate
-        edition={edition}
         gateInfo={gateInfo}
-        theme={theme}
-        onToggleTheme={toggleTheme}
         onAuthenticated={checkAccountGate}
       />
     );
@@ -323,34 +351,20 @@ export const App: React.FC = () => {
 
   return (
     <div ref={shellRef} className="app-shell">
-      {/* Claude-Style Warm Sand Grouped Sidebar */}
+      {/* Claude × Apple Tahoe Floating Frosted Left Sidebar */}
       <aside className="app-sidebar scroll-area" aria-label="主导航栏">
         <div className="sidebar-brand">
           <button
             type="button"
             className="sidebar-brand-btn"
             onClick={() => setTab("chat")}
-            title={`Cosmic vLLM v3.1.0 · ${edition === "macos" ? "macOS Apple Silicon" : edition === "linux" ? "Linux" : "Windows"}`}
+            title={`Cosmic vLLM v4.0.1 · ${edition === "macos" ? "macOS" : edition === "linux" ? "Linux" : "Windows"}`}
           >
-            <CosmicLogo size={28} />
+            <CosmicLogo size={26} />
             <span className="sidebar-wordmark">Cosmic vLLM</span>
           </button>
-          <span className="brand-version">2.9</span>
+          <span className="brand-version">4.0</span>
         </div>
-
-        <button
-          type="button"
-          className="sidebar-new-btn"
-          onClick={() => {
-            setTab("chat");
-            if (!isModelLoaded && runtime?.status !== "loading") {
-              handleOpenLoadModal();
-            }
-          }}
-        >
-          <IconPlus size={15} />
-          <span>{isModelLoaded ? "新建对话" : "加载本地模型"}</span>
-        </button>
 
         <div className="sidebar-group-label">工作台</div>
         <nav className="sidebar-nav-list" aria-label="工作台导航">
@@ -366,23 +380,21 @@ export const App: React.FC = () => {
                 title={item.title}
                 aria-current={isActive ? "page" : undefined}
               >
-                <Icon size={16} />
+                <Icon size={15} />
                 <span className="sidebar-nav-label">{item.label}</span>
                 {item.id === "models" && models.length > 0 && (
-                  <span className="sidebar-badge">{models.length}</span>
+                  <span className="dock-badge">{models.length}</span>
                 )}
                 {item.id === "discover" && activeDownloadsCount > 0 && (
-                  <span className="sidebar-badge accent">{activeDownloadsCount}</span>
+                  <span className="dock-badge accent">{activeDownloadsCount}</span>
                 )}
               </button>
             );
           })}
         </nav>
 
-        <div className="sidebar-group-label" style={{ marginTop: 10 }}>
-          系统与开发
-        </div>
-        <nav className="sidebar-nav-list" aria-label="系统与开发导航">
+        <div className="sidebar-group-label" style={{ marginTop: 6 }}>系统</div>
+        <nav className="sidebar-nav-list" aria-label="系统导航">
           {systemNav.map((item) => {
             const Icon = item.icon;
             const isActive = tab === item.id;
@@ -395,13 +407,13 @@ export const App: React.FC = () => {
                 title={item.title}
                 aria-current={isActive ? "page" : undefined}
               >
-                <Icon size={16} />
+                <Icon size={15} />
                 <span className="sidebar-nav-label">{item.label}</span>
                 {item.id === "developer" && tunnel?.connected && (
-                  <span className="sidebar-dot" title="内网穿透在线" />
+                  <span className="dock-live-dot" title="内网穿透在线" />
                 )}
                 {item.id === "plugins" && pendingComponentsCount > 0 && (
-                  <span className="sidebar-badge danger" title={`有 ${pendingComponentsCount} 项必装基础组件尚未安装`}>
+                  <span className="dock-badge danger" title={`有 ${pendingComponentsCount} 项必装基础组件尚未安装`}>
                     {pendingComponentsCount}
                   </span>
                 )}
@@ -412,13 +424,12 @@ export const App: React.FC = () => {
 
         <div className="sidebar-spacer" />
 
-        {/* Bottom Account & Settings Card */}
         <div className="sidebar-footer">
           <button
             type="button"
             className={`sidebar-account ${tab === "profile" ? "active" : ""}`}
             onClick={() => setTab("profile")}
-            title="账号中心与偏好设置"
+            title="账号与偏好"
             aria-current={tab === "profile" ? "page" : undefined}
           >
             <span className="sidebar-avatar">
@@ -431,35 +442,28 @@ export const App: React.FC = () => {
             <span className="sidebar-account-meta">
               <div className="sidebar-account-name">{accountDisplayName}</div>
               <div className="sidebar-account-sub">
-                {account?.account?.site === "cn" ? "中国站" : "国际站"} · 个人与设置
+                {account?.account?.site === "cn" ? "中国站" : "国际站"}
               </div>
             </span>
-            <IconSettings size={15} />
+            <IconSettings size={14} />
           </button>
         </div>
       </aside>
 
-      {/* Main Content Column */}
+      {/* Main Column: Whisper-Quiet Topbar + Airy Workspace + Slim Telemetry Bar */}
       <div className="main-col">
         <header className="topbar">
-          <div className="brand-group">
-            <span style={{ fontSize: 13.5, fontWeight: 600, color: "var(--ink)" }}>{currentTabTitle[tab]}</span>
-            <span className="tag" style={{ height: 21, fontSize: 11 }}>
-              {edition === "macos" ? "macOS" : edition === "linux" ? "Linux" : "Windows"}
-            </span>
-          </div>
-
-          <div className="top-center">
+          <div className="topbar-pill-cluster no-drag">
             <button
               type="button"
               className="model-pill"
               onClick={() => handleOpenLoadModal()}
               title={
                 isModelLoaded
-                  ? "模型运行中，点击查看配置或卸载切换"
+                  ? `${runtime.model?.name || ""}（${runtimeModeLabel}）· 点击切换`
                   : runtime?.status === "loading"
-                    ? runtime.load_stage || "正在加载模型…"
-                    : "选择要加载的本地模型与推理模式"
+                    ? runtime.load_stage || "加载中…"
+                    : "选择并加载本地模型"
               }
             >
               <span className={`status-dot ${runtime?.status || "idle"}`} />
@@ -467,13 +471,18 @@ export const App: React.FC = () => {
                 {isModelLoaded && runtime?.model
                   ? runtime.model.name
                   : runtime?.status === "loading"
-                    ? `加载中 ${runtime.load_progress_pct ?? 8}% · ${runtime.model?.name || "…"}`
-                    : "选择本地模型"}
+                    ? `加载中 ${runtime.load_progress_pct ?? 8}%`
+                    : "选择模型"}
               </span>
+              {(runtime?.slots?.length || 0) > 1 && (
+                <span className="dock-badge accent" title={`当前共 ${runtime?.slots?.length} 个模型并发在线`}>
+                  {runtime?.slots?.length} 并发
+                </span>
+              )}
               {runtime?.status === "loading" && (
                 <span
                   style={{
-                    width: 48,
+                    width: 34,
                     height: 4,
                     borderRadius: 99,
                     background: "var(--line-strong)",
@@ -486,58 +495,49 @@ export const App: React.FC = () => {
                     style={{
                       display: "block",
                       height: "100%",
-                      width: `${Math.max(6, Math.min(100, runtime.load_progress_pct ?? 10))}%`,
+                      width: `${Math.max(8, Math.min(100, runtime.load_progress_pct ?? 10))}%`,
                       background: "var(--accent)",
                       transition: "width 0.35s ease",
                     }}
                   />
                 </span>
               )}
-              {isModelLoaded && runtime?.engine_id && (
-                <span className="tag cyan" style={{ height: 21, fontSize: 11 }}>
-                  <IconLock size={10} />
-                  {runtimeModeLabel}
-                </span>
-              )}
-              <IconChevronDown size={14} />
+              <IconChevronDown size={13} />
             </button>
 
             {isModelLoaded && (
               <button
                 type="button"
                 className="btn btn-danger btn-sm"
-                onClick={handleEject}
-                title="卸载模型以释放显存并解锁引擎切换"
+                style={{ minHeight: 30, padding: "0 10px" }}
+                onClick={() => void handleEject()}
+                title="卸载模型释放显存"
               >
-                <IconStop size={11} />
+                <IconStop size={10} />
                 卸载
               </button>
             )}
-          </div>
 
-          <div className="top-right">
-            <button
-              type="button"
-              className="btn btn-sm"
-              onClick={() => setTab("developer")}
-              style={{
-                borderColor: tunnel?.connected ? "rgba(63, 115, 84, 0.3)" : undefined,
-                color: tunnel?.connected ? "var(--ok)" : "var(--ink-secondary)",
-              }}
-              title="查看 API 网关与内网穿透状态"
-            >
-              <span className={`status-dot ${tunnel?.connected ? "ready" : "idle"}`} style={{ width: 6, height: 6 }} />
-              {tunnel?.connected ? "穿透在线" : "内网穿透"}
-            </button>
+            {updateInfo?.has_update && (
+              <button
+                type="button"
+                className="topbar-update-pill"
+                onClick={() => setTab("profile")}
+                title={`发现新版本 v${updateInfo.latest_version}，点击前往一键更新`}
+              >
+                <IconDownload size={12} />
+                <span>新版 v{updateInfo.latest_version}</span>
+              </button>
+            )}
 
             <button
               type="button"
               className="icon-btn"
               onClick={toggleTheme}
-              title={theme === "dark" ? "切换至暖白浅色主题" : "切换至暖炭深色主题"}
+              title={theme === "dark" ? "切换浅色" : "切换深色"}
               aria-label="切换外观主题"
             >
-              {theme === "dark" ? <IconSun size={16} /> : <IconMoon size={16} />}
+              {theme === "dark" ? <IconSun size={15} /> : <IconMoon size={15} />}
             </button>
 
             {account?.logged_in && (
@@ -545,10 +545,10 @@ export const App: React.FC = () => {
                 type="button"
                 className="icon-btn"
                 onClick={handleLogout}
-                title={isRemote ? "锁定当前远程控制台" : "退出当前账号"}
+                title={isRemote ? "锁定控制台" : "退出账号"}
                 aria-label={isRemote ? "锁定控制台" : "退出登录"}
               >
-                {isRemote ? <IconLock size={15} /> : <IconLogOut size={15} />}
+                {isRemote ? <IconLock size={14} /> : <IconLogOut size={14} />}
               </button>
             )}
           </div>
@@ -584,6 +584,7 @@ export const App: React.FC = () => {
                 models={models}
                 onOpenLoadModal={() => handleOpenLoadModal()}
                 onEject={handleEject}
+                onSetPrimary={handleSetPrimarySlot}
                 onRefreshAll={() => {
                   checkAccountGate();
                   refreshLive();
@@ -602,6 +603,7 @@ export const App: React.FC = () => {
                 onLoadModelClick={(id) => handleOpenLoadModal(id)}
                 onEject={handleEject}
                 onOpenMediaTab={openMediaTab}
+                onNavigateDiscover={() => setTab("discover")}
               />
             )}
             {tab === "discover" && (
@@ -652,8 +654,12 @@ export const App: React.FC = () => {
             )}
             {tab === "profile" && (
               <ProfileView
+                edition={edition}
                 isRemote={isRemote}
                 theme={theme}
+                initialUpdateInfo={updateInfo}
+                autoCheckUpdateNonce={updateCheckNonce}
+                onUpdateInfoChange={setUpdateInfo}
                 onToggleTheme={toggleTheme}
                 onRefreshAll={() => {
                   checkAccountGate();
@@ -674,28 +680,26 @@ export const App: React.FC = () => {
                 <>
                   <span style={{ color: "var(--ink)", fontWeight: 600 }}>{primaryGpu.name}</span>
                   <span className="mini-meter" title="Apple 统一内存实时占用">
-                    统一内存 {hardware ? `${hardware.ram.used_gib.toFixed(1)}/${hardware.ram.total_gib.toFixed(0)}G` : `${(primaryGpu.vram_used_mib / 1024).toFixed(1)}/${(primaryGpu.vram_total_mib / 1024).toFixed(0)}G`}
+                    统一内存 {hardware ? `${hardware.ram.used_gib.toFixed(1)}/${hardware.ram.total_gib.toFixed(0)}G` : "—"}
                     <span className="mini-bar">
                       <div style={{ width: `${ramPct}%` }} />
                     </span>
                   </span>
-                  <span>Metal 统一内存直连</span>
                 </>
               ) : (
                 <>
-                  <span style={{ color: "var(--ink)", fontWeight: 600 }}>{primaryGpu.name}</span>
+                  <span style={{ color: "var(--ink)", fontWeight: 600 }}>{hardware && hardware.gpus.length > 1 ? hardware.gpus.length + " 张 GPU" : primaryGpu.name}</span>
                   <span className="mini-meter" title="显存占用">
-                    VRAM {(primaryGpu.vram_used_mib / 1024).toFixed(1)}/{(primaryGpu.vram_total_mib / 1024).toFixed(0)}G
+                    VRAM {hardware?.used_vram_gib.toFixed(1)}/{hardware?.total_vram_gib.toFixed(0)}G
                     <span className="mini-bar">
                       <div style={{ width: `${vramPct}%` }} />
                     </span>
                   </span>
-                  <span>GPU {primaryGpu.utilization_pct}%</span>
-                  <span>{primaryGpu.temperature_c}°C · {Math.round(primaryGpu.power_draw_w)}W</span>
+                  {hardware?.gpus.map(g => <span key={g.index} title={g.name}>GPU {g.index} · {g.utilization_pct}% · {g.temperature_c}°C</span>)}
                 </>
               )
             ) : (
-              <span>{hardware?.cpu_model ? `CPU ${hardware.cpu_model}` : "正在读取硬件遥测…"}</span>
+              <span>{hardware?.cpu_model ? `CPU ${hardware.cpu_model}` : "硬件遥测…"}</span>
             )}
             {hardware && !(hardware.is_apple_silicon || primaryGpu?.unified_memory) && (
               <span className="mini-meter" title="系统内存占用">
@@ -708,16 +712,28 @@ export const App: React.FC = () => {
           </div>
 
           <div className="status-group status-group-right">
+            {isModelLoaded && runtime?.engine_id && (
+              <span className="status-chip">{runtimeModeLabel}</span>
+            )}
             {hardware?.driver_version && (
               <span className="status-chip">
                 {hardware.is_apple_silicon || edition === "macos"
-                  ? `${hardware.driver_version} · Metal`
-                  : `DRV ${hardware.driver_version} · CUDA ${hardware.cuda_version || "12"}`}
+                  ? hardware.driver_version
+                  : `CUDA ${hardware.cuda_version || "12"}`}
               </span>
             )}
-            {tunnel?.connected && <span className="status-chip ok">穿透在线</span>}
+            {tunnel?.connected && (
+              <button
+                type="button"
+                className="status-chip ok"
+                style={{ cursor: "pointer" }}
+                onClick={() => setTab("developer")}
+              >
+                穿透在线
+              </button>
+            )}
             <span className="status-chip brand">
-              {edition === "macos" ? "macOS · 苹果超频引擎" : edition === "linux" ? "Linux 5核 · GPU Unlock" : "Windows 独立版"}
+              {edition === "macos" ? "macOS" : edition === "linux" ? "Linux" : "Windows"}
             </span>
           </div>
         </footer>
@@ -729,10 +745,12 @@ export const App: React.FC = () => {
         models={models}
         engines={engines}
         runtime={runtime}
+        hardware={hardware}
         edition={edition}
         initialModelId={preselectModelId}
         onLoad={handleLoadModel}
         onEject={handleEject}
+        onSetPrimary={handleSetPrimarySlot}
       />
     </div>
   );

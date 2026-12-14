@@ -1,8 +1,20 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import gsap from "gsap";
 import { api, formatEngineLabel } from "../lib/api";
-import type { AppEdition, EngineCustomConfig, EngineInfo, LoadPlanPreview, LocalModel, PerformanceModeId, RuntimeStatus } from "../types";
-import { IconAlertTriangle, IconBolt, IconLock, IconSliders, IconSparkle, IconStop, IconX, ModelAvatar } from "./Icons";
+import { gpuInventoryKey } from "../lib/gpuInventory";
+import type {
+  AppEdition,
+  EngineCustomConfig,
+  EngineInfo,
+  HardwareSnapshot,
+  LoadPlanPreview,
+  LocalModel,
+  PerformanceModeId,
+  RuntimeSlot,
+  RuntimeStatus,
+} from "../types";
+import { IconAlertTriangle, IconBolt, IconCheck, IconLock, IconPlus, IconSliders, IconSparkle, IconStop, IconX, ModelAvatar } from "./Icons";
+import { ApplePillDropdown } from "./ApplePillDropdown";
 
 interface Props {
   open: boolean;
@@ -10,6 +22,7 @@ interface Props {
   models: LocalModel[];
   engines: EngineInfo[];
   runtime: RuntimeStatus | null;
+  hardware?: HardwareSnapshot | null;
   edition: AppEdition;
   initialModelId?: string | null;
   onLoad: (opts: {
@@ -20,8 +33,11 @@ interface Props {
     kv_cache: string;
     speculative: boolean;
     engine_config?: EngineCustomConfig;
+    keep_existing?: boolean;
+    gpu_ids?: string;
   }) => Promise<void>;
-  onEject: () => Promise<void>;
+  onEject: (slotId?: string) => Promise<void>;
+  onSetPrimary?: (slotId: string) => Promise<void>;
 }
 
 const COSMIC_AUTO_ENGINES = new Set(["cosmic_turbo", "cosmic_compress", "cosmic_universe"]);
@@ -29,31 +45,31 @@ const COSMIC_AUTO_ENGINES = new Set(["cosmic_turbo", "cosmic_compress", "cosmic_
 const ENGINE_META: Record<string, { badge: string; desc: string; autoLabel: string; mode: PerformanceModeId }> = {
   cosmic_turbo: {
     badge: "极速自动",
-    desc: "全自动显存/内存分层 · 全 Attention 锁显存 + 热 MoE 专家常驻显卡",
-    autoLabel: "全自动显存分层 + FlashAttention-2 + 智能 KV 压缩",
+    desc: "优先降低首字延迟，显存充足时保留高精度缓存",
+    autoLabel: "优先响应速度",
     mode: "max_speed",
   },
   cosmic_compress: {
     badge: "长文压缩",
-    desc: "极限 Q4 KV 压缩 + 长上下文显存优化，轻松撑起 64K–128K 上下文",
-    autoLabel: "全自动 Q4 KV 压缩 + 省显存路由分层 + 64K 长上下文",
+    desc: "压缩缓存，为长上下文和更大的模型留出空间",
+    autoLabel: "全自动省显存压缩 · 长上下文加速",
     mode: "balanced",
   },
   cosmic_universe: {
     badge: "Linux 专属",
-    desc: "全自动大内存越级调度 + NUMA 多线程亲和，单卡挑战 125B–671B",
-    autoLabel: "全自动大内存越级池化 + NUMA 亲和调度",
+    desc: "使用主机内存和显存协同加载模型",
+    autoLabel: "全自动大内存越级池化",
     mode: "memory_tier",
   },
   standard: {
-    badge: "可调 Config",
-    desc: "Cosmic 通用标准推理核心，兼容全部 GGUF 权重，开放完整高级参数微调",
+    badge: "可调参数",
+    desc: "Cosmic 通用稳态引擎，兼容各类本地模型，开放完整高级参数调节",
     autoLabel: "",
     mode: "balanced",
   },
   vllm: {
-    badge: "可调 Config",
-    desc: "Cosmic 高并发连续批处理引擎，支持显存占比、并行调度等高级配置",
+    badge: "可调参数",
+    desc: "Cosmic 高并发服务引擎，适合多用户同时访问与高吞吐接口调用",
     autoLabel: "",
     mode: "balanced",
   },
@@ -65,10 +81,12 @@ export const LoadModelModal: React.FC<Props> = ({
   models,
   engines,
   runtime,
+  hardware,
   edition,
   initialModelId,
   onLoad,
   onEject,
+  onSetPrimary,
 }) => {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const bodyRef = useRef<HTMLDivElement | null>(null);
@@ -77,6 +95,8 @@ export const LoadModelModal: React.FC<Props> = ({
   const [selectedEngine, setSelectedEngine] = useState<string>("cosmic_turbo");
   const [contextLength, setContextLength] = useState<number>(32768);
   const [speculative, setSpeculative] = useState<boolean>(true);
+  const [appendMode, setAppendMode] = useState<boolean>(false);
+  const [gpuPin, setGpuPin] = useState<string>("");
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
   const [plan, setPlan] = useState<LoadPlanPreview | null>(null);
@@ -96,14 +116,50 @@ export const LoadModelModal: React.FC<Props> = ({
 
   const [vllmGpuUtil, setVllmGpuUtil] = useState<string>("0.88");
   const [vllmDtype, setVllmDtype] = useState<string>("float16");
+  const [vllmPp, setVllmPp] = useState("1");
   const [vllmTp, setVllmTp] = useState<string>("1");
   const [vllmKvDtype, setVllmKvDtype] = useState<string>("auto");
-  const [vllmEager, setVllmEager] = useState<boolean>(true);
+  const [vllmEager, setVllmEager] = useState<boolean>(false);
   const [vllmExtra, setVllmExtra] = useState<string>("");
 
-  const isLocked = runtime?.status === "ready" && Boolean(runtime.model);
-  const isLoading = runtime?.status === "loading";
+  const activeSlots: RuntimeSlot[] = useMemo(() => {
+    if (runtime?.slots && runtime.slots.length > 0) return runtime.slots;
+    if (runtime?.status && runtime.status !== "idle" && runtime.model) {
+      return [
+        {
+          slot_id: runtime.slot_id || "primary",
+          is_primary: true,
+          status: runtime.status as "loading" | "ready" | "error",
+          error: runtime.error,
+          engine_id: runtime.engine_id,
+          engine_label: runtime.engine_label,
+          mode: runtime.mode,
+          backend_url: runtime.backend_url,
+          supports_anthropic_native: runtime.supports_anthropic_native,
+          model: runtime.model,
+          served_model_id: runtime.served_model_id,
+          context_length: runtime.context_length,
+          plan_summary: runtime.plan_summary,
+          plan_warning: runtime.plan_warning,
+          load_progress_pct: runtime.load_progress_pct,
+          load_stage: runtime.load_stage,
+          started_at: runtime.started_at,
+          ready_at: runtime.ready_at,
+          load_seconds: runtime.load_seconds,
+        },
+      ];
+    }
+    return [];
+  }, [runtime]);
+
+  const isLocked = runtime?.status === "ready" && Boolean(runtime.model) && !appendMode;
+  const isLoading = runtime?.status === "loading" && !appendMode;
   const isCosmicAuto = COSMIC_AUTO_ENGINES.has(selectedEngine);
+  const detectedGpus = hardware?.gpus || [];
+  const inventoryKey = gpuInventoryKey(edition, hardware);
+  const selectionKey = selectedEngine + inventoryKey;
+  const previousSelection = useRef(selectionKey);
+  const selectionChanged = previousSelection.current !== selectionKey;
 
   const selectedModel = useMemo(
     () => models.find((m) => m.id === modelId) || models[0] || null,
@@ -112,12 +168,36 @@ export const LoadModelModal: React.FC<Props> = ({
 
   const visibleEngines = useMemo(() => {
     const order =
-      edition === "linux"
-        ? ["cosmic_turbo", "cosmic_compress", "cosmic_universe", "standard", "vllm"]
-        : ["cosmic_turbo", "cosmic_compress", "standard", "vllm"];
+      edition === "macos"
+        ? ["cosmic_turbo", "standard"]
+        : edition === "linux"
+          ? ["cosmic_turbo", "cosmic_compress", "cosmic_universe", "standard", "vllm"]
+          : ["cosmic_turbo", "cosmic_compress", "standard", "vllm"];
     const byId = new Map(engines.map((e) => [e.id, e]));
     return order.map((id) => byId.get(id)).filter((e): e is EngineInfo => Boolean(e));
   }, [engines, edition]);
+
+  const getEngineMeta = (engId: string, fallbackRole: string) => {
+    if (edition === "macos") {
+      if (engId === "cosmic_turbo") {
+        return {
+          badge: "默认推荐",
+          desc: "苹果生态最佳主力模式，自动省内存 KV 压缩，比通用引擎更快且省 ~35% 内存",
+          autoLabel: "苹果生态极速模式 · 自动省内存调度",
+          mode: "max_speed" as PerformanceModeId,
+        };
+      }
+      if (engId === "standard") {
+        return {
+          badge: "全格式兼容",
+          desc: "开箱即跑全网任意 GGUF 模型，秒级冷启，开放全部高级参数可手动微调",
+          autoLabel: "",
+          mode: "balanced" as PerformanceModeId,
+        };
+      }
+    }
+    return ENGINE_META[engId] || { badge: "", desc: fallbackRole, autoLabel: "", mode: "balanced" as PerformanceModeId };
+  };
 
   const fmtCtx = (tokens: number): string => {
     if (tokens >= 1_000_000) {
@@ -163,8 +243,14 @@ export const LoadModelModal: React.FC<Props> = ({
     }
   }, [open]);
 
-  useEffect(() => {
-    if (!open) return;
+  useLayoutEffect(() => {
+    if (!open) {
+      setAppendMode(false);
+      setGpuPin("");
+      setVllmPp("1");
+      setVllmTp("1");
+      return;
+    }
     setErr("");
     const target = models.find((m) => m.id === initialModelId) || runtime?.model || models[0];
     if (target) {
@@ -177,6 +263,14 @@ export const LoadModelModal: React.FC<Props> = ({
       setContextLength(target.is_hybrid_ssm && maxC >= 65536 ? 65536 : Math.min(32768, maxC));
     }
   }, [open, initialModelId, models, runtime?.model?.id]);
+
+  useLayoutEffect(() => {
+    previousSelection.current = selectionKey;
+    setGpuPin("");
+    setVllmPp("1");
+    setVllmTp("1");
+    setPlan(null);
+  }, [selectionKey]);
 
   // Build custom config payload when standard or vllm is selected
   const buildCustomConfig = (): EngineCustomConfig | undefined => {
@@ -199,7 +293,8 @@ export const LoadModelModal: React.FC<Props> = ({
         max_model_len: contextLength,
         gpu_memory_utilization: Math.min(0.98, Math.max(0.3, Number(vllmGpuUtil) || 0.88)),
         dtype: vllmDtype,
-        tensor_parallel_size: Math.max(1, Number(vllmTp) || 1),
+        tensor_parallel_size: gpuPin ? gpuPin.split(",").length : Math.max(1, Number(vllmTp) || 1),
+        pipeline_parallel_size: Math.max(1, Number(vllmPp) || 1),
         kv_cache_dtype: vllmKvDtype,
         enforce_eager: vllmEager,
       };
@@ -211,12 +306,13 @@ export const LoadModelModal: React.FC<Props> = ({
 
   // Live auto-offload plan preview whenever model / engine / context / custom config changes
   useEffect(() => {
-    if (!open || !selectedModel || isLocked || isLoading) return;
+    if (!open || !selectedModel || isLocked || isLoading || (selectionChanged && (gpuPin || vllmTp !== "1" || vllmPp !== "1"))) return;
     let cancelled = false;
     setPlanLoading(true);
     const meta = ENGINE_META[selectedEngine] || ENGINE_META.cosmic_turbo;
     api
       .runtimePlan({
+        gpu_ids: gpuPin || undefined,
         model_id: selectedModel.id,
         mode: meta.mode,
         engine: selectedEngine,
@@ -236,7 +332,7 @@ export const LoadModelModal: React.FC<Props> = ({
     return () => {
       cancelled = true;
     };
-  }, [open, selectedModel?.id, selectedEngine, contextLength, stdNgl, stdNcmoe, stdKv, stdParallel, stdBatch, stdUbatch, isLocked, isLoading]);
+  }, [open, selectedModel?.id, selectedEngine, contextLength, stdNgl, stdNcmoe, stdKv, stdParallel, stdBatch, stdUbatch, gpuPin, vllmTp, vllmPp, inventoryKey, isLocked, isLoading]);
 
   // Poll live logs while loading
   useEffect(() => {
@@ -277,7 +373,10 @@ export const LoadModelModal: React.FC<Props> = ({
         kv_cache: isCosmicAuto ? "auto" : stdKv,
         speculative,
         engine_config: buildCustomConfig(),
+        keep_existing: appendMode,
+        gpu_ids: gpuPin.trim() || undefined,
       });
+      setAppendMode(false);
       // Keep modal open during loading so user immediately sees live loading progress bar!
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e));
@@ -286,11 +385,23 @@ export const LoadModelModal: React.FC<Props> = ({
     }
   };
 
-  const handleEjectNow = async () => {
+  const handleEjectNow = async (slotId?: string) => {
     setBusy(true);
     setErr("");
     try {
-      await onEject();
+      await onEject(slotId);
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleMakePrimary = async (slotId: string) => {
+    if (!onSetPrimary) return;
+    setBusy(true);
+    try {
+      await onSetPrimary(slotId);
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e));
     } finally {
@@ -313,14 +424,17 @@ export const LoadModelModal: React.FC<Props> = ({
     >
       <div ref={bodyRef} className="modal-card">
         <div className="modal-head">
-          <div>
-            <p className="page-eyebrow" style={{ marginBottom: 4 }}>
-              MODEL RUNTIME · {edition === "macos" ? "MACOS APPLE SILICON" : edition === "linux" ? "LINUX EDITION" : "WINDOWS EDITION"}
-            </p>
-            <h2 id="load-model-title" className="modal-title">
-              {isLoading ? "正在加载模型…" : isLocked ? "模型运行中 · 模式已锁定" : "选择要加载的模型与引擎"}
-            </h2>
-          </div>
+          <h2 id="load-model-title" className="modal-title">
+            {isLoading
+              ? "正在加载模型…"
+              : isLocked
+                ? activeSlots.length > 1
+                  ? `模型运行中（${activeSlots.length} 模型并发在线）`
+                  : "模型运行中"
+                : appendMode
+                  ? "并发追加挂载新模型"
+                  : "加载本地模型"}
+          </h2>
           <button type="button" className="btn btn-sm" onClick={handleClose} aria-label="关闭窗口">
             <IconX size={15} />
           </button>
@@ -435,57 +549,113 @@ export const LoadModelModal: React.FC<Props> = ({
               </div>
             </div>
           ) : isLocked && runtime?.model ? (
-            /* MODEL READY & LOCKED STATE */
-            <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+            /* MODEL READY & CONCURRENT MULTI-SLOT POOL VIEW */
+            <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+              {activeSlots.map((slot) => (
+                <div
+                  key={slot.slot_id}
+                  className="glass-card"
+                  style={{
+                    padding: "14px 16px",
+                    borderColor: slot.is_primary ? "var(--accent-border)" : "var(--line)",
+                    background: "var(--surface-panel)",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 10,
+                  }}
+                >
+                  <div style={{ display: "flex", alignItems: "center", gap: 13 }}>
+                    <ModelAvatar
+                      avatarUrl={slot.model?.avatar_url}
+                      vendor={slot.model?.vendor}
+                      name={slot.model?.name || slot.served_model_id || "Model"}
+                      size={44}
+                    />
+                    <div style={{ flex: 1, minWidth: 0 }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                        <span style={{ fontWeight: 600, fontSize: 14.5, color: "var(--ink)", wordBreak: "break-word" }}>
+                          {slot.model?.name || slot.served_model_id}
+                        </span>
+                        {slot.is_primary && <span className="tag ok">默认主模型</span>}
+                      </div>
+                      <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 6 }}>
+                        <span className={`tag ${slot.status === "ready" ? "ok" : "cyan"}`}>
+                          {slot.status === "ready" ? "已就绪" : `加载中 ${slot.load_progress_pct ?? 10}%`}
+                        </span>
+                        <span className="tag cyan">
+                          <IconLock size={11} />
+                          {slot.engine_label || formatEngineLabel(slot.engine_id)}
+                        </span>
+                        {slot.model?.quant && <span className="tag">{slot.model.quant}</span>}
+                        {slot.context_length && <span className="tag">{Math.round(slot.context_length / 1024)}K 上下文</span>}
+                        {slot.gpu_ids && <span className="tag indigo">GPU {slot.gpu_ids}</span>}
+                        {slot.port && <span className="tag" style={{ fontFamily: "var(--font-mono)" }}>:{slot.port}</span>}
+                        {slot.load_seconds != null && <span className="tag">耗时 {slot.load_seconds}s</span>}
+                      </div>
+                    </div>
+                    <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
+                      {!slot.is_primary && onSetPrimary && (
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          disabled={busy}
+                          onClick={() => void handleMakePrimary(slot.slot_id)}
+                        >
+                          <IconCheck size={12} /> 设为默认
+                        </button>
+                      )}
+                      {activeSlots.length > 1 && (
+                        <button
+                          type="button"
+                          className="btn btn-danger btn-sm"
+                          disabled={busy}
+                          onClick={() => void handleEjectNow(slot.slot_id)}
+                        >
+                          <IconStop size={11} /> 卸载此槽
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  {slot.plan_summary && (
+                    <div style={{ fontSize: 12, color: "var(--ink-secondary)", lineHeight: 1.5 }}>
+                      <strong style={{ color: "var(--ink)" }}>
+                        {edition === "macos" ? "统一内存分配：" : "显存/内存分层："}
+                      </strong>
+                      {slot.plan_summary}
+                    </div>
+                  )}
+                </div>
+              ))}
+
               <div
-                className="glass-card"
+                className="glass-card-subtle"
                 style={{
-                  padding: "16px 18px",
-                  borderColor: "var(--accent-border)",
-                  background: "var(--surface-panel)",
+                  padding: "12px 14px",
                   display: "flex",
-                  flexDirection: "column",
-                  gap: 10,
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 12,
+                  flexWrap: "wrap",
                 }}
               >
-                <div style={{ display: "flex", alignItems: "center", gap: 14 }}>
-                  <ModelAvatar
-                    avatarUrl={runtime.model.avatar_url}
-                    vendor={runtime.model.vendor}
-                    name={runtime.model.name}
-                    size={48}
-                  />
-                  <div style={{ flex: 1, minWidth: 0 }}>
-                    <div style={{ fontWeight: 600, fontSize: 15, color: "var(--ink)", wordBreak: "break-word" }}>
-                      {runtime.model.name}
-                    </div>
-                    <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 6 }}>
-                      <span className="tag ok">已就绪</span>
-                      <span className="tag cyan">
-                        <IconLock size={11} />
-                        {runtime.engine_label || formatEngineLabel(runtime.engine_id)}
-                      </span>
-                      <span className="tag">权重 {runtime.model.quant} (文件固定)</span>
-                      {runtime.context_length && <span className="tag">{Math.round(runtime.context_length / 1024)}K 上下文</span>}
-                      {runtime.load_seconds != null && <span className="tag">加载耗时 {runtime.load_seconds}s</span>}
-                    </div>
-                  </div>
+                <div style={{ fontSize: 12.5, color: "var(--ink-secondary)", lineHeight: 1.55 }}>
+                  <strong style={{ color: "var(--ink)" }}>多模型并发部署：</strong>
+                  无需卸载当前模型，可同时挂载第 2、第 3 个模型，API 网关将按请求中的 <code className="md-inline-code">model</code> 名称自动分流。
                 </div>
-                {runtime.plan_summary && (
-                  <div style={{ fontSize: 12.5, color: "var(--ink-secondary)", lineHeight: 1.55 }}>
-                    <strong style={{ color: "var(--ink)" }}>
-                      {edition === "macos" ? "当前统一内存分配：" : "当前显存/内存分层："}
-                    </strong>
-                    {runtime.plan_summary}
-                  </div>
-                )}
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  disabled={busy || models.length === 0}
+                  onClick={() => {
+                    const other = models.find((m) => !activeSlots.some((s) => s.model?.id === m.id));
+                    if (other) setModelId(other.id);
+                    setAppendMode(true);
+                  }}
+                >
+                  <IconPlus size={13} />
+                  并发追加挂载模型
+                </button>
               </div>
-
-              <p style={{ margin: 0, fontSize: 12.5, color: "var(--ink-muted)", lineHeight: 1.6 }}>
-                {edition === "macos"
-                  ? "如需切换模型、调整上下文长度或更换加速模式，请点击下方「卸载模型并释放内存」。"
-                  : "如需切换模型、调整上下文长度或更换加速模式，请点击下方「卸载模型并释放显存」。"}
-              </p>
             </div>
           ) : models.length === 0 ? (
             <div style={{ textAlign: "center", padding: "32px 12px", color: "var(--ink-muted)" }}>
@@ -499,6 +669,56 @@ export const LoadModelModal: React.FC<Props> = ({
           ) : (
             /* CONFIGURATION & AUTO-PLAN FORM */
             <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+              {appendMode && (
+                <div
+                  className="glass-card-subtle"
+                  style={{
+                    padding: "10px 14px",
+                    borderColor: "var(--accent-border)",
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 10,
+                    flexWrap: "wrap",
+                  }}
+                >
+                  <span style={{ fontSize: 12.5, color: "var(--accent)", fontWeight: 600 }}>
+                    并发追加模式：保留当前运行中的 {activeSlots.length} 个模型，分配独立端口同时提供服务
+                  </span>
+                </div>
+              )}
+
+              {edition !== "macos" && detectedGpus.length > 1 && (
+                <fieldset style={{ margin: 0, padding: 0, border: 0, minWidth: 0 }}>
+                  <legend style={{ fontSize: 12, color: "var(--ink-muted)", fontWeight: 600 }}>计算设备</legend>
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 7, marginTop: 8 }}>
+                    <button type="button" className={"btn btn-sm" + (!gpuPin ? " btn-primary" : "")}
+                      aria-pressed={!gpuPin} onClick={() => { setGpuPin(""); setVllmTp("1"); }}>自动</button>
+                    {detectedGpus.map(g => {
+                      const id = String(g.index);
+                      const ids = gpuPin.split(",").filter(Boolean);
+                      const on = ids.includes(id);
+                      const multi = ["standard", "vllm", "cosmic_turbo", "cosmic_compress"].includes(selectedEngine);
+                      return <button key={g.index} type="button" aria-pressed={on}
+                        disabled={selectedEngine === "vllm" && Number(vllmPp) > 1}
+                        className={"btn btn-sm" + (on ? " btn-primary" : "")}
+                        onClick={() => {
+                          const next = on ? ids.filter(x => x !== id) : multi ? [...ids, id] : [id];
+                          setGpuPin(next.join(","));
+                          setVllmTp(String(Math.max(1, next.length)));
+                        }}>GPU {id} · {g.name.replace(/^NVIDIA /, "")} · {(g.vram_free_mib / 1024).toFixed(1)} GiB</button>;
+                    })}
+                  </div>
+                  <div style={{ fontSize: 12, color: "var(--ink-secondary)", marginTop: 7 }}>
+                    {selectedEngine === "standard" ? "可多选，按空闲显存分配模型层。" : selectedEngine === "vllm" ?
+                      (Number(vllmPp) > 1 ? "集群统一分配计算设备。" : "多选启用张量并行。") :
+                      selectedEngine === "cosmic_turbo" ? "可多选，按专核能力使用张量并行或分层。" :
+                      selectedEngine === "cosmic_compress" ? "可多选，按模型和运行核心分配显卡。" :
+                      "此专核仅开放单卡选择。"}
+                  </div>
+                </fieldset>
+              )}
+
               {/* Step 1: Select Local Model + Fixed Quant Info */}
               <div>
                 <label
@@ -507,18 +727,17 @@ export const LoadModelModal: React.FC<Props> = ({
                 >
                   1. 选择本地模型
                 </label>
-                <select
-                  id="model-select"
-                  className="select"
+                <ApplePillDropdown
+                  ariaLabel="选择本地模型"
+                  fullWidth
                   value={selectedModel?.id || ""}
-                  onChange={(e) => setModelId(e.target.value)}
-                >
-                  {models.map((m) => (
-                    <option key={m.id} value={m.id}>
-                      {m.name} · {m.size_gib} GB · {m.quant}
-                    </option>
-                  ))}
-                </select>
+                  onChange={(val) => setModelId(val)}
+                  options={models.map((m) => ({
+                    value: m.id,
+                    label: `${m.name}`,
+                    subtitle: `${m.size_gib} GB · ${m.quant}${m.params ? ` · ${m.params}` : ""}`,
+                  }))}
+                />
 
                 {selectedModel && (
                   <div
@@ -539,7 +758,7 @@ export const LoadModelModal: React.FC<Props> = ({
                     />
                     <div style={{ flex: 1, minWidth: 0 }}>
                       <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
-                        <span className="tag cyan">权重精度：{selectedModel.quant}（文件固定）</span>
+                        <span className="tag cyan">{selectedModel.quant}</span>
                         <span className="tag">{selectedModel.params}</span>
                         <span className="tag">{selectedModel.size_gib} GB</span>
                         {selectedModel.block_count && (
@@ -548,9 +767,6 @@ export const LoadModelModal: React.FC<Props> = ({
                             {selectedModel.expert_count ? ` · ${selectedModel.expert_count} 专家 MoE` : ""}
                           </span>
                         )}
-                      </div>
-                      <div style={{ fontSize: 11.5, color: "var(--ink-muted)", marginTop: 4 }}>
-                        模型文件下载后权重精度即已固定，无需重复选择 Q4/Q8；下方只需选模式与上下文长度即可。
                       </div>
                     </div>
                   </div>
@@ -564,13 +780,15 @@ export const LoadModelModal: React.FC<Props> = ({
                     2. 选择运行引擎与加速模式
                   </span>
                   <span style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
-                    Cosmic 三档全自动调度 · 传统引擎支持手动 Config
+                    {edition === "macos"
+                      ? "苹果生态最佳模式默认 · 通用引擎兼容全网 GGUF 并支持自定义参数"
+                      : "Cosmic 全自动调度 · 通用/高并发引擎支持手动 Config"}
                   </span>
                 </div>
                 <div style={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: 8 }}>
                   {visibleEngines.map((eng) => {
                     const active = selectedEngine === eng.id;
-                    const meta = ENGINE_META[eng.id] || { badge: "", desc: eng.role, autoLabel: "", mode: "balanced" };
+                    const meta = getEngineMeta(eng.id, eng.role);
                     const disabled = !eng.available;
                     const est = plan?.mode_estimates?.[eng.id];
                     return (
@@ -777,14 +995,21 @@ export const LoadModelModal: React.FC<Props> = ({
                         CPU MoE 分层 (-ncmoe)
                         <input className="input" style={{ marginTop: 4, height: 34 }} value={stdNcmoe} onChange={(e) => setStdNcmoe(e.target.value)} placeholder="留空自动计算" />
                       </label>
-                      <label style={{ fontSize: 11.5, color: "var(--ink-secondary)" }}>
-                        KV 缓存压缩（非权重）
-                        <select className="select" style={{ marginTop: 4, height: 34 }} value={stdKv} onChange={(e) => setStdKv(e.target.value)}>
-                          <option value="q4_0">Q4_0（最省显存）</option>
-                          <option value="q8_0">Q8_0（均衡精度）</option>
-                          <option value="f16">FP16（原生无压缩）</option>
-                        </select>
-                      </label>
+                      <div style={{ fontSize: 11.5, color: "var(--ink-secondary)", display: "flex", flexDirection: "column", gap: 4 }}>
+                        <span>KV 缓存压缩（非权重）</span>
+                        <ApplePillDropdown
+                          ariaLabel="KV 缓存压缩"
+                          fullWidth
+                          compact
+                          value={stdKv}
+                          onChange={setStdKv}
+                          options={[
+                            { value: "q4_0", label: "Q4_0（最省显存）" },
+                            { value: "q8_0", label: "Q8_0（均衡精度）" },
+                            { value: "f16", label: "FP16（原生无压缩）" },
+                          ]}
+                        />
+                      </div>
                       <label style={{ fontSize: 11.5, color: "var(--ink-secondary)" }}>
                         并发槽数 (-np)
                         <input className="input" style={{ marginTop: 4, height: 34 }} value={stdParallel} onChange={(e) => setStdParallel(e.target.value)} placeholder="1" />
@@ -817,37 +1042,57 @@ export const LoadModelModal: React.FC<Props> = ({
                         显存占比 (gpu_memory_utilization)
                         <input className="input" style={{ marginTop: 4, height: 34 }} value={vllmGpuUtil} onChange={(e) => setVllmGpuUtil(e.target.value)} placeholder="0.88" />
                       </label>
+                      <div style={{ fontSize: 11.5, color: "var(--ink-secondary)", display: "flex", flexDirection: "column", gap: 4 }}>
+                        <span>计算精度 (dtype)</span>
+                        <ApplePillDropdown
+                          ariaLabel="计算精度"
+                          fullWidth
+                          compact
+                          value={vllmDtype}
+                          onChange={setVllmDtype}
+                          options={[
+                            { value: "float16", label: "float16" },
+                            { value: "bfloat16", label: "bfloat16" },
+                            { value: "auto", label: "auto" },
+                          ]}
+                        />
+                      </div>
                       <label style={{ fontSize: 11.5, color: "var(--ink-secondary)" }}>
-                        计算精度 (dtype)
-                        <select className="select" style={{ marginTop: 4, height: 34 }} value={vllmDtype} onChange={(e) => setVllmDtype(e.target.value)}>
-                          <option value="float16">float16</option>
-                          <option value="bfloat16">bfloat16</option>
-                          <option value="auto">auto</option>
-                        </select>
+                        每节点显卡数 · TP
+                        <input className="input" style={{ marginTop: 4, height: 34 }} type="number" min={1} max={64} disabled={!!gpuPin} value={vllmTp} onChange={(e) => setVllmTp(e.target.value)} placeholder="1" />
                       </label>
-                      <label style={{ fontSize: 11.5, color: "var(--ink-secondary)" }}>
-                        张量并行卡数 (tensor_parallel_size)
-                        <input className="input" style={{ marginTop: 4, height: 34 }} value={vllmTp} onChange={(e) => setVllmTp(e.target.value)} placeholder="1" />
-                      </label>
-                      <label style={{ fontSize: 11.5, color: "var(--ink-secondary)" }}>
-                        KV Cache Dtype
-                        <select className="select" style={{ marginTop: 4, height: 34 }} value={vllmKvDtype} onChange={(e) => setVllmKvDtype(e.target.value)}>
-                          <option value="auto">auto</option>
-                          <option value="fp8">fp8</option>
-                        </select>
-                      </label>
+                      {edition === "linux" && <label style={{ fontSize: 11.5, color: "var(--ink-secondary)" }}>
+                        流水线阶段数 · PP
+                        <input className="input" style={{ marginTop: 4, height: 34 }} type="number" min={1} max={64}
+                          value={vllmPp} onChange={(e) => { setVllmPp(e.target.value); if (Number(e.target.value) > 1) setGpuPin(""); }} />
+                        {Number(vllmPp) > 1 && <span>使用已有私网 Ray 集群，各节点需有相同的模型路径和运行环境。</span>}
+                      </label>}
+                      <div style={{ fontSize: 11.5, color: "var(--ink-secondary)", display: "flex", flexDirection: "column", gap: 4 }}>
+                        <span>KV Cache Dtype</span>
+                        <ApplePillDropdown
+                          ariaLabel="KV Cache Dtype"
+                          fullWidth
+                          compact
+                          value={vllmKvDtype}
+                          onChange={setVllmKvDtype}
+                          options={[
+                            { value: "auto", label: "auto" },
+                            { value: "fp8", label: "fp8" },
+                          ]}
+                        />
+                      </div>
                       <label style={{ gridColumn: "1 / -1", display: "flex", alignItems: "center", gap: 8, fontSize: 12, color: "var(--ink-secondary)", cursor: "pointer" }}>
                         <input type="checkbox" checked={vllmEager} onChange={(e) => setVllmEager(e.target.checked)} />
-                        <span>启用 --enforce-eager（跳过 CUDA Graph 编译，显著加快启动并省显存）</span>
+                        <span>省显存快速启动模式（降低启动耗时与显存峰值，默认关闭以获得更高速度）</span>
                       </label>
                       <label style={{ gridColumn: "1 / -1", fontSize: 11.5, color: "var(--ink-secondary)" }}>
-                        附加 vLLM 参数 (extra_args)
+                        附加高级参数 (extra_args)
                         <input
                           className="input"
                           style={{ marginTop: 4, height: 34, fontFamily: "var(--font-mono)", fontSize: 12 }}
                           value={vllmExtra}
                           onChange={(e) => setVllmExtra(e.target.value)}
-                          placeholder="例如：--enable-chunked-prefill --max-num-seqs 8"
+                          placeholder="留空由系统全自动加速"
                         />
                       </label>
                     </div>
@@ -884,7 +1129,7 @@ export const LoadModelModal: React.FC<Props> = ({
         <div className="modal-foot">
           {isLoading ? (
             <>
-              <button type="button" className="btn btn-danger" disabled={busy} onClick={handleEjectNow}>
+              <button type="button" className="btn btn-danger" disabled={busy} onClick={() => void handleEjectNow()}>
                 <IconStop size={13} />
                 取消加载
               </button>
@@ -897,21 +1142,23 @@ export const LoadModelModal: React.FC<Props> = ({
               <button type="button" className="btn" onClick={handleClose}>
                 保持运行
               </button>
-              <button type="button" className="btn btn-danger" disabled={busy} onClick={handleEjectNow}>
+              <button type="button" className="btn btn-danger" disabled={busy} onClick={() => void handleEjectNow()}>
                 <IconStop size={13} />
                 {busy
                   ? edition === "macos"
                     ? "正在卸载释放内存..."
                     : "正在卸载释放显存..."
-                  : edition === "macos"
-                    ? "卸载模型并释放内存"
-                    : "卸载模型并释放显存"}
+                  : activeSlots.length > 1
+                    ? "卸载全部模型"
+                    : edition === "macos"
+                      ? "卸载模型并释放内存"
+                      : "卸载模型并释放显存"}
               </button>
             </>
           ) : (
             <>
-              <button type="button" className="btn" onClick={handleClose}>
-                取消
+              <button type="button" className="btn" onClick={() => (appendMode ? setAppendMode(false) : handleClose())}>
+                {appendMode ? "返回运行列表" : "取消"}
               </button>
               <button
                 type="button"
@@ -920,7 +1167,7 @@ export const LoadModelModal: React.FC<Props> = ({
                 onClick={handleSubmit}
               >
                 <IconBolt size={14} />
-                {busy ? "正在拉起推理引擎..." : "立即加载模型"}
+                {busy ? "正在拉起推理引擎..." : appendMode ? "并发挂载此模型" : "立即加载模型"}
               </button>
             </>
           )}

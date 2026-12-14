@@ -13,7 +13,18 @@ export type NavTab =
 
 export type PerformanceModeId = "max_speed" | "balanced" | "memory_tier";
 
-export interface GpuInfo {
+export interface GpuIdentity {
+  index?: number;
+  name: string;
+  pci_bus_id?: string;
+  pci_device_id?: string;
+  device_hex?: string;
+  gpu_uuid?: string;
+  compute_available?: boolean;
+  driver_version?: string;
+}
+
+export interface GpuInfo extends GpuIdentity {
   index: number;
   name: string;
   driver_version: string;
@@ -31,6 +42,9 @@ export interface GpuInfo {
   gpu_unlock_supported: boolean;
   gpu_unlock_family: string | null;
   gpu_unlock_status: string;
+  volta_revive_supported?: boolean;
+  hyper_core_supported?: boolean;
+  hyper_core_target?: string | null;
   unified_memory?: boolean;
   vendor?: string;
 }
@@ -41,13 +55,22 @@ export interface HardwareSnapshot {
   os_release: string;
   arch: string;
   is_apple_silicon?: boolean;
+  has_volta_gpu?: boolean;
+  volta_driver_ok?: boolean;
+  hyper_core_target?: string | null;
   cpu_model?: string;
   cpu_count: number;
   cuda_version: string | null;
   driver_version: string | null;
   driver_installed?: boolean;
+  gpu_inventory_complete?: boolean;
+  gpu_driver_degraded?: boolean;
+  nvidia_kernel_flavor?: "open" | "proprietary" | null;
+  gpu_count?: number;
+  compute_gpu_count?: number;
   gpus: GpuInfo[];
-  bare_gpus?: { index: number; name: string; pci_device_id?: string; device_hex?: string; gpu_unlock_supported?: boolean }[];
+  unavailable_gpus?: (GpuIdentity & { index: number; reason?: string })[];
+  bare_gpus?: (GpuIdentity & { index: number; gpu_unlock_supported?: boolean })[];
   total_vram_gib: number;
   free_vram_gib: number;
   used_vram_gib: number;
@@ -87,7 +110,7 @@ export interface LocalModel {
   path: string;
   display_path?: string;
   folder?: string;
-  format: "gguf" | "safetensors" | "mlx";
+  format: "gguf" | "safetensors" | "mlx" | "ninfer";
   quant: string;
   params: string;
   is_moe: boolean;
@@ -122,6 +145,7 @@ export interface EngineCustomConfig {
   gpu_memory_utilization?: number;
   max_model_len?: number;
   tensor_parallel_size?: number;
+  pipeline_parallel_size?: number;
   kv_cache_dtype?: string;
   enforce_eager?: boolean;
   // shared
@@ -252,7 +276,36 @@ export interface PerformanceMode {
   defaults: { context_length: number; kv_cache: string; speculative: boolean };
 }
 
+export interface RuntimeSlot {
+  slot_id: string;
+  is_primary: boolean;
+  status: "loading" | "ready" | "error";
+  error: string;
+  engine_id: string | null;
+  engine_label?: string | null;
+  mode: PerformanceModeId;
+  port?: number;
+  gpu_ids?: string;
+  backend_url: string | null;
+  supports_anthropic_native: boolean;
+  model: LocalModel | null;
+  served_model_id: string | null;
+  context_length?: number | null;
+  options?: Record<string, unknown>;
+  plan_summary?: string;
+  plan_warning?: string;
+  load_progress_pct?: number;
+  load_stage?: string;
+  loaded_gib?: number;
+  target_gib?: number;
+  load_elapsed_s?: number | null;
+  started_at: number | null;
+  ready_at: number | null;
+  load_seconds: number | null;
+}
+
 export interface RuntimeStatus {
+  slot_id?: string | null;
   status: "idle" | "loading" | "ready" | "error";
   error: string;
   engine_id: string | null;
@@ -274,7 +327,15 @@ export interface RuntimeStatus {
   started_at: number | null;
   ready_at: number | null;
   load_seconds: number | null;
+  slots?: RuntimeSlot[];
+  active_count?: number;
+  ready_count?: number;
 }
+
+export type HubSortKey = "default" | "newest" | "downloads" | "likes";
+export type HubSizeTier = "all" | "tiny" | "small" | "medium" | "large" | "xlarge";
+export type HubFormatFilter = "all" | "gguf" | "apple" | "moe";
+export type HubVendorFilter = "all" | "qwen" | "deepseek" | "llama" | "gemma" | "glm" | "minimax" | "mistral";
 
 export interface HubModelItem {
   repo_id: string;
@@ -293,6 +354,11 @@ export interface HubModelItem {
   source: "modelscope" | "github" | "huggingface";
   is_moe: boolean;
   is_gguf: boolean;
+  is_apple_native?: boolean;
+  params_b?: number | null;
+  params_label?: string;
+  size_tier?: string;
+  fit?: FitInfo | null;
   web_url: string;
 }
 
@@ -346,7 +412,10 @@ export interface AddonItem {
   name: string;
   category: string;
   installed: boolean;
+  required?: boolean;
   builtin_ready?: boolean;
+  can_install?: boolean;
+  can_rollback?: boolean;
   available_on_edition: boolean;
   linux_only: boolean;
   requires_sudo?: boolean;
@@ -373,20 +442,64 @@ export interface DriverCheckResult {
   driver_installed: boolean;
   driver_version: string | null;
   cuda_version?: string | null;
-  recommended_package: string;
-  available_packages: string[];
+  status?: string;
+  can_install?: boolean;
+  plan_id?: string;
+  recommended_package?: string;
+  recommended_version?: string;
+  available_packages?: string[];
+  changes?: string[];
   upgrade_suggested?: boolean;
-  gpus: { name: string; pci_device_id?: string }[];
-  message: string;
+  gpus?: GpuIdentity[];
+  message?: string;
 }
 
 export interface AppleFinetuneLossPoint {
   iter: number;
+  step?: number;
   train_loss: number | null;
   val_loss: number | null;
+  reward?: number | null;
+}
+
+export interface FinetuneParadigmItem {
+  id: string;
+  group: "sft" | "vlm" | "rl_online" | "rl_offline" | string;
+  label: string;
+  short: string;
+  desc: string;
+}
+
+export interface FinetuneRewardOption {
+  id: string;
+  label: string;
+  desc: string;
+}
+
+export interface FinetuneJobInfo {
+  paradigm: string;
+  train_type: string;
+  model_path: string;
+  model_name: string;
+  data_dir: string;
+  output_dir: string;
+  adapter_path: string;
+  fused_path: string;
+  current_step: number;
+  total_steps: number;
+  progress_pct: number;
+  train_loss: number | null;
+  eval_loss: number | null;
+  reward: number | null;
+  kl: number | null;
+  history: { step: number; train_loss: number | null; val_loss: number | null; reward: number | null }[];
+  started_at: number | null;
+  finished_at: number | null;
+  can_fuse: boolean;
 }
 
 export interface AppleFinetuneJob {
+  paradigm?: string;
   model_path: string;
   model_name: string;
   data_dir: string;
@@ -398,18 +511,43 @@ export interface AppleFinetuneJob {
   progress_pct: number;
   train_loss: number | null;
   val_loss: number | null;
+  reward?: number | null;
   loss_history: AppleFinetuneLossPoint[];
   started_at: number | null;
   finished_at: number | null;
   can_fuse: boolean;
 }
 
+export interface FinetunePreset {
+  train_type?: string;
+  distributed?: string;
+  gpu_ids?: string;
+  batch_size?: number;
+  grad_accum?: number;
+  lora_rank?: number;
+  lora_alpha?: number;
+  num_layers?: number;
+  max_length?: number;
+  max_seq_length?: number;
+  learning_rate?: number;
+  epochs?: number;
+  max_steps?: number;
+  iters?: number;
+  num_generations?: number;
+  beta?: number;
+  max_completion_length?: number;
+  grad_checkpoint?: boolean;
+  precision?: string;
+  note?: string;
+}
+
 export interface FinetuneStatus {
-  backend?: "apple_mlx" | "webui";
+  backend?: "apple_mlx" | "cosmic_studio" | "webui";
   installed: boolean;
   installing: boolean;
   install_progress: number;
   running: boolean;
+  webui_running?: boolean;
   fusing?: boolean;
   status: "idle" | "installing" | "starting" | "running" | "completed" | "fusing" | "error";
   port: number;
@@ -419,6 +557,11 @@ export interface FinetuneStatus {
   work_dir: string;
   install_logs: string[];
   runtime_logs: string[];
+  capabilities?: Record<string, boolean>;
+  paradigms?: FinetuneParadigmItem[];
+  reward_options?: FinetuneRewardOption[];
+  default_custom_reward?: string;
+  job?: FinetuneJobInfo;
   apple_job?: AppleFinetuneJob;
 }
 
@@ -619,6 +762,8 @@ export interface CosmicProfilePayload {
   origin: string;
   wallet_url: string;
   currency: string;
+  currency_code?: string;
+  usd_exchange_rate?: number;
   quota_per_unit: number;
   account_id: string;
   username: string;
@@ -834,10 +979,23 @@ export interface GatewayApiKeyItem {
   created_at: number;
 }
 
+export interface ChatAttachment {
+  id: string;
+  name: string;
+  kind: "image" | "file";
+  mime: string;
+  sizeBytes: number;
+  dataUrl?: string;
+  extractedText?: string;
+  charCount?: number;
+  truncated?: boolean;
+}
+
 export interface ChatMessage {
   id: string;
   role: "user" | "assistant" | "system";
   content: string;
+  attachments?: ChatAttachment[];
   reasoning?: string;
   tokens?: number;
   tps?: number;
@@ -851,6 +1009,47 @@ export interface ChatSession {
   title: string;
   messages: ChatMessage[];
   updatedAt: number;
+}
+
+export interface AppUpdateCheckResult {
+  ok: boolean;
+  current_version: string;
+  latest_version: string;
+  has_update: boolean;
+  edition: AppEdition;
+  release_notes: string;
+  published_at: string;
+  download_url: string;
+  mirrors?: string[];
+  kind?: string;
+  filename: string;
+  sha256: string;
+  checked_at: number;
+  offline?: boolean;
+  message: string;
+}
+
+export interface AppUpdateStatus {
+  status: "idle" | "downloading" | "ready" | "error";
+  version: string;
+  progress: number;
+  downloaded_bytes: number;
+  total_bytes: number;
+  speed_bps: number;
+  file_path: string;
+  filename: string;
+  sha256_verified: boolean;
+  error: string;
+}
+
+export interface ChatFileExtractResult {
+  ok: boolean;
+  filename: string;
+  kind: "pdf" | "docx" | "text" | string;
+  size_bytes: number;
+  char_count: number;
+  truncated: boolean;
+  text: string;
 }
 
 export interface MediaEngineItem {

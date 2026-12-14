@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import platform
@@ -14,8 +15,10 @@ from pathlib import Path
 from typing import Any
 
 from .config import IS_WINDOWS, CosmicConfig, default_data_dir, has_multi_turboquant
+from .drivers import driver_ready, open_module_blocked, plan_driver
 from .engines.adapters import resolve_edition
-from .hardware import parse_driver_num
+from .hardware import detect_volta_gpu, get_hardware_snapshot, parse_driver_num
+from .runtimes import _scrub_runtime_log
 
 TODESK_LINUX_DEB_URL = "https://dl.todesk.com/linux/todesk-v4.7.2.0-amd64.deb"
 TODESK_WINDOWS_URL = "https://dl.todesk.com/windows/ToDesk_Setup.exe"
@@ -70,6 +73,7 @@ class AddonTaskManager:
 
 
 ADDON_TASKS = AddonTaskManager()
+_DRIVER_LOCK = threading.Lock()
 
 
 def _detect_todesk(edition: str) -> dict[str, Any]:
@@ -192,7 +196,7 @@ def _run_privileged_stream(
 
 
 def check_nvidia_driver(hw: dict[str, Any], edition: str | None = None) -> dict[str, Any]:
-    """Actively probe physical GPU PCI IDs + driver status + ubuntu-drivers recommendation."""
+    """Plan against the complete physical inventory, including offline GPUs."""
     ed = resolve_edition(edition)
     if ed == "macos" or hw.get("is_apple_silicon"):
         gpus = hw.get("gpus") or []
@@ -208,63 +212,7 @@ def check_nvidia_driver(hw: dict[str, Any], edition: str | None = None) -> dict[
             "upgrade_suggested": False,
             "message": f"已检测到 {chip}，macOS Metal 图形加速与统一内存直连已原生就绪，无需额外安装显卡驱动。",
         }
-    gpus = hw.get("gpus") or []
-    bare = hw.get("bare_gpus") or gpus
-    drv_ver = hw.get("driver_version")
-    drv_num = parse_driver_num(drv_ver)
-    available_pkgs: list[str] = []
-    rec_pkg = "nvidia-driver-580-open" if ed == "linux" else "NVIDIA 580+ Game Ready / Studio"
-
-    if ed == "linux" and platform.system().lower() == "linux":
-        try:
-            out = subprocess.check_output(["ubuntu-drivers", "devices"], encoding="utf-8", errors="replace", timeout=12)
-            for line in out.splitlines():
-                m = re.search(r"driver\s*:\s*(\S+)", line)
-                if m:
-                    pkg = m.group(1).strip()
-                    if pkg not in available_pkgs:
-                        available_pkgs.append(pkg)
-                    if "recommended" in line.lower():
-                        rec_pkg = pkg
-        except Exception:
-            pass
-
-    if not bare and not gpus:
-        return {
-            "ok": False,
-            "driver_installed": False,
-            "driver_version": None,
-            "recommended_package": rec_pkg,
-            "available_packages": available_pkgs,
-            "gpus": [],
-            "message": "未在主板 PCIe 总线检测到 NVIDIA 显卡设备。",
-        }
-
-    if gpus and drv_ver:
-        return {
-            "ok": True,
-            "driver_installed": True,
-            "driver_version": drv_ver,
-            "cuda_version": hw.get("cuda_version"),
-            "recommended_package": rec_pkg,
-            "available_packages": available_pkgs,
-            "gpus": gpus,
-            "upgrade_suggested": drv_num < (535.0 if ed == "linux" else 570.0),
-            "message": (
-                f"已检测到 {gpus[0]['name']}，当前驱动 {drv_ver}（CUDA {hw.get('cuda_version') or '已就绪'}），推荐包：{rec_pkg}。"
-            ),
-        }
-
-    return {
-        "ok": True,
-        "driver_installed": False,
-        "driver_version": None,
-        "recommended_package": rec_pkg,
-        "available_packages": available_pkgs,
-        "gpus": bare,
-        "upgrade_suggested": True,
-        "message": f"主板已发现裸卡 {bare[0]['name']}（未安装 NVIDIA 驱动），可点击「一键自动安装驱动」直接完成部署（推荐：{rec_pkg}）。",
-    }
+    return plan_driver(hw, ed)
 
 
 def get_tailscale_status(cfg: CosmicConfig) -> dict[str, Any]:
@@ -326,6 +274,91 @@ def get_tailscale_status(cfg: CosmicConfig) -> dict[str, Any]:
         }
 
 
+def _check_linux_glibc_version() -> tuple[str, bool]:
+    if platform.system().lower() != "linux":
+        return "", False
+    try:
+        lib, ver = platform.libc_ver()
+        if ver:
+            parts = [int(x) for x in ver.split(".")[:2] if x.isdigit()]
+            ok = (parts[0], parts[1]) >= (2, 34) if len(parts) >= 2 else False
+            return f"{lib} {ver}".strip(), ok
+    except Exception:
+        pass
+    return "", False
+
+
+def get_volta_revive_status(
+    hw: dict[str, Any],
+    cfg: CosmicConfig | None = None,
+    edition: str | None = None,
+) -> dict[str, Any]:
+    ed = resolve_edition(edition)
+    gpus = hw.get("bare_gpus") or hw.get("gpus") or []
+    is_linux = ed == "linux"
+    volta_gpus = [
+        g for g in gpus
+        if g.get("volta_revive_supported") or detect_volta_gpu(str(g.get("name") or ""), str(g.get("device_hex") or ""))
+    ]
+    has_volta = bool(hw.get("has_volta_gpu")) or len(volta_gpus) > 0
+    drv_ver = str(hw.get("driver_version") or (gpus[0].get("driver_version") if gpus else "") or "")
+    drv_num = parse_driver_num(drv_ver)
+    driver_ok = (580 <= drv_num < 581 and hw.get("nvidia_kernel_flavor") != "open"
+                 and bool(hw.get("volta_driver_ok", True)) and driver_ready(hw, ed))
+    glibc_str, glibc_ok = _check_linux_glibc_version()
+    if platform.system().lower() != "linux" and is_linux:
+        glibc_ok = True
+
+    vf_bin = None
+    if cfg is not None:
+        vf_bin = cfg.resolved_binaries().get("volta_vf")
+    if not vf_bin:
+        cand = Path.home() / ".local" / "bin" / "vf"
+        if cand.is_file():
+            vf_bin = str(cand)
+    installed = bool(vf_bin and os.path.isfile(vf_bin))
+    active = bool(is_linux and has_volta and installed and driver_ok)
+    needs_driver_upgrade = bool(is_linux and has_volta and not driver_ok)
+    primary_name = volta_gpus[0]["name"] if volta_gpus else (gpus[0]["name"] if gpus else "未检测到 V100 显卡")
+
+    return {
+        "id": "volta_revive",
+        "name": "Cosmic Volta 兼容组件",
+        "platform": "Linux" if is_linux else platform.system(),
+        "platform_supported": is_linux,
+        "hardware_supported": has_volta,
+        "required": False,
+        "can_install": False,
+        "can_rollback": False,
+        "action_label": "已安装" if installed else "暂不提供安装",
+        "installed": installed,
+        "active": active,
+        "driver_version": drv_ver or None,
+        "driver_ok": driver_ok,
+        "min_driver": "R580 专有版",
+        "needs_driver_upgrade": needs_driver_upgrade,
+        "glibc": glibc_str or "glibc 2.34+",
+        "glibc_ok": glibc_ok,
+        "gpu_name": primary_name,
+        "expected_gains": {},
+        "note": (
+            "已检测到本地 Volta 兼容组件和适用驱动。" if active else
+            f"已检测到本地组件，请核对 {primary_name} 的 R580 专有驱动。" if installed and needs_driver_upgrade else
+            "已检测到本地组件，当前环境不适用。" if installed else
+            "Linux Volta 可选组件，暂不提供新安装。"
+        ),
+    }
+
+
+def _rollback_configured() -> bool:
+    try:
+        grub = Path("/etc/default/grub").read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return False
+    return ("gpu_unlock.targets=all" in grub and "module_blacklist=" not in grub
+            and os.path.isfile("/usr/sbin/update-grub"))
+
+
 def get_gpu_unlock_status(hw: dict[str, Any], edition: str | None = None) -> dict[str, Any]:
     ed = resolve_edition(edition)
     gpus = hw.get("gpus") or hw.get("bare_gpus") or []
@@ -353,53 +386,40 @@ def get_gpu_unlock_status(hw: dict[str, Any], edition: str | None = None) -> dic
                         pending_reboot = True
                 except Exception:
                     pending_reboot = False
-    is_active = bool(kernel_loaded and (cmdline_enabled or not pending_reboot))
+    is_active = kernel_loaded
+    installed = is_active or pending_reboot
+    can_rollback = bool(is_linux and real_os.lower() == "linux" and installed and _rollback_configured())
 
     supported_gpus = [g for g in gpus if g.get("gpu_unlock_supported")]
-    primary = gpus[0] if gpus else None
+    open_blocked = open_module_blocked(hw) or (is_linux and hw.get("nvidia_kernel_flavor") != "open")
+    primary = supported_gpus[0] if supported_gpus else (gpus[0] if gpus else None)
 
     return {
         "id": "gpu_unlock",
-        "name": "GPU Unlock（Linux 内核 Tensor Core 解封）",
+        "name": "GPU Unlock",
+        "installed": installed,
+        "required": False,
+        "can_install": False,
+        "can_rollback": can_rollback,
+        "action_label": "本机回滚" if can_rollback else "已安装" if installed else "暂不提供安装",
         "repo": "",
         "platform": "Linux" if is_linux else real_os,
         "platform_supported": is_linux,
-        "hardware_supported": len(supported_gpus) > 0,
+        "hardware_supported": bool(supported_gpus) and not open_blocked,
         "active": is_active,
         "installed_pending_reboot": pending_reboot,
         "gpu_name": primary["name"] if primary else "未检测到 NVIDIA GPU",
         "pci_device_id": primary.get("pci_device_id") if primary else None,
         "gpu_family": primary.get("gpu_unlock_family") if primary else None,
         "support_tier": primary.get("gpu_unlock_status") if primary else "Unsupported",
-        "expected_gains": {
-            "fp16_bf16_gemm": "最高 2.0×",
-            "llm_prefill": "+25% – 55%（长上下文首字提速）",
-            "flash_attention": "+50% – 60%",
-            "llm_decode": "显存带宽主导（无变化）",
-        },
-        "linux_install_commands": [
-            'sudo bash "/opt/Cosmic vLLM/resources/scripts/cosmicvllm-linux-gpu-unlock.sh" install',
-            "sudo reboot",
-        ],
-        "linux_rollback_commands": [
-            'sudo bash "/opt/Cosmic vLLM/resources/scripts/cosmicvllm-linux-gpu-unlock.sh" rollback',
-        ],
+        "expected_gains": {},
+        "linux_install_commands": [],
+        "linux_rollback_commands": [],
         "note": (
-            "GPU Unlock 内核模块已编译安装完成，重启 Ubuntu 后立即生效！"
-            if (is_linux and pending_reboot and not is_active)
-            else (
-                "GPU Unlock 内核解封模块已激活并运行中！"
-                if (is_linux and is_active)
-                else (
-                    "点击上方按钮即可直接后台自动编译安装 GPU Unlock DKMS 内核（本机弹窗授权或穿透输密），无需再手动复制终端命令。"
-                    if is_linux
-                    else (
-                        "Apple Silicon 原生支持 Metal 统一内存全速计算，无需 Linux NVIDIA 内核解封。"
-                        if ed == "macos"
-                        else "GPU Unlock 为 Linux 独立版专属内核功能，Windows 独立版不包含此模块。"
-                    )
-                )
-            )
+            "本机回滚会备份启动设置，重启后禁用 GPU Unlock，保留组件文件。" if can_rollback else
+            "GPU Unlock 模块已加载。" if is_active else
+            "检测到本地 GPU Unlock 文件，模块未加载。" if installed else
+            "Linux 可选组件，暂不提供新安装。"
         ),
     }
 
@@ -448,7 +468,7 @@ def get_doctor_report(cfg: CosmicConfig, hw: dict[str, Any], edition: str | None
                 "id": "gpu",
                 "title": "macOS 图形加速设备",
                 "status": "ok",
-                "value": "macOS Metal 就绪（推荐使用 Apple Silicon M 系列芯片获得 2×–4× 超频提速）",
+                "value": "macOS Metal 就绪（推荐使用 Apple Silicon M 系列芯片获得更低内存占用与更快出字）",
                 "action": None,
             })
         checks.append({
@@ -469,12 +489,11 @@ def get_doctor_report(cfg: CosmicConfig, hw: dict[str, Any], edition: str | None
         })
     else:
         if gpus:
-            g0 = gpus[0]
             checks.append({
                 "id": "gpu",
                 "title": "NVIDIA 独立显卡",
-                "status": "ok",
-                "value": f"{g0['name']} ({round(g0['vram_total_mib']/1024, 1)} GiB · PCIe {g0['pcie_gen']}.0 x{g0['pcie_width']})",
+                "status": "warn" if hw.get("unavailable_gpus") else "ok",
+                "value": " · ".join(f"{g['name']} ({g['vram_total_mib']/1024:.1f} GiB)" for g in gpus),
                 "action": None,
             })
         elif bare:
@@ -494,8 +513,14 @@ def get_doctor_report(cfg: CosmicConfig, hw: dict[str, Any], edition: str | None
                 "action": "check_hardware",
             })
 
-        drv_threshold = 535.0 if ed == "linux" else 570.0
-        if drv_num >= drv_threshold:
+        if hw.get("gpu_inventory_complete") is False:
+            checks.append({"id":"driver", "title":"NVIDIA 驱动", "status":"warn",
+                           "value":"设备枚举不完整，请重新检测。", "action":"check_hardware"})
+        elif hw.get("unavailable_gpus"):
+            checks.append({"id":"driver", "title":"NVIDIA 官方驱动 & CUDA", "status":"warn",
+                "value":" · ".join(f"{g['name']} {g.get('reason', '驱动未就绪')}" for g in hw["unavailable_gpus"]),
+                "action":"install_driver"})
+        elif driver_ready(hw, ed):
             note = ""
             if ed == "linux" and drv_num < 550.0:
                 note = "（可选升级 550+）"
@@ -507,12 +532,11 @@ def get_doctor_report(cfg: CosmicConfig, hw: dict[str, Any], edition: str | None
                 "action": None,
             })
         elif drv_num > 0:
-            min_label = "535.0" if ed == "linux" else "570.0"
             checks.append({
                 "id": "driver",
-                "title": "NVIDIA 驱动版本偏旧",
+                "title": "NVIDIA 驱动需要核对",
                 "status": "warn",
-                "value": f"当前 {drv_str}，建议升级至 ≥ {min_label}",
+                "value": f"当前 {drv_str}，请检查全部显卡与驱动的兼容性。",
                 "action": "upgrade_driver",
             })
         else:
@@ -520,7 +544,7 @@ def get_doctor_report(cfg: CosmicConfig, hw: dict[str, Any], edition: str | None
                 "id": "driver",
                 "title": "NVIDIA 驱动未检测到",
                 "status": "warn",
-                "value": "点击「一键检测并安装驱动」可直接全自动拉取官方驱动",
+                "value": "请先检测所有显卡，再确认驱动方案。",
                 "action": "upgrade_driver",
             })
 
@@ -564,7 +588,7 @@ def get_doctor_report(cfg: CosmicConfig, hw: dict[str, Any], edition: str | None
         "recommended_driver": (
             "macOS Metal 原生免驱"
             if is_mac
-            else ("NVIDIA Linux Open 580+ (DKMS)" if ed == "linux" else "NVIDIA Game Ready / Studio 580+ WHQL")
+            else (f"保留当前驱动 {drv_str}" if driver_ready(hw, ed) else "请检查全部显卡的共同驱动")
         ),
         "checks": checks,
     }
@@ -576,10 +600,11 @@ def get_addons(cfg: CosmicConfig, hw: dict[str, Any], edition: str | None = None
     bins = cfg.resolved_binaries()
     vllm_py = bins.get("vllm_python")
     tq_installed = has_multi_turboquant(vllm_py)
-    drv_ok = parse_driver_num(hw.get("driver_version")) >= (535.0 if ed == "linux" else 570.0)
+    drv_ok = driver_ready(hw, ed)
     bare = hw.get("bare_gpus") or []
     ts = get_tailscale_status(cfg)
     gu = get_gpu_unlock_status(hw, edition=ed)
+    vr = get_volta_revive_status(hw, cfg=cfg, edition=ed)
     td = _detect_todesk(ed)
 
     if ed == "macos":
@@ -589,42 +614,42 @@ def get_addons(cfg: CosmicConfig, hw: dict[str, Any], edition: str | None = None
         return [
             {
                 "id": "cosmic_apple_metal",
-                "name": "Apple Silicon Metal 统一内存直连",
-                "category": "macOS 原生硬件加速",
+                "name": "Apple 芯片原生硬件加速",
+                "category": "macOS 原生加速",
                 "installed": True,
                 "builtin_ready": True,
                 "available_on_edition": True,
                 "linux_only": False,
                 "requires_sudo": False,
-                "summary": "已由 macOS 原生提供 Metal 高带宽统一内存直连，GPU 与 CPU 零拷贝共享权重，无需安装显卡驱动。",
+                "summary": "已自动适配 Apple 芯片统一内存高速通道，无需安装额外驱动，开箱即可流畅运行本地大模型。",
                 "action_label": "已原生就绪",
                 "command": "",
                 "download_url": "",
             },
             {
                 "id": "turboquant",
-                "name": "Cosmic KV 极限压缩与 Radix 缓存",
+                "name": "Cosmic 长文省内存加速",
                 "category": "推理加速附加包",
                 "installed": tq_ready,
                 "builtin_ready": tq_ready,
                 "available_on_edition": True,
                 "linux_only": False,
                 "requires_sudo": False,
-                "summary": "已内置 4-bit KV Cache 压缩与 Radix 前缀硬盘缓存，长文本与多轮对话显存省半、首字极速命中。",
+                "summary": "已内置智能显存压缩与对话缓存复用，长文档和多轮对话大幅省内存、首字响应更快。",
                 "action_label": "已安装 · 自动就绪" if tq_ready else "随 Cosmic 苹果引擎自动就绪",
                 "command": "",
                 "download_url": "",
             },
             {
                 "id": "flash_attention",
-                "name": "Cosmic 苹果投机解码与连续批处理",
+                "name": "Cosmic 苹果极速出字加速",
                 "category": "推理加速附加包",
                 "installed": mlx_ready,
                 "builtin_ready": mlx_ready,
                 "available_on_edition": True,
                 "linux_only": False,
                 "requires_sudo": False,
-                "summary": "针对 Apple M 系列芯片专项优化：启用 MTP 投机解码与融合注意力算子，推理出字速度较常规方案最高翻倍至 3×。",
+                "summary": "专为 Apple 芯片深度优化，出字速度较常规运行最高提升 2–3 倍。",
                 "action_label": "已安装 · 自动就绪" if mlx_ready else "在上方引擎栏一键安装",
                 "command": "",
                 "download_url": "",
@@ -661,26 +686,24 @@ def get_addons(cfg: CosmicConfig, hw: dict[str, Any], edition: str | None = None
     tq_ready = bool(tq_installed or core_ready)
     addons: list[dict[str, Any]] = [
         {
-            "id": "gpu_unlock",
-            "name": "GPU Unlock 内核解封套件",
-            "category": "Linux 专属内核扩展",
-            "installed": gu["active"] if ed == "linux" else False,
+            "id": component["id"],
+            "name": component["name"],
+            "category": "Linux 可选组件",
+            "installed": component["installed"] if ed == "linux" else False,
+            "active": component["active"] if ed == "linux" else False,
+            "required": False,
+            "can_install": False,
+            "can_rollback": component["can_rollback"],
             "available_on_edition": ed == "linux",
             "linux_only": True,
-            "requires_sudo": ed == "linux",
-            "summary": (
-                "一键全自动编译启用消费级显卡 Tensor Core 与 Prefill +38% 提速（无需手敲命令；支持一键安全回滚）。"
-                if ed == "linux"
-                else "消费级 20/30/40 系显卡内核级 Tensor Core 解封（Prefill +38%），基于 Linux DKMS 驱动模块；50 系显卡已原生解锁。Windows 用户可下载 Cosmic vLLM Linux 版在 Linux 算力机上一键启用。"
-            ),
-            "action_label": (
-                ("已激活 · 点击一键回滚" if gu["active"] else "一键自动安装并启用")
-                if ed == "linux"
-                else "Linux 专属 · 获取 Linux 版"
-            ),
+            "requires_sudo": component["can_rollback"],
+            "summary": component["note"],
+            "action_label": component["action_label"] if ed == "linux" else "仅 Linux 可用",
             "command": "",
-            "download_url": "" if ed == "linux" else "https://cosmicagi.cn/software",
-        },
+            "download_url": "",
+        } for component in (vr, gu)
+    ]
+    addons += [
         {
             "id": "nvidia_driver",
             "name": "NVIDIA CUDA 显卡驱动套件",
@@ -690,15 +713,10 @@ def get_addons(cfg: CosmicConfig, hw: dict[str, Any], edition: str | None = None
             "linux_only": False,
             "requires_sudo": ed == "linux",
             "summary": (
-                f"当前驱动：{hw.get('driver_version')} · CUDA {hw.get('cuda_version') or '12+'}。支持一键深度检测驱动状态与自动升级。"
-                if drv_ok
-                else (
-                    f"检测到裸卡 {bare[0]['name']}（无驱动）：点击按钮直接全自动安装推荐 NVIDIA 驱动！"
-                    if bare
-                    else "未检测到驱动：支持一键检查显卡型号并自动拉取安装 NVIDIA 官方驱动。"
-                )
+                f"已识别全部显卡，当前驱动 {hw.get('driver_version')}。"
+                if drv_ok else "将核对所有显卡，包括已接入但驱动尚不可用的设备。"
             ),
-            "action_label": "已就绪 · 检查驱动更新" if drv_ok else "一键检测并自动安装驱动",
+            "action_label": "重新检查驱动" if drv_ok else "检查驱动兼容性",
             "command": "",
             "download_url": "https://www.nvidia.cn/drivers/unix/" if ed == "linux" else "https://www.nvidia.cn/drivers/lookup/",
         },
@@ -717,28 +735,28 @@ def get_addons(cfg: CosmicConfig, hw: dict[str, Any], edition: str | None = None
         },
         {
             "id": "turboquant",
-            "name": "Cosmic KV 极限压缩组件",
+            "name": "Cosmic 显存极限压缩",
             "category": "推理加速附加包",
             "installed": tq_ready,
             "builtin_ready": tq_ready,
             "available_on_edition": True,
             "linux_only": False,
             "requires_sudo": False,
-            "summary": "已内置于 Cosmic 推理核心，自动提供 Q4 / Q8 正交旋转 KV Cache 压缩（最高省 4.7× 显存），无需手动配置。",
+            "summary": "已内置于 Cosmic 推理引擎，自动大幅压缩长对话显存占用（最高省 4.7× 显存），无需手动配置。",
             "action_label": "已安装 · 自动就绪" if tq_ready else "随 Cosmic 核心自动安装",
             "command": "",
             "download_url": "",
         },
         {
             "id": "flash_attention",
-            "name": "Cosmic 融合注意力加速库",
+            "name": "Cosmic 极速响应加速",
             "category": "推理加速附加包",
             "installed": core_ready,
             "builtin_ready": core_ready,
             "available_on_edition": True,
             "linux_only": False,
             "requires_sudo": False,
-            "summary": "已内置并集成至 Cosmic CUDA 核心，推理时自动激活高性能融合注意力内核，降低长文本首字延迟与显存峰值。",
+            "summary": "已内置于 Cosmic 推理引擎，自动降低长文本首字等待时间与显存峰值，让对话更跟手。",
             "action_label": "已安装 · 自动就绪" if core_ready else "随 Cosmic 核心自动安装",
             "command": "",
             "download_url": "",
@@ -760,15 +778,22 @@ def get_addons(cfg: CosmicConfig, hw: dict[str, Any], edition: str | None = None
     return addons
 
 
-def _locate_gpu_unlock_script() -> Path | None:
-    candidates = [
-        Path("/opt/Cosmic vLLM/resources/scripts/cosmicvllm-linux-gpu-unlock.sh"),
-        Path("/opt/CosmicVLLM/resources/scripts/cosmicvllm-linux-gpu-unlock.sh"),
-        Path("/opt/cosmicvllm/scripts/cosmicvllm-linux-gpu-unlock.sh"),
-        Path(__file__).resolve().parent.parent.parent / "scripts" / "cosmicvllm-linux-gpu-unlock.sh",
-        Path(__file__).resolve().parent.parent / "scripts" / "cosmicvllm-linux-gpu-unlock.sh",
-    ]
-    return next((p for p in candidates if p.is_file()), None)
+# Only use the reviewed helper bundled beside this backend, never another
+# installation's copy. Pass the exact verified bytes to bash to avoid re-opening it.
+_GPU_ROLLBACK_SHA256 = "399ef7671a65a7728a610a7a2148e9884308364bc7e26aab8bd80528a6d8fbc9"
+
+
+def _rollback_source() -> str | None:
+    backend = Path(__file__).resolve().parent.parent
+    resources = backend.parent if backend.name == "backend" else backend
+    script = resources / "scripts" / "cosmicvllm-linux-gpu-unlock.sh"
+    try:
+        data = script.read_bytes()
+    except OSError:
+        return None
+    if hashlib.sha256(data).hexdigest() != _GPU_ROLLBACK_SHA256:
+        return None
+    return data.decode("utf-8")
 
 
 def install_addon(
@@ -777,6 +802,7 @@ def install_addon(
     edition: str | None = None,
     sudo_password: str = "",
     is_remote: bool = False,
+    driver_plan: str = "",
 ) -> dict[str, Any]:
     ed = resolve_edition(edition)
     real_os = platform.system().lower()
@@ -786,44 +812,44 @@ def install_addon(
     def _needs_auth() -> bool:
         return real_os == "linux" and not _can_sudo_nopasswd() and not pwd and not _can_pkexec_local(is_remote)
 
-    if addon_id == "gpu_unlock":
-        if ed != "linux" or real_os != "linux":
-            return {"ok": False, "message": "GPU Unlock 自动安装仅支持物理机运行 CosmicVLLM Linux 独立版。"}
-        script = _locate_gpu_unlock_script()
-        if not script:
-            return {"ok": False, "message": "未找到内置 GPU Unlock 脚本，请重新安装 CosmicVLLM Linux .deb 包。"}
+    if addon_id in {"volta_revive", "gpu_unlock"}:
+        return {"ok": False, "can_install": False, "message": "此可选组件暂不提供新安装，已安装的组件仍可识别。"}
+
+    if addon_id == "gpu_unlock_rollback":
+        if is_remote or ed != "linux" or real_os != "linux":
+            return {"ok": False, "message": "请在 Linux 本机确认回滚。"}
+        if not get_gpu_unlock_status({}, edition="linux")["can_rollback"]:
+            return {"ok": False, "message": "未检测到可自动回滚的 GPU Unlock 启动设置。"}
+        source = _rollback_source()
+        if not source:
+            return {"ok": False, "message": "本机回滚脚本未通过完整性校验，未修改启动设置。"}
         if _needs_auth():
             return {
-                "ok": False,
-                "needs_sudo_password": True,
-                "addon_id": addon_id,
-                "message": "需要本机管理员密码来一键安装并激活 GPU Unlock 内核模块（无需打开终端）。",
+                "ok": False, "needs_sudo_password": True, "addon_id": addon_id,
+                "message": "回滚需本机管理员授权。重启后禁用 GPU Unlock，保留已安装文件。",
             }
-        action = "rollback" if os.path.exists("/sys/module/gpu_unlock") else "install"
-        task = ADDON_TASKS.create("gpu_unlock", "GPU Unlock 内核安装" if action == "install" else "GPU Unlock 安全回滚")
+        task = ADDON_TASKS.create(addon_id, "GPU Unlock 本机回滚")
 
         def _worker() -> None:
             nonlocal pwd
-            local_pwd = pwd
-            pwd = ""
             try:
-                ADDON_TASKS.update(task["id"], progress=35, message="正在拉取固件并编译配置 DKMS 内核模块...", append_log=f"执行 {script} {action}")
-                rc = _run_privileged_stream(["bash", str(script), action], task["id"], sudo_password=local_pwd, is_remote=is_remote, timeout_s=900)
-                local_pwd = ""
+                ADDON_TASKS.update(task["id"], progress=35, message="正在备份并更新本机启动设置。")
+                rc = _run_privileged_stream(
+                    ["/bin/bash", "-p", "-c", source, "gpu-unlock", "rollback"], task["id"],
+                    sudo_password=pwd, is_remote=False, timeout_s=300,
+                )
                 if rc == 0:
-                    ADDON_TASKS.update(
-                        task["id"],
-                        status="completed",
-                        progress=100,
-                        reboot_required=True,
-                        message="GPU Unlock 内核配置完成，重启 Ubuntu 后立即生效！",
-                    )
+                    ADDON_TASKS.update(task["id"], status="completed", progress=100, reboot_required=True,
+                                       message="已更新启动设置，重启后请复核 GPU Unlock 状态。")
                 else:
-                    ADDON_TASKS.update(task["id"], status="failed", progress=0, message=f"内核配置退出 (code {rc})，请查看日志")
-            except Exception as e:
-                ADDON_TASKS.update(task["id"], status="failed", progress=0, message=str(e), append_log=f"异常: {e}")
+                    ADDON_TASKS.update(task["id"], status="failed", progress=0,
+                                       message=f"回滚未完成（退出码 {rc}），请核对启动设置。")
+            except Exception as exc:
+                ADDON_TASKS.update(task["id"], status="failed", progress=0, message=_scrub_runtime_log(str(exc)))
+            finally:
+                pwd = ""
 
-        threading.Thread(target=_worker, name="addon-gpu-unlock", daemon=True).start()
+        threading.Thread(target=_worker, name="addon-gpu-unlock-rollback", daemon=True).start()
         return {"ok": True, "task": task, "message": task["message"]}
 
     if addon_id == "nvidia_driver":
@@ -833,29 +859,48 @@ def install_addon(
                     "ok": False,
                     "needs_sudo_password": True,
                     "addon_id": addon_id,
-                    "message": "需要本机管理员密码以全自动检测并安装 NVIDIA 官方驱动。",
+                    "message": "安装已确认的驱动需要本机管理员权限。",
                 }
-            task = ADDON_TASKS.create("nvidia_driver", "NVIDIA 官方驱动自动安装")
+            if not driver_plan:
+                return {"ok": False, "message": "请先检查显卡并确认驱动方案。"}
+            if not _DRIVER_LOCK.acquire(blocking=False):
+                return {"ok": False, "message": "正在处理其他驱动安装任务。"}
 
             def _drv_worker() -> None:
                 nonlocal pwd
-                local_pwd = pwd
-                pwd = ""
                 try:
-                    ADDON_TASKS.update(task["id"], progress=20, message="正在检索适配当前硬件的推荐 NVIDIA 驱动...", append_log="运行 ubuntu-drivers autoinstall")
-                    rc = _run_privileged_stream(["ubuntu-drivers", "autoinstall"], task["id"], sudo_password=local_pwd, is_remote=is_remote, timeout_s=900)
-                    local_pwd = ""
+                    tid = task["id"]
+                    ADDON_TASKS.update(tid, progress=15, message="正在复核所有显卡与软件包变更…")
+                    current = check_nvidia_driver(get_hardware_snapshot(force=True), edition="linux")
+                    if not current.get("can_install") or current.get("plan_id") != driver_plan:
+                        ADDON_TASKS.update(tid, status="failed", progress=0,
+                                           message="设备或驱动方案已变化，请重新检查并确认。")
+                        return
+                    spec = f"{current['recommended_package']}={current['recommended_version']}"
+                    ADDON_TASKS.update(tid, progress=25, message=f"正在安装 {spec}", append_log=spec)
+                    rc = _run_privileged_stream(["/usr/bin/apt-get", "install", "-y", spec], tid,
+                                                sudo_password=pwd, is_remote=is_remote, timeout_s=900)
                     if rc == 0:
-                        ADDON_TASKS.update(task["id"], status="completed", progress=100, reboot_required=True, message="NVIDIA 官方驱动安装完成，重启系统后即可满血调用 CUDA！")
+                        ADDON_TASKS.update(tid, status="completed", progress=100, reboot_required=True,
+                                           message="安装完成。请保存工作，重启系统后重新检测全部显卡。")
                     else:
-                        ADDON_TASKS.update(task["id"], status="failed", progress=0, message=f"驱动安装返回异常 (code {rc})，请检查日志")
+                        ADDON_TASKS.update(tid, status="failed", progress=0, message=f"驱动安装失败 (code {rc})，请检查日志")
                 except Exception as e:
-                    ADDON_TASKS.update(task["id"], status="failed", progress=0, message=str(e), append_log=f"异常: {e}")
+                    ADDON_TASKS.update(task["id"], status="failed", progress=0, message=_scrub_runtime_log(str(e)))
+                finally:
+                    pwd = ""
+                    _DRIVER_LOCK.release()
 
-            threading.Thread(target=_drv_worker, name="addon-nvidia-driver", daemon=True).start()
+            try:
+                task = ADDON_TASKS.create("nvidia_driver", "NVIDIA 驱动安装")
+                threading.Thread(target=_drv_worker, name="addon-nvidia-driver", daemon=True).start()
+            except Exception:
+                _DRIVER_LOCK.release()
+                raise
             return {"ok": True, "task": task, "message": task["message"]}
 
-        # Windows driver flow: winget/open official lookup
+        if ed != "windows" or real_os != "windows":
+            return {"ok": False, "message": "请在对应操作系统上检查驱动。"}
         return {
             "ok": True,
             "open_url": "https://www.nvidia.cn/drivers/lookup/",
@@ -949,6 +994,7 @@ def get_all_plugins(cfg: CosmicConfig, hw: dict[str, Any], edition: str | None =
     tq_installed = bool(has_multi_turboquant(vllm_py) or core_ready)
     doctor = get_doctor_report(cfg, hw, edition=ed)
     gu = get_gpu_unlock_status(hw, edition=ed)
+    vr = get_volta_revive_status(hw, cfg=cfg, edition=ed)
     td = _detect_todesk(ed)
     addons = get_addons(cfg, hw, edition=ed)
 
@@ -958,15 +1004,15 @@ def get_all_plugins(cfg: CosmicConfig, hw: dict[str, Any], edition: str | None =
         if not bins.get("cosmic_mlx"):
             pending_items.append({
                 "id": "cosmic_turbo",
-                "name": "Cosmic 苹果超频引擎",
-                "reason": "一键安装 Apple Silicon 2×–4× 超频推理核心",
+                "name": "Cosmic 苹果极速引擎",
+                "reason": "一键安装 Apple Silicon 苹果生态极速推理核心（更省内存更快）",
             })
     else:
-        if not core_ready:
+        if not core_ready or not (bins.get("freetoken") and bins.get("strata")):
             pending_items.append({
                 "id": "cosmic_core",
-                "name": "Cosmic 推理核心",
-                "reason": "极速狂飙 / 超级压缩 / 通用模式必装",
+                "name": "Cosmic 专属加速引擎（极速狂飙 / 超级压缩）",
+                "reason": "一键自动安装专属引擎，释放满血出字速度与显存压缩",
             })
         drv_check = next((c for c in doctor.get("checks", []) if c.get("id") == "driver"), None)
         if drv_check and drv_check.get("status") != "ok":
@@ -974,12 +1020,6 @@ def get_all_plugins(cfg: CosmicConfig, hw: dict[str, Any], edition: str | None =
                 "id": "nvidia_driver",
                 "name": "NVIDIA CUDA 显卡驱动",
                 "reason": str(drv_check.get("value") or "建议升级至推荐驱动"),
-            })
-        if ed == "linux" and gu.get("hardware_supported") and not gu.get("active"):
-            pending_items.append({
-                "id": "gpu_unlock",
-                "name": "GPU Unlock 内核解封",
-                "reason": "Linux 专属 Tensor Core 提速内核",
             })
         if not td.get("installed"):
             pending_items.append({
@@ -993,6 +1033,7 @@ def get_all_plugins(cfg: CosmicConfig, hw: dict[str, Any], edition: str | None =
         "doctor": doctor,
         "tailscale": get_tailscale_status(cfg),
         "gpu_unlock": gu,
+        "volta_revive": vr,
         "todesk": td,
         "addons": addons,
         "pending_required_count": len(pending_items),
@@ -1000,18 +1041,18 @@ def get_all_plugins(cfg: CosmicConfig, hw: dict[str, Any], edition: str | None =
         "tasks": ADDON_TASKS.list_recent(),
         "turboquant": {
             "id": "turboquant",
-            "name": "KV Cache 显存压缩",
+            "name": "Cosmic 显存压缩",
             "installed": tq_installed,
             "enabled": cfg.turboquant_enabled,
             "active_preset": cfg.turboquant_preset,
             "calc_default": calc_turboquant_vram(64, 8, 128, cfg.context_length),
-            "note": "已内置 Q4 / Q8 / FP16 三档显存压缩，适配长上下文与高并发场景。",
+            "note": "内置多档智能显存压缩，轻松胜任超长上下文与多路并发。",
         },
         "speculative": {
             "id": "speculative",
-            "name": "投机解码加速",
+            "name": "Cosmic 极速出字加速",
             "enabled": cfg.speculative_enabled,
             "method": cfg.speculative_method,
-            "note": "自动启用模型自带 MTP 预测头或块级投机解码，无损提升出字速度。",
+            "note": "全自动无损提速，不降低输出质量即可显著加快出字速度。",
         },
     }

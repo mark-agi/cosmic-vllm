@@ -26,6 +26,7 @@ import {
   IconTrash,
   IconVideo,
 } from "../components/Icons";
+import { ApplePillDropdown } from "../components/ApplePillDropdown";
 
 export type MediaStudioSubTab = "image" | "video" | "speech" | "avatar" | "engines";
 
@@ -518,52 +519,50 @@ export const MediaStudioView: React.FC<Props> = ({ edition, tunnel, initialSubTa
 
   return (
     <div ref={rootRef} className="page-scroll scroll-area" style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-      {/* Header */}
+      {/* Header — Pure, Quiet, Single Serif Title */}
       <div className="page-header">
-        <div>
-          <p className="page-eyebrow">COSMIC MULTIMODAL WORKBENCH</p>
-          <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
-            <h1 className="page-title">多模态工坊</h1>
-            <span className="tag cyan">Windows · Linux · macOS 全平台</span>
-            <span className="tag ok">统一接入 /v1/models 与 API 网关</span>
-          </div>
-          <p className="page-sub">
-            一站式本地部署并调试图片生成、视频生成、语音合成克隆与口播数字人模型，自动按模态调用对应专精推理引擎
-          </p>
-        </div>
+        <h1 className="page-title">多模态工坊</h1>
 
         <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
           {onNavigateDeveloper && (
-            <button type="button" className="btn" onClick={onNavigateDeveloper}>
-              查看全模态 API 网关
+            <button type="button" className="btn btn-sm" onClick={onNavigateDeveloper}>
+              API 网关
             </button>
           )}
-          <button type="button" className="btn" onClick={fetchStatus} title="刷新状态">
+          <button type="button" className="btn btn-sm" onClick={fetchStatus} title="刷新状态">
             <IconRefresh size={14} />
           </button>
         </div>
       </div>
 
-      {/* 5 Clean Tabs */}
-      <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-        {(
-          [
-            { id: "image", label: "图片生成", icon: IconImage },
-            { id: "video", label: "视频生成", icon: IconVideo },
-            { id: "speech", label: "语音与克隆", icon: IconMic },
-            { id: "avatar", label: "口播数字人", icon: IconAvatar },
-            { id: "engines", label: "引擎与模型部署", icon: IconBolt },
-          ] as { id: MediaStudioSubTab; label: string; icon: React.FC<{ size?: number }> }[]
-        ).map((t) => {
-          const Icon = t.icon;
-          const active = subTab === t.id;
-          return (
-            <button key={t.id} type="button" className={`btn ${active ? "btn-primary" : ""}`} onClick={() => setSubTab(t.id)}>
-              <Icon size={14} />
-              {t.label}
-            </button>
-          );
-        })}
+      {/* 5 Clean Frosted Segmented Tabs */}
+      <div>
+        <div className="seg-pills" style={{ flexWrap: "wrap", maxWidth: "100%" }}>
+          {(
+            [
+              { id: "image", label: "图片生成", icon: IconImage },
+              { id: "video", label: "视频生成", icon: IconVideo },
+              { id: "speech", label: "语音与克隆", icon: IconMic },
+              { id: "avatar", label: "口播数字人", icon: IconAvatar },
+              { id: "engines", label: "引擎与模型部署", icon: IconBolt },
+            ] as { id: MediaStudioSubTab; label: string; icon: React.FC<{ size?: number }> }[]
+          ).map((t) => {
+            const Icon = t.icon;
+            const active = subTab === t.id;
+            return (
+              <button
+                key={t.id}
+                type="button"
+                className={`seg-btn ${active ? "active" : ""}`}
+                style={{ display: "inline-flex", alignItems: "center", gap: 6, height: 34, padding: "0 15px" }}
+                onClick={() => setSubTab(t.id)}
+              >
+                <Icon size={14} />
+                {t.label}
+              </button>
+            );
+          })}
+        </div>
       </div>
 
       {toast && (
@@ -580,9 +579,9 @@ export const MediaStudioView: React.FC<Props> = ({ edition, tunnel, initialSubTa
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
               <span style={{ fontWeight: 600, fontSize: 14.5, display: "inline-flex", alignItems: "center", gap: 7 }}>
                 <IconImage size={15} />
-                1. 图片生成参数（FLUX.2 / Z-Image / Qwen-Image）
+                图片生成
               </span>
-              <span className="tag ok">API: /v1/images/generations</span>
+              <span className="tag ok">/v1/images/generations</span>
             </div>
 
             <div style={{ display: "flex", gap: 8 }}>
@@ -594,16 +593,20 @@ export const MediaStudioView: React.FC<Props> = ({ edition, tunnel, initialSubTa
               </button>
             </div>
 
-            <label style={{ display: "flex", flexDirection: "column", gap: 5, fontSize: 12, fontWeight: 600, color: "var(--ink-secondary)" }}>
-              本地图片模型
-              <select className="select" value={imgModel} onChange={(e) => setImgModel(e.target.value)}>
-                {imageModels.map((m) => (
-                  <option key={m.id} value={m.id}>
-                    {m.name} · {m.fit_note} {m.downloaded ? "✓ 已下载" : "（待下载）"}
-                  </option>
-                ))}
-              </select>
-            </label>
+            <div style={{ display: "flex", flexDirection: "column", gap: 5, fontSize: 12, fontWeight: 600, color: "var(--ink-secondary)" }}>
+              <span>本地图片模型</span>
+              <ApplePillDropdown
+                ariaLabel="本地图片模型"
+                fullWidth
+                value={imgModel}
+                onChange={setImgModel}
+                options={imageModels.map((m) => ({
+                  value: m.id,
+                  label: m.name,
+                  subtitle: `${m.fit_note} · ${m.downloaded ? "已下载" : "待下载"}`,
+                }))}
+              />
+            </div>
 
             {imgMode === "i2i" && (
               <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
@@ -644,16 +647,22 @@ export const MediaStudioView: React.FC<Props> = ({ edition, tunnel, initialSubTa
             </label>
 
             <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 10 }}>
-              <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11.5, color: "var(--ink-secondary)" }}>
-                图片尺寸
-                <select className="select" value={imgSize} onChange={(e) => setImgSize(e.target.value)}>
-                  <option value="1024x1024">1024×1024 (1:1)</option>
-                  <option value="1280x720">1280×720 (16:9 横图)</option>
-                  <option value="768x1344">768×1344 (9:16 竖图)</option>
-                  <option value="768x1024">768×1024 (3:4 小红书)</option>
-                  <option value="512x512">512×512 (快速草稿)</option>
-                </select>
-              </label>
+              <div style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11.5, color: "var(--ink-secondary)" }}>
+                <span>图片尺寸</span>
+                <ApplePillDropdown
+                  ariaLabel="图片尺寸"
+                  fullWidth
+                  value={imgSize}
+                  onChange={setImgSize}
+                  options={[
+                    { value: "1024x1024", label: "1024×1024 (1:1)" },
+                    { value: "1280x720", label: "1280×720 (16:9 横图)" },
+                    { value: "768x1344", label: "768×1344 (9:16 竖图)" },
+                    { value: "768x1024", label: "768×1024 (3:4 封面)" },
+                    { value: "512x512", label: "512×512 (快速草稿)" },
+                  ]}
+                />
+              </div>
               <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11.5, color: "var(--ink-secondary)" }}>
                 采样步数
                 <input type="number" className="input" min={1} max={50} value={imgSteps} onChange={(e) => setImgSteps(Number(e.target.value))} />
@@ -682,12 +691,12 @@ export const MediaStudioView: React.FC<Props> = ({ edition, tunnel, initialSubTa
 
           <section className="glass-card ms-card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-              <span style={{ fontWeight: 600, fontSize: 14.5 }}>2. 生成画廊与 API 导出</span>
-              <span className="tag">{imageTasks.length} 张作品</span>
+              <span style={{ fontWeight: 600, fontSize: 14.5 }}>生成画廊</span>
+              <span className="tag">{imageTasks.length}</span>
             </div>
             {renderTaskList(
               imageTasks,
-              "在「引擎与模型部署」一键初始化 Cosmic 图像生成引擎并下载 FLUX.2 Klein / Z-Image / Qwen-Image 权重后，即可本地出图并直接通过 /v1/images/generations 对外提供 API。",
+              "暂无图片记录，初始化引擎并下载模型后即可生成。",
             )}
           </section>
         </div>
@@ -700,9 +709,9 @@ export const MediaStudioView: React.FC<Props> = ({ edition, tunnel, initialSubTa
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
               <span style={{ fontWeight: 600, fontSize: 14.5, display: "inline-flex", alignItems: "center", gap: 7 }}>
                 <IconVideo size={15} />
-                1. 视频生成参数（Wan2.1 / Wan2.2 / LTX-Video）
+                视频生成
               </span>
-              <span className="tag ok">API: /v1/videos</span>
+              <span className="tag ok">/v1/videos</span>
             </div>
 
             <div style={{ display: "flex", gap: 8 }}>
@@ -714,16 +723,20 @@ export const MediaStudioView: React.FC<Props> = ({ edition, tunnel, initialSubTa
               </button>
             </div>
 
-            <label style={{ display: "flex", flexDirection: "column", gap: 5, fontSize: 12, fontWeight: 600, color: "var(--ink-secondary)" }}>
-              本地视频模型
-              <select className="select" value={vidModel} onChange={(e) => setVidModel(e.target.value)}>
-                {videoModels.map((m) => (
-                  <option key={m.id} value={m.id}>
-                    {m.name} · {m.fit_note} {m.downloaded ? "✓ 已下载" : "（待下载）"}
-                  </option>
-                ))}
-              </select>
-            </label>
+            <div style={{ display: "flex", flexDirection: "column", gap: 5, fontSize: 12, fontWeight: 600, color: "var(--ink-secondary)" }}>
+              <span>本地视频模型</span>
+              <ApplePillDropdown
+                ariaLabel="本地视频模型"
+                fullWidth
+                value={vidModel}
+                onChange={setVidModel}
+                options={videoModels.map((m) => ({
+                  value: m.id,
+                  label: m.name,
+                  subtitle: `${m.fit_note} · ${m.downloaded ? "已下载" : "待下载"}`,
+                }))}
+              />
+            </div>
 
             {vidMode === "i2v" && (
               <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
@@ -764,16 +777,22 @@ export const MediaStudioView: React.FC<Props> = ({ edition, tunnel, initialSubTa
             </label>
 
             <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 10 }}>
-              <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11.5, color: "var(--ink-secondary)" }}>
-                分辨率
-                <select className="select" value={vidSize} onChange={(e) => setVidSize(e.target.value)}>
-                  <option value="832x480">832×480 (16:9 轻量)</option>
-                  <option value="480x832">480×832 (9:16 竖屏)</option>
-                  <option value="1280x704">1280×704 (720p)</option>
-                  <option value="1280x720">1280×720 (HD)</option>
-                  <option value="768x512">768×512 (LTX 极速)</option>
-                </select>
-              </label>
+              <div style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11.5, color: "var(--ink-secondary)" }}>
+                <span>分辨率</span>
+                <ApplePillDropdown
+                  ariaLabel="视频分辨率"
+                  fullWidth
+                  value={vidSize}
+                  onChange={setVidSize}
+                  options={[
+                    { value: "832x480", label: "832×480 (16:9 轻量)" },
+                    { value: "480x832", label: "480×832 (9:16 竖屏)" },
+                    { value: "1280x704", label: "1280×704 (720p)" },
+                    { value: "1280x720", label: "1280×720 (HD)" },
+                    { value: "768x512", label: "768×512 (LTX 极速)" },
+                  ]}
+                />
+              </div>
               <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11.5, color: "var(--ink-secondary)" }}>
                 时长（秒）
                 <input type="number" className="input" min={1} max={10} value={vidSeconds} onChange={(e) => setVidSeconds(Number(e.target.value))} />
@@ -802,12 +821,12 @@ export const MediaStudioView: React.FC<Props> = ({ edition, tunnel, initialSubTa
 
           <section className="glass-card ms-card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-              <span style={{ fontWeight: 600, fontSize: 14.5 }}>2. 视频生成队列与成片</span>
-              <span className="tag">{videoTasks.length} 条记录</span>
+              <span style={{ fontWeight: 600, fontSize: 14.5 }}>视频成片</span>
+              <span className="tag">{videoTasks.length}</span>
             </div>
             {renderTaskList(
               videoTasks,
-              "尚未提交视频生成任务。初始化「Cosmic 视频生成引擎」并下载 Wan2.1 / Wan2.2 / LTX 权重后，即可本地渲染 MP4 并通过 /v1/videos 导出 API。",
+              "暂无视频任务，初始化引擎后即可生成。",
             )}
           </section>
         </div>
@@ -826,24 +845,34 @@ export const MediaStudioView: React.FC<Props> = ({ edition, tunnel, initialSubTa
             </div>
 
             <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
-              <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12, color: "var(--ink-secondary)" }}>
-                语音模型
-                <select className="select" value={ttsModel} onChange={(e) => setTtsModel(e.target.value)}>
-                  {speechModels.map((m) => (
-                    <option key={m.id} value={m.id}>{m.name} {m.downloaded ? "✓" : ""}</option>
-                  ))}
-                </select>
-              </label>
-              <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12, color: "var(--ink-secondary)" }}>
-                音色选择
-                <select className="select" value={ttsVoice} onChange={(e) => setTtsVoice(e.target.value)}>
-                  {(status?.voices || []).map((v) => (
-                    <option key={v.id} value={v.id}>
-                      {v.kind === "cloned" ? "★ " : ""}{v.name}
-                    </option>
-                  ))}
-                </select>
-              </label>
+              <div style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12, color: "var(--ink-secondary)" }}>
+                <span>语音模型</span>
+                <ApplePillDropdown
+                  ariaLabel="语音模型"
+                  fullWidth
+                  value={ttsModel}
+                  onChange={setTtsModel}
+                  options={speechModels.map((m) => ({
+                    value: m.id,
+                    label: m.name,
+                    subtitle: m.downloaded ? "已下载就绪" : "待下载",
+                  }))}
+                />
+              </div>
+              <div style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12, color: "var(--ink-secondary)" }}>
+                <span>音色选择</span>
+                <ApplePillDropdown
+                  ariaLabel="音色选择"
+                  fullWidth
+                  value={ttsVoice}
+                  onChange={setTtsVoice}
+                  options={(status?.voices || []).map((v) => ({
+                    value: v.id,
+                    label: v.name,
+                    subtitle: v.kind === "cloned" ? "个人克隆音色" : "内置标准音色",
+                  }))}
+                />
+              </div>
             </div>
 
             <textarea
@@ -855,18 +884,33 @@ export const MediaStudioView: React.FC<Props> = ({ edition, tunnel, initialSubTa
               style={{ resize: "vertical", lineHeight: 1.65 }}
             />
 
-            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10, alignItems: "end" }}>
               <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12, color: "var(--ink-secondary)" }}>
-                语速：{ttsSpeed.toFixed(2)}×
-                <input type="range" min={0.6} max={1.6} step={0.05} value={ttsSpeed} onChange={(e) => setTtsSpeed(Number(e.target.value))} />
+                <span>语速：{ttsSpeed.toFixed(2)}×</span>
+                <input
+                  type="range"
+                  className="cosmic-slider"
+                  min={0.6}
+                  max={1.6}
+                  step={0.05}
+                  value={ttsSpeed}
+                  style={{ "--attr-min": "0.6", "--attr-max": "1.6", "--control-value": String(ttsSpeed) } as React.CSSProperties}
+                  onChange={(e) => setTtsSpeed(Number(e.target.value))}
+                />
               </label>
-              <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12, color: "var(--ink-secondary)" }}>
-                输出格式
-                <select className="select" value={ttsFormat} onChange={(e) => setTtsFormat(e.target.value as "wav" | "mp3")}>
-                  <option value="wav">WAV 无损音质</option>
-                  <option value="mp3">MP3 轻量流媒体</option>
-                </select>
-              </label>
+              <div style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12, color: "var(--ink-secondary)" }}>
+                <span>输出格式</span>
+                <ApplePillDropdown
+                  ariaLabel="音频输出格式"
+                  fullWidth
+                  value={ttsFormat}
+                  onChange={(val) => setTtsFormat(val as "wav" | "mp3")}
+                  options={[
+                    { value: "wav", label: "WAV 无损音质" },
+                    { value: "mp3", label: "MP3 轻量流媒体" },
+                  ]}
+                />
+              </div>
             </div>
 
             <button type="button" className="btn btn-primary" disabled={busy} onClick={handleSynthesize}>
@@ -946,15 +990,27 @@ export const MediaStudioView: React.FC<Props> = ({ edition, tunnel, initialSubTa
                 <span className="tag ok">API: /v1/audio/transcriptions</span>
               </div>
               <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
-                <select className="select" style={{ width: 120 }} value={asrLang} onChange={(e) => setAsrLang(e.target.value)}>
-                  <option value="zh">中文</option>
-                  <option value="en">English</option>
-                  <option value="">自动识别</option>
-                </select>
-                <select className="select" style={{ width: 130 }} value={asrFormat} onChange={(e) => setAsrFormat(e.target.value as "json" | "srt")}>
-                  <option value="json">纯文本 JSON</option>
-                  <option value="srt">SRT 时间轴字幕</option>
-                </select>
+                <ApplePillDropdown
+                  ariaLabel="识别语言"
+                  minMenuWidth={130}
+                  value={asrLang}
+                  onChange={setAsrLang}
+                  options={[
+                    { value: "zh", label: "中文" },
+                    { value: "en", label: "English" },
+                    { value: "", label: "自动识别" },
+                  ]}
+                />
+                <ApplePillDropdown
+                  ariaLabel="转写格式"
+                  minMenuWidth={155}
+                  value={asrFormat}
+                  onChange={(val) => setAsrFormat(val as "json" | "srt")}
+                  options={[
+                    { value: "json", label: "纯文本 JSON" },
+                    { value: "srt", label: "SRT 时间轴字幕" },
+                  ]}
+                />
                 <label className="btn btn-primary" style={{ cursor: "pointer" }}>
                   <IconMic size={13} /> 上传音频开始转写
                   <input type="file" accept="audio/*,video/*" style={{ display: "none" }} onChange={handleUploadAsr} />
@@ -977,9 +1033,9 @@ export const MediaStudioView: React.FC<Props> = ({ edition, tunnel, initialSubTa
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
               <span style={{ fontWeight: 600, fontSize: 14.5, display: "inline-flex", alignItems: "center", gap: 7 }}>
                 <IconAvatar size={15} />
-                1. 神经口播数字人配置（实时唇形 / 单图全驱动 / 超清影视）
+                口播数字人
               </span>
-              <span className="tag ok">API: /v1/digital-human/generations</span>
+              <span className="tag ok">/v1/digital-human/generations</span>
             </div>
 
             <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
@@ -1047,16 +1103,20 @@ export const MediaStudioView: React.FC<Props> = ({ edition, tunnel, initialSubTa
               </div>
             </div>
 
-            <label style={{ display: "flex", flexDirection: "column", gap: 5, fontSize: 12, fontWeight: 600, color: "var(--ink-secondary)" }}>
-              口播数字人模型
-              <select className="select" value={dhModel} onChange={(e) => setDhModel(e.target.value)}>
-                {avatarModels.map((m) => (
-                  <option key={m.id} value={m.id}>
-                    {m.name} · {m.fit_note} {m.downloaded ? "✓ 已下载" : "（待下载）"}
-                  </option>
-                ))}
-              </select>
-            </label>
+            <div style={{ display: "flex", flexDirection: "column", gap: 5, fontSize: 12, fontWeight: 600, color: "var(--ink-secondary)" }}>
+              <span>口播数字人模型</span>
+              <ApplePillDropdown
+                ariaLabel="口播数字人模型"
+                fullWidth
+                value={dhModel}
+                onChange={setDhModel}
+                options={avatarModels.map((m) => ({
+                  value: m.id,
+                  label: m.name,
+                  subtitle: `${m.fit_note} · ${m.downloaded ? "已下载" : "待下载"}`,
+                }))}
+              />
+            </div>
 
             <div style={{ display: "flex", gap: 8 }}>
               <button type="button" className={`btn btn-sm ${dhInputMode === "text" ? "btn-primary" : ""}`} onClick={() => setDhInputMode("text")}>
@@ -1078,24 +1138,33 @@ export const MediaStudioView: React.FC<Props> = ({ edition, tunnel, initialSubTa
                   style={{ resize: "vertical", lineHeight: 1.6 }}
                 />
                 <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
-                  <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11.5, color: "var(--ink-secondary)" }}>
-                    播报音色（支持克隆音）
-                    <select className="select" value={dhVoice} onChange={(e) => setDhVoice(e.target.value)}>
-                      {(status?.voices || []).map((v) => (
-                        <option key={v.id} value={v.id}>
-                          {v.kind === "cloned" ? "★ " : ""}{v.name}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                  <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11.5, color: "var(--ink-secondary)" }}>
-                    配音模型
-                    <select className="select" value={dhTtsModel} onChange={(e) => setDhTtsModel(e.target.value)}>
-                      {speechModels.map((m) => (
-                        <option key={m.id} value={m.id}>{m.name}</option>
-                      ))}
-                    </select>
-                  </label>
+                  <div style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11.5, color: "var(--ink-secondary)" }}>
+                    <span>播报音色（支持克隆音）</span>
+                    <ApplePillDropdown
+                      ariaLabel="播报音色"
+                      fullWidth
+                      value={dhVoice}
+                      onChange={setDhVoice}
+                      options={(status?.voices || []).map((v) => ({
+                        value: v.id,
+                        label: v.name,
+                        subtitle: v.kind === "cloned" ? "个人克隆音色" : "内置标准音色",
+                      }))}
+                    />
+                  </div>
+                  <div style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11.5, color: "var(--ink-secondary)" }}>
+                    <span>配音模型</span>
+                    <ApplePillDropdown
+                      ariaLabel="配音模型"
+                      fullWidth
+                      value={dhTtsModel}
+                      onChange={setDhTtsModel}
+                      options={speechModels.map((m) => ({
+                        value: m.id,
+                        label: m.name,
+                      }))}
+                    />
+                  </div>
                 </div>
               </>
             ) : (
@@ -1121,22 +1190,34 @@ export const MediaStudioView: React.FC<Props> = ({ edition, tunnel, initialSubTa
             )}
 
             <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
-              <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11.5, color: "var(--ink-secondary)" }}>
-                画面比例
-                <select className="select" value={dhAspect} onChange={(e) => setDhAspect(e.target.value as "9:16" | "16:9" | "1:1")}>
-                  <option value="9:16">9:16 竖屏口播</option>
-                  <option value="16:9">16:9 横屏解说</option>
-                  <option value="1:1">1:1 方形</option>
-                </select>
-              </label>
-              <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11.5, color: "var(--ink-secondary)" }}>
-                输出分辨率
-                <select className="select" value={dhResolution} onChange={(e) => setDhResolution(e.target.value as "480p" | "720p" | "1080p")}>
-                  <option value="720p">720p 高清</option>
-                  <option value="1080p">1080p 超清</option>
-                  <option value="480p">480p 极速</option>
-                </select>
-              </label>
+              <div style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11.5, color: "var(--ink-secondary)" }}>
+                <span>画面比例</span>
+                <ApplePillDropdown
+                  ariaLabel="画面比例"
+                  fullWidth
+                  value={dhAspect}
+                  onChange={(val) => setDhAspect(val as "9:16" | "16:9" | "1:1")}
+                  options={[
+                    { value: "9:16", label: "9:16 竖屏口播" },
+                    { value: "16:9", label: "16:9 横屏解说" },
+                    { value: "1:1", label: "1:1 方形" },
+                  ]}
+                />
+              </div>
+              <div style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11.5, color: "var(--ink-secondary)" }}>
+                <span>输出分辨率</span>
+                <ApplePillDropdown
+                  ariaLabel="输出分辨率"
+                  fullWidth
+                  value={dhResolution}
+                  onChange={(val) => setDhResolution(val as "480p" | "720p" | "1080p")}
+                  options={[
+                    { value: "720p", label: "720p 高清" },
+                    { value: "1080p", label: "1080p 超清" },
+                    { value: "480p", label: "480p 极速" },
+                  ]}
+                />
+              </div>
             </div>
 
             <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12.5, cursor: "pointer" }}>
@@ -1157,12 +1238,12 @@ export const MediaStudioView: React.FC<Props> = ({ edition, tunnel, initialSubTa
 
           <section className="glass-card ms-card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-              <span style={{ fontWeight: 600, fontSize: 14.5 }}>2. 口播成片与 API 导出</span>
-              <span className="tag">{dhTasks.length} 条记录</span>
+              <span style={{ fontWeight: 600, fontSize: 14.5 }}>口播成片</span>
+              <span className="tag">{dhTasks.length}</span>
             </div>
             {renderTaskList(
               dhTasks,
-              "在「引擎与模型部署」一键初始化 Cosmic 口播数字人引擎并下载实时唇形 v1.5 / 单图主播 v2 / 超清影视 v1.6 权重后，即可驱动真实唇形同步成片并导出标准 API。",
+              "暂无口播成片，上传人像并初始化引擎后即可生成。",
             )}
           </section>
         </div>

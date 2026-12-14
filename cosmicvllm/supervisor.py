@@ -11,9 +11,11 @@ import subprocess
 import threading
 import time
 import urllib.request
+import uuid
 from typing import Any
 
 from .config import CosmicConfig
+from .parallel import auto_gpu_order, parse_selection
 from .engines.adapters import EngineLaunchSpec, engine_display_name, resolve_launch_spec
 
 # Strict brand sanitizer so internal third-party engine names never leak to UI console logs
@@ -23,7 +25,7 @@ _LOG_REDACTIONS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"strata[-_]q\d+", re.IGNORECASE), "cosmic-compress"),
     (re.compile(r"strata", re.IGNORECASE), "cosmic-compress"),
     (re.compile(r"rapid[-_]?mlx|vllm[-_]?mlx|\bomlx\b|mlx[-_]?lm", re.IGNORECASE), "cosmic-apple-core"),
-    (re.compile(r"llama[-_]?factory", re.IGNORECASE), "cosmic-finetune"),
+    (re.compile(r"llama[-_]?factory|ms[-_]?swift", re.IGNORECASE), "cosmic-finetune"),
     (re.compile(r"turboquant", re.IGNORECASE), "cosmic-kv"),
     (re.compile(r"ft\.exe", re.IGNORECASE), "cosmic-turbo-core"),
     (re.compile(r"ft-venv-cu\d+", re.IGNORECASE), "cosmic-runtime"),
@@ -41,8 +43,11 @@ def _sanitize_log(line: str) -> str:
     return out
 
 
-def _find_free_port(preferred: int = 18080) -> int:
-    for p in range(preferred, preferred + 40):
+def _find_free_port(preferred: int = 18080, exclude: set[int] | None = None) -> int:
+    blocked = exclude or set()
+    for p in range(preferred, preferred + 80):
+        if p in blocked:
+            continue
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
             try:
                 s.bind(("127.0.0.1", p))
@@ -148,7 +153,7 @@ def parse_load_progress_line(line: str) -> tuple[int | None, str | None]:
     if "llama threadpool init" in low:
         return 84, "权重加载完成，正在初始化多线程推理池…"
     if "prefix cache" in low or "radix" in low or "speculative" in low or "continuous batching" in low:
-        return 86, "正在初始化 Cosmic 苹果超频引擎与 Radix 缓存…"
+        return 86, "正在初始化 Cosmic 苹果极速引擎与高速缓存…"
     if "initializing, n_slots" in low or "kv cache" in low or "kv_unified" in low:
         return 88, "正在初始化 KV Cache 与融合注意力加速…"
     if "capturing cuda graphs" in low or "graph capture" in low:
@@ -158,149 +163,297 @@ def parse_load_progress_line(line: str) -> tuple[int | None, str | None]:
     return None, None
 
 
+class ModelSlot:
+    """Single live model instance inside the multi-model concurrent pool."""
+
+    def __init__(
+        self,
+        slot_id: str,
+        spec: EngineLaunchSpec,
+        model: dict[str, Any],
+        mode: str,
+        gpu_ids: str = "",
+        gen: int = 1,
+    ):
+        self.slot_id = slot_id
+        self.spec = spec
+        self.model = model
+        self.mode = mode
+        self.gpu_ids = gpu_ids
+        self.gen = gen
+        self.proc: subprocess.Popen | None = None
+        self.status: str = "loading"  # loading | ready | error
+        self.error: str = ""
+        self.started_at: float = time.time()
+        self.ready_at: float | None = None
+        self.served_model_id: str | None = None
+        self.logs: collections.deque[str] = collections.deque(maxlen=400)
+        self.raw_ready_seen: bool = False
+        self.load_progress_pct: int = 6
+        self.load_stage: str = f"正在启动 {engine_display_name(spec.engine_id)} 并校验权重文件…"
+        self.loaded_gib: float = 0.0
+        self.target_gib: float = round(max(0.2, float(model.get("size_gib") or 0.0)), 2)
+
+    def refresh_proc_health(self) -> None:
+        if self.proc is not None and not self.spec.stop_command:
+            rc = self.proc.poll()
+            if rc is not None and self.status in ("loading", "ready"):
+                self.status = "error"
+                self.error = f"运行核心异常退出 (code {rc})"
+                self.load_stage = "推理核心异常退出"
+
+    def to_dict(self, is_primary: bool = False) -> dict[str, Any]:
+        self.refresh_proc_health()
+        eng_id = self.spec.engine_id
+        opts = dict(self.spec.resolved_options)
+        ctx_len = int(opts.get("context_length") or 0) or None
+        now = time.time()
+        elapsed = (
+            round(now - self.started_at, 1)
+            if self.status == "loading"
+            else (round(self.ready_at - self.started_at, 1) if self.ready_at else None)
+        )
+        return {
+            "slot_id": self.slot_id,
+            "is_primary": is_primary,
+            "status": self.status,
+            "error": self.error,
+            "engine_id": eng_id,
+            "engine_label": engine_display_name(eng_id),
+            "mode": self.mode,
+            "port": self.spec.port,
+            "gpu_ids": self.gpu_ids,
+            "backend_url": self.spec.base_url,
+            "supports_anthropic_native": self.spec.supports_anthropic_native,
+            "model": self.model,
+            "served_model_id": self.served_model_id or str(self.model.get("name") or ""),
+            "context_length": ctx_len,
+            "options": opts,
+            "plan_summary": str(opts.get("plan_summary") or ""),
+            "plan_warning": str(opts.get("plan_warning") or ""),
+            "load_progress_pct": 100 if self.status == "ready" else self.load_progress_pct,
+            "load_stage": "模型已就绪，可随时对话与调用" if self.status == "ready" else self.load_stage,
+            "loaded_gib": self.loaded_gib,
+            "target_gib": self.target_gib,
+            "load_elapsed_s": elapsed,
+            "started_at": self.started_at,
+            "ready_at": self.ready_at,
+            "load_seconds": round(self.ready_at - self.started_at, 1) if self.ready_at else None,
+        }
+
+
+def _terminate_slot_process(proc: subprocess.Popen | None, spec: EngineLaunchSpec | None) -> None:
+    if spec and spec.stop_command:
+        try:
+            subprocess.run(
+                spec.stop_command,
+                capture_output=True,
+                timeout=15,
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+            )
+        except Exception:
+            pass
+
+    if proc and proc.poll() is None:
+        try:
+            if os.name == "nt":
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                    capture_output=True,
+                    timeout=10,
+                    creationflags=subprocess.CREATE_NO_WINDOW,
+                )
+            else:
+                try:
+                    os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+                except ProcessLookupError:
+                    proc.terminate()
+                proc.wait(timeout=8)
+        except Exception:
+            try:
+                if os.name != "nt":
+                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                else:
+                    proc.kill()
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            pass
+
+    if spec and spec.port:
+        deadline = time.time() + 5.0
+        while time.time() < deadline:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                try:
+                    s.bind(("127.0.0.1", int(spec.port)))
+                    break
+                except OSError:
+                    time.sleep(0.25)
+
+
 class RuntimeSupervisor:
-    """Owns the active local inference engine subprocess, live loading progress, and logs."""
+    """Multi-model concurrent runtime supervisor with dynamic port allocation, GPU pinning & smart routing."""
 
     def __init__(self, cfg_getter, on_state_change=None):
         self._cfg_getter = cfg_getter
         self._on_state_change = on_state_change
         self._lock = threading.Lock()
-        self._proc: subprocess.Popen | None = None
-        self._spec: EngineLaunchSpec | None = None
-        self._model: dict[str, Any] | None = None
-        self._mode: str = "balanced"
-        self._status: str = "idle"  # idle | loading | ready | error
-        self._error: str = ""
-        self._started_at: float | None = None
-        self._ready_at: float | None = None
-        self._served_model_id: str | None = None
-        self._logs: collections.deque[str] = collections.deque(maxlen=400)
-        self._raw_ready_seen: bool = False
+        self._slots: dict[str, ModelSlot] = {}
+        self._primary_slot_id: str | None = None
         self._load_gen: int = 0
-        # Live loading telemetry
-        self._load_progress_pct: int = 0
-        self._load_stage: str = ""
-        self._loaded_gib: float = 0.0
-        self._target_gib: float = 0.0
+        self._last_mode: str = "balanced"
+        self._idle_logs: collections.deque[str] = collections.deque(maxlen=200)
+
+    def _pick_primary_locked(self) -> ModelSlot | None:
+        if self._primary_slot_id and self._primary_slot_id in self._slots:
+            return self._slots[self._primary_slot_id]
+        for s in self._slots.values():
+            if s.status == "ready":
+                self._primary_slot_id = s.slot_id
+                return s
+        for s in self._slots.values():
+            self._primary_slot_id = s.slot_id
+            return s
+        self._primary_slot_id = None
+        return None
 
     def status(self) -> dict[str, Any]:
         with self._lock:
-            if self._proc is not None and self._spec and not self._spec.stop_command:
-                rc = self._proc.poll()
-                if rc is not None and self._status in ("loading", "ready"):
-                    self._status = "error"
-                    self._error = f"运行核心异常退出 (code {rc})"
-                    self._load_stage = "推理核心异常退出"
-            eng_id = self._spec.engine_id if self._spec else None
-            opts = dict(self._spec.resolved_options) if self._spec else {}
-            ctx_len = int(opts.get("context_length") or 0) or None
-            now = time.time()
-            elapsed = round(now - self._started_at, 1) if (self._started_at and self._status == "loading") else (
-                round((self._ready_at - self._started_at), 1) if (self._ready_at and self._started_at) else None
-            )
-            return {
-                "status": self._status,
-                "error": self._error,
-                "engine_id": eng_id,
-                "engine_label": engine_display_name(eng_id) if eng_id else None,
-                "mode": self._mode,
-                "backend_url": self._spec.base_url if self._spec else None,
-                "supports_anthropic_native": self._spec.supports_anthropic_native if self._spec else False,
-                "model": self._model,
-                "served_model_id": self._served_model_id or (self._model["name"] if self._model else None),
-                "context_length": ctx_len,
-                "options": opts,
-                "plan_summary": str(opts.get("plan_summary") or ""),
-                "plan_warning": str(opts.get("plan_warning") or ""),
-                "load_progress_pct": 100 if self._status == "ready" else (0 if self._status == "idle" else self._load_progress_pct),
-                "load_stage": "模型已就绪，可随时对话与调用" if self._status == "ready" else self._load_stage,
-                "loaded_gib": self._loaded_gib,
-                "target_gib": self._target_gib,
-                "load_elapsed_s": elapsed,
-                "started_at": self._started_at,
-                "ready_at": self._ready_at,
-                "load_seconds": round((self._ready_at - self._started_at), 1) if (self._ready_at and self._started_at) else None,
-            }
+            primary = self._pick_primary_locked()
+            slots_list = [s.to_dict(is_primary=(primary is not None and s.slot_id == primary.slot_id)) for s in self._slots.values()]
+            active_count = sum(1 for s in slots_list if s["status"] in ("loading", "ready"))
+            ready_count = sum(1 for s in slots_list if s["status"] == "ready")
 
-    def logs(self, tail: int = 120) -> list[str]:
+            if primary is None:
+                return {
+                    "slot_id": None,
+                    "status": "idle",
+                    "error": "",
+                    "engine_id": None,
+                    "engine_label": None,
+                    "mode": self._last_mode,
+                    "backend_url": None,
+                    "supports_anthropic_native": False,
+                    "model": None,
+                    "served_model_id": None,
+                    "context_length": None,
+                    "options": {},
+                    "plan_summary": "",
+                    "plan_warning": "",
+                    "load_progress_pct": 0,
+                    "load_stage": "",
+                    "loaded_gib": 0.0,
+                    "target_gib": 0.0,
+                    "load_elapsed_s": None,
+                    "started_at": None,
+                    "ready_at": None,
+                    "load_seconds": None,
+                    "slots": [],
+                    "active_count": 0,
+                    "ready_count": 0,
+                }
+
+            pdict = primary.to_dict(is_primary=True)
+            pdict["slots"] = slots_list
+            pdict["active_count"] = active_count
+            pdict["ready_count"] = ready_count
+            return pdict
+
+    def ready_slots(self) -> list[dict[str, Any]]:
         with self._lock:
-            return list(self._logs)[-tail:]
+            primary = self._pick_primary_locked()
+            out: list[dict[str, Any]] = []
+            for s in self._slots.values():
+                s.refresh_proc_health()
+                if s.status == "ready" and s.spec.base_url:
+                    out.append(s.to_dict(is_primary=(primary is not None and s.slot_id == primary.slot_id)))
+            return out
 
-    def _append_log(self, line: str) -> None:
+    def resolve_slot(self, requested_model: str | None = None) -> dict[str, Any] | None:
+        """Route an incoming /v1/* request to the matching concurrent model slot (fallback to primary ready slot)."""
+        ready = self.ready_slots()
+        if not ready:
+            return None
+        req = (requested_model or "").strip()
+        if req:
+            low = req.lower()
+            # 1. Exact served_model_id / model.id / model.name match
+            for slot in ready:
+                mdl = slot.get("model") or {}
+                if req in (slot.get("served_model_id"), mdl.get("id"), mdl.get("name")):
+                    return slot
+            # 2. Case-insensitive exact match
+            for slot in ready:
+                mdl = slot.get("model") or {}
+                names = [str(slot.get("served_model_id") or "").lower(), str(mdl.get("id") or "").lower(), str(mdl.get("name") or "").lower()]
+                if low in names:
+                    return slot
+            # 3. Substring match
+            for slot in ready:
+                mdl = slot.get("model") or {}
+                hay = f"{slot.get('served_model_id') or ''} {mdl.get('name') or ''}".lower()
+                if low in hay:
+                    return slot
+        # 4. Fallback to primary ready slot
+        for slot in ready:
+            if slot.get("is_primary"):
+                return slot
+        return ready[0]
+
+    def set_primary(self, slot_id: str) -> dict[str, Any]:
+        with self._lock:
+            if slot_id not in self._slots:
+                raise KeyError(f"模型槽位不存在: {slot_id}")
+            self._primary_slot_id = slot_id
+        if self._on_state_change:
+            threading.Thread(target=self._safe_notify, args=("ready",), daemon=True).start()
+        return self.status()
+
+    def logs(self, tail: int = 120, slot_id: str | None = None) -> list[str]:
+        with self._lock:
+            target = self._slots.get(slot_id) if slot_id else self._pick_primary_locked()
+            if target is not None:
+                return list(target.logs)[-tail:]
+            return list(self._idle_logs)[-tail:]
+
+    def _append_slot_log(self, slot: ModelSlot, line: str) -> None:
         clean = _sanitize_log(line)
         with self._lock:
-            self._logs.append(f"[{time.strftime('%H:%M:%S')}] {clean}")
+            slot.logs.append(f"[{time.strftime('%H:%M:%S')}] {clean}")
 
-    def eject(self) -> dict[str, Any]:
+    def eject(self, slot_id: str | None = None) -> dict[str, Any]:
+        to_kill: list[tuple[subprocess.Popen | None, EngineLaunchSpec]] = []
         with self._lock:
             self._load_gen += 1
-            proc = self._proc
-            spec = self._spec
-            self._proc = None
-            self._spec = None
-            self._model = None
-            self._served_model_id = None
-            self._status = "idle"
-            self._error = ""
-            self._started_at = None
-            self._ready_at = None
-            self._raw_ready_seen = False
-            self._load_progress_pct = 0
-            self._load_stage = ""
-            self._loaded_gib = 0.0
-            self._target_gib = 0.0
+            if slot_id:
+                slot = self._slots.pop(slot_id, None)
+                if slot is not None:
+                    to_kill.append((slot.proc, slot.spec))
+                if self._primary_slot_id == slot_id:
+                    self._primary_slot_id = None
+                    self._pick_primary_locked()
+            else:
+                for s in self._slots.values():
+                    to_kill.append((s.proc, s.spec))
+                self._slots.clear()
+                self._primary_slot_id = None
 
-        if spec and spec.stop_command:
-            try:
-                subprocess.run(
-                    spec.stop_command,
-                    capture_output=True, timeout=15,
-                    creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-                )
-            except Exception:
-                pass
+        for proc, spec in to_kill:
+            _terminate_slot_process(proc, spec)
 
-        if proc and proc.poll() is None:
-            try:
-                if os.name == "nt":
-                    subprocess.run(
-                        ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
-                        capture_output=True, timeout=10,
-                        creationflags=subprocess.CREATE_NO_WINDOW,
-                    )
-                else:
-                    try:
-                        os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-                    except ProcessLookupError:
-                        proc.terminate()
-                    proc.wait(timeout=8)
-            except Exception:
-                try:
-                    if os.name != "nt":
-                        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-                    else:
-                        proc.kill()
-                except Exception:
-                    try:
-                        proc.kill()
-                    except Exception:
-                        pass
-            try:
-                proc.wait(timeout=5)
-            except Exception:
-                pass
-        if spec and spec.port:
-            deadline = time.time() + 5.0
-            while time.time() < deadline:
-                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-                    try:
-                        s.bind(("127.0.0.1", int(spec.port)))
-                        break
-                    except OSError:
-                        time.sleep(0.25)
-        self._append_log("模型已卸载，GPU 显存已完全释放。")
+        with self._lock:
+            self._idle_logs.append(
+                f"[{time.strftime('%H:%M:%S')}] {'指定并发槽位已卸载。' if slot_id else '全部模型已卸载，GPU 显存已完全释放。'}"
+            )
+            next_state = "ready" if any(s.status == "ready" for s in self._slots.values()) else "idle"
+
         if self._on_state_change:
-            threading.Thread(target=self._safe_notify, args=("idle",), daemon=True).start()
+            threading.Thread(target=self._safe_notify, args=(next_state,), daemon=True).start()
         return self.status()
 
     def _safe_notify(self, state: str) -> None:
@@ -319,12 +472,39 @@ class RuntimeSupervisor:
         kv_cache: str | None = None,
         speculative: bool | None = None,
         engine_config: dict[str, Any] | None = None,
+        keep_existing: bool = False,
+        gpu_ids: str | None = None,
     ) -> dict[str, Any]:
-        self.eject()
+        clean_gpu_ids = ",".join(map(str, parse_selection(gpu_ids)))
+        if keep_existing:
+            # If the exact same model + GPU pin is already active, just make it primary
+            reused = False
+            with self._lock:
+                for existing in self._slots.values():
+                    existing.refresh_proc_health()
+                    if (
+                        existing.status in ("loading", "ready")
+                        and existing.model.get("id") == model.get("id")
+                        and existing.gpu_ids == clean_gpu_ids
+                    ):
+                        self._primary_slot_id = existing.slot_id
+                        reused = True
+                        break
+            if reused:
+                return self.status()  # status() acquires the same non-reentrant lock.
+
         cfg: CosmicConfig = self._cfg_getter()
-        port = _find_free_port(18080)
+        with self._lock:
+            used_ports = {int(s.spec.port) for s in self._slots.values() if s.spec and s.spec.port}
+        port = _find_free_port(18080, exclude=used_ports)
+
+        # Plan and launch in the exact same UUID order. Never mutate the library
+        # entry or a running slot, and keep automatic placement unpinned on disk.
+        ordered = None if clean_gpu_ids else auto_gpu_order(model, engine_config or {})
+        planned = ({**model, "host_cards": ordered, "host_gpu_name": ordered[0].get("name") or ""}
+                   if ordered else model)
         spec = resolve_launch_spec(
-            model=model,
+            model=planned,
             cfg=cfg,
             port=port,
             mode=mode,
@@ -334,34 +514,48 @@ class RuntimeSupervisor:
             speculative=speculative,
             engine_config=engine_config,
         )
+        auto_cuda = (ordered is not None and spec.internal_driver in ("native_cuda_core", "turbo_core", "vllm_core")
+                     and spec.resolved_options.get("distributed_executor") != "ray"
+                     and spec.resolved_options.get("n_gpu_layers") != 0
+                     and "CUDA_VISIBLE_DEVICES" not in spec.env)
+        if auto_cuda:
+            model = planned
 
-        target_gib = max(0.2, float(model.get("size_gib") or 0.0))
+        # Validate the complete plan before interrupting a working model.
+        if not keep_existing:
+            self.eject()
+        slot_id = f"slot-{uuid.uuid4().hex[:6]}"
         with self._lock:
             self._load_gen += 1
             gen = self._load_gen
-            self._spec = spec
-            self._model = model
-            self._mode = mode
-            self._status = "loading"
-            self._error = ""
-            self._started_at = time.time()
-            self._ready_at = None
-            self._served_model_id = None
-            self._raw_ready_seen = False
-            self._load_progress_pct = 6
-            self._load_stage = f"正在启动 {engine_display_name(spec.engine_id)} 并校验权重文件…"
-            self._loaded_gib = 0.0
-            self._target_gib = round(target_gib, 2)
-            self._logs.clear()
+            self._last_mode = mode
+            slot = ModelSlot(slot_id=slot_id, spec=spec, model=model, mode=mode, gpu_ids=clean_gpu_ids, gen=gen)
+            self._slots[slot_id] = slot
+            self._primary_slot_id = slot_id
 
-        self._append_log(f"正在以 [{engine_display_name(spec.engine_id)}] 启动模型 -> {model['name']}")
+        gpu_note = f" · GPU={clean_gpu_ids}" if clean_gpu_ids else ""
+        self._append_slot_log(slot, f"正在以 [{engine_display_name(spec.engine_id)}] 启动模型 -> {model['name']} (端口 {port}{gpu_note})")
         if spec.resolved_options.get("plan_summary"):
-            self._append_log(f"自动显存/内存规划: {spec.resolved_options['plan_summary']}")
-        self._append_log(f"运行参数: {spec.resolved_options}")
+            self._append_slot_log(slot, f"自动显存/内存规划: {spec.resolved_options['plan_summary']}")
+        self._append_slot_log(slot, f"运行参数: {spec.resolved_options}")
 
         child_env = dict(spec.env)
         child_env.setdefault("PYTHONUNBUFFERED", "1")
         child_env.setdefault("PYTHONUTF8", "1")
+        # Prevent NVIDIA's 256 MiB default PTX JIT cache from evicting Volta/mixed-GPU kernels
+        child_env.setdefault("CUDA_CACHE_MAXSIZE", "2147483648")
+        cards = model.get("host_cards") or []
+        # Native fallback may still generate layer weights when non-native
+        # options were supplied. Bind that original order without replacing a mask.
+        native_split = (spec.internal_driver == "native_cuda_core" and cards
+                        and spec.resolved_options.get("split_weights")
+                        and "CUDA_VISIBLE_DEVICES" not in child_env)
+        # Strata accepts absolute hardware indices via --gpu; do not remap a second time.
+        if spec.internal_driver != "compress_core" and (clean_gpu_ids or auto_cuda or native_split):
+            # NVML indices and CUDA enumeration need not agree on mixed GPUs.
+            uuids = [g.get("gpu_uuid") for g in cards]
+            child_env["CUDA_VISIBLE_DEVICES"] = (",".join(uuids) if uuids and all(uuids) else
+                clean_gpu_ids or ",".join(str(g["index"]) for g in cards))
         popen_kwargs: dict[str, Any] = {
             "stdout": subprocess.PIPE,
             "stderr": subprocess.STDOUT,
@@ -376,15 +570,15 @@ class RuntimeSupervisor:
 
         proc = subprocess.Popen(spec.command, **popen_kwargs)
         with self._lock:
-            self._proc = proc
-            self._load_progress_pct = 10
-            self._load_stage = "推理进程已拉起，正在读取模型结构与分配显存…"
+            slot.proc = proc
+            slot.load_progress_pct = 10
+            slot.load_stage = "推理进程已拉起，正在读取模型结构与分配显存…"
 
-        threading.Thread(target=self._pump_logs, args=(proc, gen), daemon=True).start()
-        threading.Thread(target=self._wait_ready, args=(proc, spec, gen), daemon=True).start()
+        threading.Thread(target=self._pump_logs, args=(slot, proc), daemon=True).start()
+        threading.Thread(target=self._wait_ready, args=(slot, proc), daemon=True).start()
         return self.status()
 
-    def _pump_logs(self, proc: subprocess.Popen, gen: int) -> None:
+    def _pump_logs(self, slot: ModelSlot, proc: subprocess.Popen) -> None:
         if not proc.stdout:
             return
         try:
@@ -393,45 +587,45 @@ class RuntimeSupervisor:
                 pct, stage = parse_load_progress_line(line)
                 clean = _sanitize_log(line)
                 with self._lock:
-                    if gen != self._load_gen:
+                    if slot.slot_id not in self._slots or self._slots[slot.slot_id] is not slot:
                         break
                     if is_ready_marker:
-                        self._raw_ready_seen = True
-                    if pct is not None and pct > self._load_progress_pct:
-                        self._load_progress_pct = pct
+                        slot.raw_ready_seen = True
+                    if pct is not None and pct > slot.load_progress_pct:
+                        slot.load_progress_pct = pct
                     if stage:
-                        self._load_stage = stage
-                    self._logs.append(clean)
+                        slot.load_stage = stage
+                    slot.logs.append(clean)
         except Exception:
             pass
 
-    def _wait_ready(self, proc: subprocess.Popen, spec: EngineLaunchSpec, gen: int) -> None:
+    def _wait_ready(self, slot: ModelSlot, proc: subprocess.Popen) -> None:
+        spec = slot.spec
         deadline = time.time() + (720 if spec.internal_driver == "compress_core" else 480)
         served_id: str | None = None
         last_mem_poll = 0.0
         while time.time() < deadline:
             with self._lock:
-                if gen != self._load_gen:
+                if slot.slot_id not in self._slots or self._slots[slot.slot_id] is not slot:
                     return
-                raw_ready = self._raw_ready_seen
-                target_gib = self._target_gib or 1.0
-                cur_pct = self._load_progress_pct
+                raw_ready = slot.raw_ready_seen
+                target_gib = slot.target_gib or 1.0
+                cur_pct = slot.load_progress_pct
             if not spec.stop_command and proc.poll() is not None:
                 with self._lock:
-                    if gen == self._load_gen:
-                        self._status = "error"
-                        self._error = f"{engine_display_name(spec.engine_id)} 启动退出 (code {proc.returncode})"
-                        self._load_stage = "启动异常退出，请查看下方日志"
+                    if self._slots.get(slot.slot_id) is slot:
+                        slot.status = "error"
+                        slot.error = f"{engine_display_name(spec.engine_id)} 启动退出 (code {proc.returncode})"
+                        slot.load_stage = "启动异常退出，请查看下方日志"
                 return
             if spec.stop_command and proc.poll() is not None and proc.returncode != 0:
                 with self._lock:
-                    if gen == self._load_gen:
-                        self._status = "error"
-                        self._error = f"{engine_display_name(spec.engine_id)} 启动失败 (code {proc.returncode})"
-                        self._load_stage = "启动失败，请查看下方日志"
+                    if self._slots.get(slot.slot_id) is slot:
+                        slot.status = "error"
+                        slot.error = f"{engine_display_name(spec.engine_id)} 启动失败 (code {proc.returncode})"
+                        slot.load_stage = "启动失败，请查看下方日志"
                 return
 
-            # Sample real VRAM + RAM loaded by the inference engine so progress bar moves smoothly during DMA load
             now = time.time()
             if now - last_mem_poll >= 1.0 and cur_pct < 86:
                 last_mem_poll = now
@@ -442,11 +636,11 @@ class RuntimeSupervisor:
                 if loaded_g > 0.15:
                     mem_pct = min(84, max(14, 12 + int(72.0 * (loaded_g / max(0.5, target_gib)))))
                     with self._lock:
-                        if gen == self._load_gen and self._status == "loading":
-                            self._loaded_gib = max(self._loaded_gib, loaded_g)
-                            if mem_pct > self._load_progress_pct:
-                                self._load_progress_pct = mem_pct
-                            if self._load_progress_pct < 84:
+                        if self._slots.get(slot.slot_id) is slot and slot.status == "loading":
+                            slot.loaded_gib = max(slot.loaded_gib, loaded_g)
+                            if mem_pct > slot.load_progress_pct:
+                                slot.load_progress_pct = mem_pct
+                            if slot.load_progress_pct < 84:
                                 detail_parts = []
                                 if is_apple_core and rss_g > 0.25:
                                     detail_parts.append(f"统一内存 {rss_g:.1f}G")
@@ -456,7 +650,7 @@ class RuntimeSupervisor:
                                     if rss_g > 0.3:
                                         detail_parts.append(f"内存 {rss_g:.1f}G")
                                 detail_txt = f"（{' + '.join(detail_parts)}）" if detail_parts else ""
-                                self._load_stage = f"正在载入权重 {self._loaded_gib:.1f} / {target_gib:.1f} GB {detail_txt}…"
+                                slot.load_stage = f"正在载入权重 {slot.loaded_gib:.1f} / {target_gib:.1f} GB {detail_txt}…"
 
             try:
                 if not served_id:
@@ -470,17 +664,17 @@ class RuntimeSupervisor:
                         time.sleep(1.5)
                         continue
                     with self._lock:
-                        if gen == self._load_gen:
+                        if self._slots.get(slot.slot_id) is slot:
                             clean_id = served_id
-                            if self._model and self._model.get("name") and ("\\" in served_id or "/" in served_id or served_id.lower().endswith(".gguf")):
-                                clean_id = str(self._model["name"])
-                            self._served_model_id = clean_id
-                            self._status = "ready"
-                            self._ready_at = time.time()
-                            self._load_progress_pct = 100
-                            self._load_stage = "模型就绪"
-                            self._loaded_gib = target_gib
-                    self._append_log(f"就绪！模型 {self._served_model_id} 已挂载至 {engine_display_name(spec.engine_id)}")
+                            if slot.model.get("name") and ("\\" in served_id or "/" in served_id or served_id.lower().endswith(".gguf")):
+                                clean_id = str(slot.model["name"])
+                            slot.served_model_id = clean_id
+                            slot.status = "ready"
+                            slot.ready_at = time.time()
+                            slot.load_progress_pct = 100
+                            slot.load_stage = "模型就绪"
+                            slot.loaded_gib = target_gib
+                    self._append_slot_log(slot, f"就绪！模型 {slot.served_model_id} 已挂载至 {engine_display_name(spec.engine_id)} (端口 {spec.port})")
                     if self._on_state_change:
                         threading.Thread(target=self._safe_notify, args=("ready",), daemon=True).start()
                     return
@@ -489,7 +683,7 @@ class RuntimeSupervisor:
             time.sleep(0.75)
 
         with self._lock:
-            if gen == self._load_gen and self._status == "loading":
-                self._status = "error"
-                self._error = f"等待 {engine_display_name(spec.engine_id)} 就绪超时。"
-                self._load_stage = "加载超时"
+            if self._slots.get(slot.slot_id) is slot and slot.status == "loading":
+                slot.status = "error"
+                slot.error = f"等待 {engine_display_name(spec.engine_id)} 就绪超时。"
+                slot.load_stage = "加载超时"

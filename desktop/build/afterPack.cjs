@@ -26,6 +26,29 @@ module.exports = async function afterPack(context) {
         }
       }
     }
+    // Strip __pycache__ / .pyc before sealing macOS signature so bundle stays strict-valid
+    const stripPycache = (dir) => {
+      if (!fs.existsSync(dir)) return;
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          if (entry.name === "__pycache__") {
+            fs.rmSync(full, { recursive: true, force: true });
+          } else {
+            stripPycache(full);
+          }
+        } else if (entry.name.endsWith(".pyc") || entry.name.endsWith(".pyo")) {
+          fs.rmSync(full, { force: true });
+        }
+      }
+    };
+    stripPycache(path.join(resDir, "backend"));
+    stripPycache(path.join(resDir, "py-runtime"));
+    if (process.platform === "darwin" && process.env.CSC_IDENTITY_AUTO_DISCOVERY === "false") {
+      const { execFileSync } = require("node:child_process");
+      execFileSync("/usr/bin/codesign", ["--force", "--deep", "--sign", "-", appPath], { stdio: "inherit" });
+      console.log(`  • [afterPack] Applied ad-hoc signature to ${path.basename(appPath)}`);
+    }
     console.log(`  • [afterPack] Verified executable permissions inside ${path.basename(appPath)}`);
     return;
   }

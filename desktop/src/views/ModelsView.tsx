@@ -7,7 +7,7 @@ import {
   IconArrowUpRight,
   IconAvatar,
   IconCheck,
-  IconDownload,
+  IconDiscover,
   IconFolder,
   IconImage,
   IconLock,
@@ -32,6 +32,7 @@ interface Props {
   onLoadModelClick: (modelId: string) => void;
   onEject: () => void;
   onOpenMediaTab?: (subTab: "image" | "video" | "speech" | "avatar" | "engines") => void;
+  onNavigateDiscover?: () => void;
 }
 
 type VaultModality = "all" | "llm" | "image" | "video" | "speech" | "digital_human";
@@ -51,6 +52,7 @@ export const ModelsView: React.FC<Props> = ({
   onLoadModelClick,
   onEject,
   onOpenMediaTab,
+  onNavigateDiscover,
 }) => {
   const rootRef = useRef<HTMLDivElement | null>(null);
   const [query, setQuery] = useState("");
@@ -67,19 +69,6 @@ export const ModelsView: React.FC<Props> = ({
   const refreshAll = () => {
     onRefresh();
     api.mediaStatus(edition).then(setMediaSt).catch(() => {});
-  };
-
-  const handleDownloadMedia = async (m: MediaModelItem) => {
-    setMediaBusyId(m.id);
-    setError("");
-    try {
-      const res = await api.mediaDownloadModel(m.id, edition);
-      setMediaSt(res.status);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setMediaBusyId(null);
-    }
   };
 
   const handleDeleteMedia = async (m: MediaModelItem) => {
@@ -137,9 +126,13 @@ export const ModelsView: React.FC<Props> = ({
   };
 
   const totalSizeGib = models.reduce((acc, m) => acc + (m.size_gib || 0), 0);
+  const downloadedMediaModels = useMemo(
+    () => (mediaSt?.models || []).filter((m) => m.downloaded || m.downloading),
+    [mediaSt],
+  );
   const mediaModelsFiltered = useMemo(() => {
     const q = query.trim().toLowerCase();
-    const list = (mediaSt?.models || []).filter((m) => {
+    return downloadedMediaModels.filter((m) => {
       if (modality === "llm") return false;
       if (modality !== "all" && m.engine_id !== modality) return false;
       if (q && !m.name.toLowerCase().includes(q) && !m.id.toLowerCase().includes(q) && !m.summary.toLowerCase().includes(q)) {
@@ -147,27 +140,33 @@ export const ModelsView: React.FC<Props> = ({
       }
       return true;
     });
-    return list;
-  }, [mediaSt, modality, query]);
-  const downloadedMediaCount = (mediaSt?.models || []).filter((m) => m.downloaded).length;
+  }, [downloadedMediaModels, modality, query]);
+  const downloadedMediaCount = downloadedMediaModels.filter((m) => m.downloaded).length;
+  const totalMediaGib = downloadedMediaModels
+    .filter((m) => m.downloaded)
+    .reduce((acc, m) => acc + (m.size_gib || 0), 0);
+  const totalDownloadedCount = models.length + downloadedMediaCount;
+  const totalVaultGib = totalSizeGib + totalMediaGib;
+  const hasAnyLocal = models.length > 0 || downloadedMediaModels.length > 0;
+  const showLlmCards = (modality === "all" || modality === "llm") && filtered.length > 0;
+  const showMediaCards = modality !== "llm" && mediaModelsFiltered.length > 0;
 
   return (
     <div ref={rootRef} className="page-scroll scroll-area">
       <div className="page-header">
-        <div>
-          <p className="page-eyebrow">UNIFIED LOCAL MODEL VAULT</p>
+        <div style={{ display: "flex", alignItems: "baseline", gap: 12 }}>
           <h1 className="page-title">本地模型库</h1>
-          <p className="page-sub">
-            {models.length} 个大语言模型 ({totalSizeGib.toFixed(1)} GiB) · {downloadedMediaCount}/{(mediaSt?.models || []).length} 个多模态模型就绪（图片 · 视频 · 语音 · 口播数字人）
-          </p>
+          <span style={{ fontSize: 12.5, fontFamily: "var(--font-mono)", color: "var(--ink-muted)" }}>
+            {totalDownloadedCount > 0 ? `${totalDownloadedCount} 个已下载 · ${totalVaultGib.toFixed(1)}G` : "0 个已下载"}
+          </span>
         </div>
 
         <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
           {hardware && (
             <span className="tag cyan" style={{ height: 32, padding: "0 12px" }}>
               {edition === "macos" || hardware.is_apple_silicon
-                ? `Apple 统一内存 ${hardware.ram.total_gib.toFixed(0)}G`
-                : `显存 ${hardware.total_vram_gib.toFixed(0)}G · 内存 ${hardware.ram.total_gib.toFixed(0)}G · 联合池 ${hardware.unified_budget_gib.toFixed(0)}G`}
+                ? `统一内存 ${hardware.ram.total_gib.toFixed(0)}G`
+                : `显存 ${hardware.total_vram_gib.toFixed(0)}G · 内存 ${hardware.ram.total_gib.toFixed(0)}G`}
             </span>
           )}
           <button type="button" className="btn" onClick={refreshAll}>
@@ -178,16 +177,16 @@ export const ModelsView: React.FC<Props> = ({
       </div>
 
       {/* Modality Filter Pills */}
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 10 }}>
+      <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 10 }}>
         <div className="seg-pills" style={{ flexWrap: "wrap" }}>
           {(
             [
-              { id: "all", label: "全部模态" },
+              { id: "all", label: "全部" },
               { id: "llm", label: `大语言模型 (${models.length})` },
-              { id: "image", label: "图片生成" },
-              { id: "video", label: "视频生成" },
-              { id: "speech", label: "语音与克隆" },
-              { id: "digital_human", label: "口播数字人" },
+              { id: "image", label: "图片" },
+              { id: "video", label: "视频" },
+              { id: "speech", label: "语音" },
+              { id: "digital_human", label: "数字人" },
             ] as { id: VaultModality; label: string }[]
           ).map((t) => (
             <button key={t.id} type="button" className={`seg-btn ${modality === t.id ? "active" : ""}`} onClick={() => setModality(t.id)}>
@@ -195,7 +194,6 @@ export const ModelsView: React.FC<Props> = ({
             </button>
           ))}
         </div>
-        <span style={{ fontSize: 12, color: "var(--ink-muted)" }}>全部已就绪模型统一注册进 /v1/models 与 CosmicAPI 网关</span>
       </div>
 
       {/* Search & Scan Dirs Strip */}
@@ -244,25 +242,25 @@ export const ModelsView: React.FC<Props> = ({
         {error && <div className="tag danger" style={{ alignSelf: "flex-start" }}>{error}</div>}
       </div>
 
-      {/* Model Cards Grid */}
-      {(modality === "all" || modality === "llm") && (filtered.length === 0 ? (
-        modality === "llm" ? (
+      {/* Unified Clean Empty State — Zero Undownloaded Recommendations */}
+      {!showLlmCards && !showMediaCards && (
         <div
           className="glass-card"
+          data-testid="models-empty-state"
           style={{
-            padding: "48px 24px",
+            padding: "56px 24px",
             textAlign: "center",
             display: "flex",
             flexDirection: "column",
             alignItems: "center",
-            gap: 10,
+            gap: 12,
           }}
         >
           <div
             style={{
-              width: 48,
-              height: 48,
-              borderRadius: 12,
+              width: 52,
+              height: 52,
+              borderRadius: 16,
               background: "var(--surface-subtle)",
               border: "1px solid var(--line)",
               color: "var(--ink-muted)",
@@ -270,19 +268,39 @@ export const ModelsView: React.FC<Props> = ({
               placeItems: "center",
             }}
           >
-            <IconModels size={22} />
+            <IconModels size={24} />
           </div>
-          <div style={{ fontSize: 16, fontWeight: 600, color: "var(--ink)" }}>
-            {models.length === 0 ? "本地暂未检测到模型文件" : "没有匹配当前关键词的模型"}
+          <div style={{ fontSize: 17, fontWeight: 600, letterSpacing: "-0.02em", color: "var(--ink)" }}>
+            {!hasAnyLocal ? "本地模型库为空" : "当前筛选暂无已下载模型"}
           </div>
-          <p style={{ margin: 0, fontSize: 13, color: "var(--ink-muted)", maxWidth: 460 }}>
-            {models.length === 0
-              ? "前往左侧「模型广场」即可从 ModelScope 魔搭或 HuggingFace 一键拉取大语言模型及多模态模型到本地。"
-              : "尝试清空搜索框或更换关键词重新检索。"}
+          <p style={{ margin: 0, fontSize: 13, color: "var(--ink-muted)", maxWidth: 420 }}>
+            {!hasAnyLocal
+              ? "从模型广场下载的大语言模型与多模态模型会自动入库到这里。"
+              : "尝试清空搜索关键词或切换到「全部」查看已下载模型。"}
           </p>
+          {!hasAnyLocal && onNavigateDiscover ? (
+            <button type="button" className="btn btn-primary" style={{ marginTop: 4 }} onClick={onNavigateDiscover}>
+              <IconDiscover size={14} />
+              前往模型广场
+            </button>
+          ) : hasAnyLocal ? (
+            <button
+              type="button"
+              className="btn"
+              style={{ marginTop: 4 }}
+              onClick={() => {
+                setQuery("");
+                setModality("all");
+              }}
+            >
+              显示全部已下载
+            </button>
+          ) : null}
         </div>
-        ) : null
-      ) : (
+      )}
+
+      {/* Downloaded LLM Cards Grid */}
+      {showLlmCards && (
         <div className="grid-3">
           {filtered.map((m) => {
             const isLoaded = runtime?.status === "ready" && runtime.model?.id === m.id;
@@ -345,7 +363,7 @@ export const ModelsView: React.FC<Props> = ({
                 <div
                   style={{
                     display: "grid",
-                    gridTemplateColumns: "repeat(4, minmax(0, 1fr))",
+                    gridTemplateColumns: "minmax(0, 0.85fr) minmax(0, 1.45fr) minmax(0, 1fr) minmax(0, 0.7fr)",
                     gap: 8,
                     padding: "10px 12px",
                     borderRadius: 13,
@@ -361,7 +379,19 @@ export const ModelsView: React.FC<Props> = ({
                   </div>
                   <div>
                     <div style={{ fontSize: 10.5, color: "var(--ink-muted)" }}>量化</div>
-                    <div style={{ fontFamily: "var(--font-mono)", fontWeight: 700, fontSize: 12.5 }}>{m.quant}</div>
+                    <div
+                      style={{
+                        fontFamily: "var(--font-mono)",
+                        fontWeight: 700,
+                        fontSize: 12,
+                        whiteSpace: "nowrap",
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                      }}
+                      title={m.quant}
+                    >
+                      {m.quant}
+                    </div>
                   </div>
                   <div>
                     <div style={{ fontSize: 10.5, color: "var(--ink-muted)" }}>最大上下文</div>
@@ -420,7 +450,7 @@ export const ModelsView: React.FC<Props> = ({
 
                 <div style={{ marginTop: "auto", display: "flex", gap: 8, paddingTop: 4 }}>
                   {isLoaded ? (
-                    <button type="button" className="btn btn-danger" style={{ flex: 1 }} onClick={onEject}>
+                    <button type="button" className="btn btn-danger" style={{ flex: 1 }} onClick={() => onEject()}>
                       <IconStop size={14} />
                       卸载模型并解锁模式
                     </button>
@@ -455,18 +485,15 @@ export const ModelsView: React.FC<Props> = ({
             );
           })}
         </div>
-      ))}
+      )}
 
-      {/* Multimodal Models Section inside Unified Vault */}
-      {modality !== "llm" && mediaModelsFiltered.length > 0 && (
-        <section style={{ display: "flex", flexDirection: "column", gap: 12, marginTop: 8 }}>
+      {/* Downloaded Multimodal Models Only */}
+      {showMediaCards && (
+        <section style={{ display: "flex", flexDirection: "column", gap: 12, marginTop: showLlmCards ? 8 : 0 }}>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
-            <h2 style={{ margin: 0, fontSize: 15.5, fontWeight: 700, color: "var(--ink)" }}>
-              多模态专精模型（图片 · 视频 · 语音与克隆 · 口播数字人）
+            <h2 style={{ margin: 0, fontSize: 15, fontWeight: 600, color: "var(--ink-secondary)" }}>
+              多模态模型 ({mediaModelsFiltered.length})
             </h2>
-            <span style={{ fontSize: 12, color: "var(--ink-muted)" }}>
-              下载后自动路由至对应 Cosmic 专精引擎并开放标准 /v1 API
-            </span>
           </div>
           <div className="grid-3">
             {mediaModelsFiltered.map((mm) => {
@@ -566,15 +593,8 @@ export const ModelsView: React.FC<Props> = ({
                         </button>
                       </>
                     ) : (
-                      <button
-                        type="button"
-                        className="btn btn-primary"
-                        style={{ flex: 1 }}
-                        disabled={mediaBusyId === mm.id || mm.downloading}
-                        onClick={() => handleDownloadMedia(mm)}
-                      >
-                        <IconDownload size={14} />
-                        {mm.downloading ? "后台拉取权重中…" : `一键下载模型 (${mm.size_gib} GB)`}
+                      <button type="button" className="btn" style={{ flex: 1 }} disabled>
+                        后台下载权重中…
                       </button>
                     )}
                   </div>

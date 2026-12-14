@@ -13,12 +13,16 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.parse
+import urllib.request
 import uuid
 import wave
 from pathlib import Path
 from typing import Any, Callable
 
 from .config import default_data_dir
+from .downloads import open_url_resilient
+from .runtimes import GITHUB_MIRRORS
 
 # ---------------------------------------------------------------------------
 # Zero-leak log scrubbing (100% white-labeled Cosmic Multimodal Engine names)
@@ -34,11 +38,18 @@ _SCRUB_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"(?i)\bmusetalk\b"), "Cosmic-Avatar-Realtime"),
     (re.compile(r"(?i)\bechomimic(?:\s*v?2)?\b"), "Cosmic-Avatar-Portrait"),
     (re.compile(r"(?i)\blatentsync\b"), "Cosmic-Avatar-HD"),
-    (re.compile(r"(?i)\bdiffusers\b"), "Cosmic-Diffusion-Core"),
+    (re.compile(r"(?i)\bdiffusers\b"), "Cosmic-Media-Core"),
     (re.compile(r"(?i)\bcomfyui\b"), "Cosmic-Media-Runtime"),
     (re.compile(r"(?i)\bstable[-_ ]?diffusion\.cpp\b"), "Cosmic-Image-Core"),
     (re.compile(r"(?i)\bllama[-_ ]?factory\b"), "Cosmic-Finetune"),
     (re.compile(r"(?i)\brapid[-_ ]?mlx\b"), "Cosmic-Apple-Engine"),
+    (re.compile(r"(?i)\bnunchaku\b"), "Cosmic-Image-Turbo"),
+    (re.compile(r"(?i)\bsvdquant\b"), "Cosmic-Quant-Core"),
+    (re.compile(r"(?i)\bsageattention\b"), "Cosmic-Attn-Turbo"),
+    (re.compile(r"(?i)\bpara[-_ ]?attn\b"), "Cosmic-Step-Cache"),
+    (re.compile(r"(?i)\bteacache\b"), "Cosmic-Step-Cache"),
+    (re.compile(r"(?i)\blightx2v\b"), "Cosmic-Video-Turbo"),
+    (re.compile(r"(?i)\b(?:xformers|triton|pytorch|torch)\b"), "Cosmic-Compute"),
 ]
 
 
@@ -153,7 +164,7 @@ MULTIMODAL_MODELS: list[dict[str, Any]] = [
         "ms_repo": "Tongyi-MAI/Z-Image-Turbo",
         "license": "Apache-2.0",
         "tags": ["中文提示词强", "8步蒸馏极速", "Apache-2.0商用"],
-        "summary": "通义 6B 单流 DiT 极速图像模型，中文排版与写实光影俱佳，16GB 显存/统一内存 8 步即可秒出成图。",
+        "summary": "通义 6B 高速写实图像模型，中文排版与写实光影俱佳，16GB 显存/统一内存即可秒出成图。",
         "modes": ["t2i"],
         "default_size": "1024x1024",
     },
@@ -191,7 +202,7 @@ MULTIMODAL_MODELS: list[dict[str, Any]] = [
         "ms_repo": "AI-ModelScope/FLUX.1-schnell",
         "license": "Apache-2.0",
         "tags": ["4步极速", "摄影写实", "生态最全"],
-        "summary": "广受好评的 4 步高速开源文生图旗舰，支持 Mac 原生 4-bit Metal 与 Windows/Linux CUDA 双加速。",
+        "summary": "广受好评的 4 步高速开源文生图旗舰，支持 Mac 与 Windows/Linux 全平台极速出图。",
         "modes": ["t2i"],
         "default_size": "1024x1024",
     },
@@ -580,10 +591,12 @@ class MediaStudioManager:
         data_dir: Path | None = None,
         on_eject_llm: Callable[[], Any] | None = None,
         on_models_change: Callable[[], Any] | None = None,
+        config_getter: Callable[[], Any] | None = None,
     ) -> None:
         self.base_dir = data_dir or default_data_dir()
         self._on_eject_llm = on_eject_llm
         self._on_models_change = on_models_change
+        self._config_getter = config_getter
 
         self.root_dir = self.base_dir / "media-studio"
         self.runtimes_dir = self.base_dir / "runtimes"
@@ -851,13 +864,17 @@ class MediaStudioManager:
                         raise RuntimeError(r.stderr[-300:] or "创建虚拟环境失败")
 
             py = str(_venv_python(venv))
+            optional_accel_pkgs: list[str] = []
             if engine_id == "image":
                 if is_mac:
                     pkgs = ["pillow", "numpy", "huggingface_hub", "mflux", "torch", "diffusers>=0.32.0", "transformers", "accelerate", "sentencepiece"]
                 else:
                     pkgs = ["pillow", "numpy", "huggingface_hub", "torch", "diffusers>=0.32.0", "transformers", "accelerate", "sentencepiece", "safetensors"]
+                    optional_accel_pkgs = ["nunchaku", "sageattention", "para-attn"]
             elif engine_id == "video":
                 pkgs = ["imageio-ffmpeg", "imageio", "pillow", "numpy", "huggingface_hub", "torch", "diffusers>=0.32.0", "transformers", "accelerate", "sentencepiece", "ftfy"]
+                if not is_mac:
+                    optional_accel_pkgs = ["sageattention", "para-attn"]
             elif engine_id == "speech":
                 if is_mac:
                     pkgs = ["imageio-ffmpeg", "soundfile", "numpy", "huggingface_hub", "mlx-audio", "mlx-whisper"]
@@ -866,7 +883,7 @@ class MediaStudioManager:
             else:  # digital_human
                 pkgs = ["imageio-ffmpeg", "imageio", "pillow", "numpy", "huggingface_hub", "opencv-python-headless", "soundfile", "torch", "diffusers>=0.31.0", "transformers", "accelerate", "einops", "omegaconf"]
 
-            total = len(pkgs)
+            total = len(pkgs) + len(optional_accel_pkgs)
             for idx, pkg in enumerate(pkgs, start=1):
                 pct = 18 + int((idx / max(1, total)) * 75)
                 self._log_install(engine_id, f"安装引擎组件 ({idx}/{total})…", progress=pct, message=f"安装组件 {idx}/{total}")
@@ -878,9 +895,24 @@ class MediaStudioManager:
                     fallback_env.pop("UV_DEFAULT_INDEX", None)
                     r2 = subprocess.run(cmd, env=fallback_env, capture_output=True, text=True, timeout=900)
                     if r2.returncode != 0:
-                        self._log_install(engine_id, f"可选组件跳过: {(r2.stderr or r2.stdout)[-180:]}")
+                        self._log_install(engine_id, f"可选组件跳过: {scrub_media_log((r2.stderr or r2.stdout)[-180:])}")
                         if pkg in ("huggingface_hub", "diffusers>=0.32.0", "diffusers>=0.31.0"):
                             raise RuntimeError(scrub_media_log((r2.stderr or r2.stdout)[-240:]))
+
+            # Best-effort installation of Cosmic hardware speed-up accelerators (non-fatal if wheel unavailable)
+            for a_idx, apkg in enumerate(optional_accel_pkgs, start=len(pkgs) + 1):
+                pct = 18 + int((a_idx / max(1, total)) * 75)
+                self._log_install(engine_id, f"配置 Cosmic 多模态极速加速模块 ({a_idx}/{total})…", progress=pct, message=f"优化加速模块 {a_idx}/{total}")
+                cmd = ([uv, "pip", "install", "--python", py, apkg] if uv else [py, "-m", "pip", "install", "-U", apkg])
+                try:
+                    r = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=300)
+                    if r.returncode != 0:
+                        fallback_env = dict(env)
+                        fallback_env.pop("PIP_INDEX_URL", None)
+                        fallback_env.pop("UV_DEFAULT_INDEX", None)
+                        subprocess.run(cmd, env=fallback_env, capture_output=True, text=True, timeout=300)
+                except Exception:
+                    pass
 
             self._log_install(engine_id, "Cosmic 专精引擎运行环境初始化完成！", progress=100, message="已安装就绪")
             with self._lock:
@@ -914,10 +946,147 @@ class MediaStudioManager:
         th.start()
         return {"ok": True, "already_running": False, "model_id": meta["id"]}
 
+    def _clone_git_repo_with_mirrors(self, git_repo: str, repo_dir: Path, prefer_mirrors: bool = False) -> None:
+        if not shutil.which("git"):
+            raise RuntimeError("系统未安装 git，无法拉取数字人推理代码仓库")
+        candidates: list[str] = []
+        if git_repo.startswith("https://github.com/"):
+            prefixes = (
+                [p for p in GITHUB_MIRRORS if p] + [p for p in GITHUB_MIRRORS if not p]
+                if prefer_mirrors
+                else list(GITHUB_MIRRORS)
+            )
+            for prefix in prefixes:
+                cand = f"{prefix}{git_repo}" if prefix else git_repo
+                if cand not in candidates:
+                    candidates.append(cand)
+        else:
+            candidates.append(git_repo)
+
+        last_err = ""
+        for cand_url in candidates:
+            if repo_dir.exists() and not (repo_dir / ".git").is_dir():
+                shutil.rmtree(repo_dir, ignore_errors=True)
+            r = subprocess.run(
+                ["git", "clone", "--depth", "1", cand_url, str(repo_dir)],
+                capture_output=True,
+                text=True,
+                timeout=300,
+            )
+            if r.returncode == 0:
+                return
+            last_err = (r.stderr or r.stdout or f"git clone exited with code {r.returncode}").strip()
+            if repo_dir.exists() and not (repo_dir / ".git").is_dir():
+                shutil.rmtree(repo_dir, ignore_errors=True)
+
+        raise RuntimeError(f"数字人推理仓库拉取失败：{scrub_media_log(last_err)[-220:]}")
+
+    def _download_from_modelscope(self, ms_repo: str, weights_dest: Path, py: str, env: dict[str, str], mid: str) -> None:
+        # 1. Fast path: use modelscope SDK if available in engine venv
+        ms_script = (
+            "from modelscope.hub.snapshot_download import snapshot_download; "
+            f"snapshot_download({ms_repo!r}, local_dir={str(weights_dest)!r}, ignore_file_pattern=['*.md', '.gitattributes'])"
+        )
+        try:
+            r = subprocess.run([py, "-c", ms_script], env=env, capture_output=True, text=True, timeout=3600)
+            if r.returncode == 0:
+                return
+        except Exception:
+            pass
+
+        # 2. Zero-dependency direct ModelScope HTTP API download via open_url_resilient (works in China without VPN)
+        encoded = "/".join(urllib.parse.quote(seg, safe="") for seg in ms_repo.strip("/").split("/"))
+        tree_url = f"https://modelscope.cn/api/v1/models/{encoded}/repo/files?Recursive=True"
+        req = urllib.request.Request(
+            tree_url,
+            headers={
+                "User-Agent": "Mozilla/5.0 CosmicVLLM/4.0.1",
+                "Referer": f"https://modelscope.cn/models/{ms_repo}",
+            },
+        )
+        with open_url_resilient(req, timeout=20) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        raw_files = (data.get("Data") or {}).get("Files") or []
+        blobs: list[tuple[str, int]] = []
+        for f in raw_files:
+            if not isinstance(f, dict) or f.get("Type") != "blob":
+                continue
+            rel = str(f.get("Path") or f.get("Name") or "").lstrip("/")
+            if not rel or ".." in Path(rel).parts:
+                continue
+            low = rel.lower()
+            if low.endswith(".md") or low.endswith(".gitattributes") or low.endswith(".gitignore"):
+                continue
+            blobs.append((rel, int(f.get("Size") or 0)))
+
+        if not blobs:
+            raise RuntimeError(f"ModelScope 仓库 {ms_repo} 未返回可下载模型文件")
+
+        base_resolved = weights_dest.resolve()
+        total_bytes = sum(sz for _, sz in blobs)
+        done_bytes = 0
+        for idx, (rel, expected_sz) in enumerate(blobs, start=1):
+            target = (weights_dest / rel).resolve()
+            if base_resolved not in target.parents and target != base_resolved:
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if target.is_file() and expected_sz > 0 and target.stat().st_size == expected_sz:
+                done_bytes += expected_sz
+                continue
+            dl_url = f"https://modelscope.cn/models/{ms_repo}/resolve/master/{urllib.parse.quote(rel, safe='/')}"
+            dl_req = urllib.request.Request(
+                dl_url,
+                headers={
+                    "User-Agent": "Mozilla/5.0 CosmicVLLM/4.0.1",
+                    "Referer": f"https://modelscope.cn/models/{ms_repo}",
+                },
+            )
+            part = target.with_name(target.name + ".part")
+            with open_url_resilient(dl_req, timeout=60) as r_file, open(part, "wb") as fh:
+                while True:
+                    chunk = r_file.read(256 * 1024)
+                    if not chunk:
+                        break
+                    fh.write(chunk)
+                    done_bytes += len(chunk)
+            os.replace(part, target)
+            pct = (
+                25 + int(min(70, (done_bytes / total_bytes) * 70))
+                if total_bytes > 0
+                else 25 + int((idx / max(1, len(blobs))) * 70)
+            )
+            with self._lock:
+                if mid in self._download_states:
+                    self._download_states[mid]["progress"] = pct
+
+    def _download_from_hf(self, hf_repo: str, weights_dest: Path, py: str, env: dict[str, str], endpoints: list[str]) -> None:
+        script = (
+            "from huggingface_hub import snapshot_download; "
+            f"snapshot_download({hf_repo!r}, local_dir={str(weights_dest)!r}, ignore_patterns=['*.md', '.gitattributes'])"
+        )
+        last_err = ""
+        for ep in endpoints:
+            run_env = dict(env)
+            run_env["HF_ENDPOINT"] = ep
+            r = subprocess.run([py, "-c", script], env=run_env, capture_output=True, text=True, timeout=3600)
+            if r.returncode == 0:
+                return
+            last_err = (r.stderr or r.stdout or f"HF download failed on {ep} (exit {r.returncode})").strip()
+        raise RuntimeError(scrub_media_log(last_err)[-300:] or f"模型权重下载失败 ({hf_repo})")
+
     def _download_model_worker(self, meta: dict[str, Any], edition: str) -> None:
         mid = meta["id"]
         is_mac = edition == "macos" or _is_apple_silicon()
-        repo_id = (meta.get("mlx_repo") if is_mac else meta.get("hf_repo")) or meta.get("hf_repo") or ""
+        hf_repo = str((meta.get("mlx_repo") if is_mac else meta.get("hf_repo")) or meta.get("hf_repo") or "").strip()
+        ms_repo = str(meta.get("ms_repo") or "").strip()
+        has_mac_specific_mlx = is_mac and bool(meta.get("mlx_repo")) and (meta.get("mlx_repo") != meta.get("hf_repo"))
+
+        cfg = self._config_getter() if self._config_getter else None
+        preferred_hub = str(getattr(cfg, "preferred_hub", "") or "modelscope").strip().lower()
+        configured_hf_mirror = str(getattr(cfg, "hf_mirror", "") or "").strip().rstrip("/")
+        acc_site = str(((getattr(cfg, "cosmic_account", None) or {}).get("site") or "")).strip().lower()
+        is_cn_mode = (acc_site == "cn") or (preferred_hub == "modelscope" and acc_site != "global")
+
         dest = self._model_dir(mid)
         dest.mkdir(parents=True, exist_ok=True)
         py_cands = [
@@ -928,33 +1097,81 @@ class MediaStudioManager:
         py = next((str(p) for p in py_cands if p.is_file()), sys.executable)
         env = os.environ.copy()
         env["HF_HUB_DISABLE_TELEMETRY"] = "1"
-        env.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
+
+        hf_endpoints: list[str] = []
+        raw_hf_cands = (
+            (configured_hf_mirror, env.get("HF_ENDPOINT", ""), "https://hf-mirror.com", "https://huggingface.co")
+            if is_cn_mode
+            else (
+                configured_hf_mirror if (configured_hf_mirror and configured_hf_mirror != "https://hf-mirror.com") else "",
+                "https://huggingface.co",
+                configured_hf_mirror,
+                "https://hf-mirror.com",
+            )
+        )
+        for ep in raw_hf_cands:
+            clean_ep = (ep or "").strip().rstrip("/")
+            if clean_ep and clean_ep not in hf_endpoints:
+                hf_endpoints.append(clean_ep)
 
         try:
             with self._lock:
                 self._download_states[mid]["progress"] = 12
-            # If digital human model declares an upstream inference repo, clone it cleanly into dest/repo
+            # If digital human model declares an upstream inference repo, clone it with GITHUB_MIRRORS fallback
+            # and verify returncode == 0 BEFORE continuing to mark .cosmic_ready!
             git_repo = str(meta.get("git_repo") or "").strip()
-            if git_repo and shutil.which("git") and not (dest / "repo" / ".git").is_dir():
-                subprocess.run(["git", "clone", "--depth", "1", git_repo, str(dest / "repo")], capture_output=True, text=True, timeout=300)
+            if git_repo and not (dest / "repo" / ".git").is_dir():
+                self._clone_git_repo_with_mirrors(git_repo, dest / "repo", prefer_mirrors=is_cn_mode)
 
             with self._lock:
                 self._download_states[mid]["progress"] = 25
             weights_dest = (dest / "weights") if git_repo else dest
             weights_dest.mkdir(parents=True, exist_ok=True)
-            script = (
-                "from huggingface_hub import snapshot_download; "
-                f"snapshot_download({repo_id!r}, local_dir={str(weights_dest)!r}, ignore_patterns=['*.md', '.gitattributes'])"
-            )
-            r = subprocess.run([py, "-c", script], env=env, capture_output=True, text=True, timeout=3600)
-            if r.returncode != 0:
-                env2 = dict(env)
-                env2["HF_ENDPOINT"] = "https://huggingface.co"
-                r2 = subprocess.run([py, "-c", script], env=env2, capture_output=True, text=True, timeout=3600)
-                if r2.returncode != 0:
-                    raise RuntimeError(scrub_media_log((r2.stderr or r2.stdout)[-300:]))
+
+            # Build ordered download strategies: use ModelScope (ms_repo) first in CN/ModelScope mode
+            # (except Apple Silicon MLX-only 4bit repos), with automatic fallback to configured HF mirror / HF!
+            strategies: list[tuple[str, str]] = []
+            if ms_repo and not has_mac_specific_mlx and (preferred_hub == "modelscope" or acc_site == "cn"):
+                strategies.append(("modelscope", ms_repo))
+                if hf_repo:
+                    strategies.append(("huggingface", hf_repo))
+            else:
+                if hf_repo:
+                    strategies.append(("huggingface", hf_repo))
+                if ms_repo:
+                    strategies.append(("modelscope", ms_repo))
+
+            if not strategies:
+                raise RuntimeError("模型未配置有效权重仓库地址")
+
+            downloaded_source = ""
+            downloaded_repo = ""
+            last_dl_err: Exception | None = None
+            for source_name, repo in strategies:
+                try:
+                    if source_name == "modelscope":
+                        self._download_from_modelscope(repo, weights_dest, py=py, env=env, mid=mid)
+                    else:
+                        self._download_from_hf(repo, weights_dest, py=py, env=env, endpoints=hf_endpoints)
+                    downloaded_source = source_name
+                    downloaded_repo = repo
+                    last_dl_err = None
+                    break
+                except Exception as e:
+                    last_dl_err = e
+                    continue
+
+            if last_dl_err is not None:
+                raise last_dl_err
+
             (dest / ".cosmic_ready").write_text(
-                json.dumps({"model_id": mid, "repo_id": repo_id, "engine_id": meta["engine_id"], "ts": time.time()}),
+                json.dumps({
+                    "model_id": mid,
+                    "repo_id": downloaded_repo or hf_repo or ms_repo,
+                    "source": downloaded_source,
+                    "engine_id": meta["engine_id"],
+                    "ts": time.time(),
+                }),
                 encoding="utf-8",
             )
             with self._lock:
@@ -1190,20 +1407,65 @@ if is_mac and "flux" in model_id.lower():
     except Exception as e:
         print(f"Apple 原生快速通道回退至通用扩散引擎: {{e}}", flush=True)
 
+import glob
 import torch
+import torch.nn.functional as F
 from diffusers import AutoPipelineForText2Image, AutoPipelineForImage2Image
 
 device = "cuda" if torch.cuda.is_available() else ("mps" if getattr(torch.backends, "mps", None) and torch.backends.mps.is_available() else "cpu")
 dtype = torch.bfloat16 if device in ("cuda", "mps") else torch.float32
-print(f"PROGRESS 20 加载图像生成权重 ({{device}})…", flush=True)
+if device == "cuda":
+    try:
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+    except Exception:
+        pass
+print("PROGRESS 20 正在加载图像生成权重…", flush=True)
 cls = AutoPipelineForImage2Image if in_img else AutoPipelineForText2Image
-pipe = cls.from_pretrained(model_dir, torch_dtype=dtype)
+pipe = None
+# Cosmic 4-bit ultra-fast quantization path when compatible checkpoint & accelerator are present
+if device == "cuda" and not in_img:
+    try:
+        svdq_files = glob.glob(os.path.join(model_dir, "**", "*svdq*.safetensors"), recursive=True)
+        if svdq_files:
+            from nunchaku import NunchakuFluxTransformer2dModel
+            tr = NunchakuFluxTransformer2dModel.from_pretrained(svdq_files[0])
+            pipe = cls.from_pretrained(model_dir, transformer=tr, torch_dtype=dtype)
+            print("PROGRESS 22 已激活 Cosmic 图像低显存极速通道…", flush=True)
+    except Exception:
+        pipe = None
+if pipe is None:
+    pipe = cls.from_pretrained(model_dir, torch_dtype=dtype)
 if device == "cuda":
     pipe.enable_model_cpu_offload()
+    # Activate quantized fast attention + step-cache acceleration transparently
+    try:
+        from sageattention import sageattn
+        _orig_sdpa = F.scaled_dot_product_attention
+        def _cosmic_fast_sdpa(q, k, v, attn_mask=None, dropout_p=0.0, is_causal=False, scale=None, **kw):
+            if attn_mask is None and dropout_p == 0.0 and q.is_cuda and q.ndim == 4:
+                try:
+                    return sageattn(q, k, v, tensor_layout="HND", is_causal=is_causal)
+                except Exception:
+                    pass
+            return _orig_sdpa(q, k, v, attn_mask=attn_mask, dropout_p=dropout_p, is_causal=is_causal, scale=scale)
+        F.scaled_dot_product_attention = _cosmic_fast_sdpa
+    except Exception:
+        pass
+    if steps >= 6:
+        try:
+            from para_attn.first_block_cache.diffusers_adapters import apply_cache_on_pipe
+            apply_cache_on_pipe(pipe, residual_diff_threshold=0.12)
+            print("PROGRESS 23 已激活 Cosmic 图像加速缓存…", flush=True)
+        except Exception:
+            pass
 else:
     pipe.to(device)
-if hasattr(pipe, "vae") and hasattr(pipe.vae, "enable_tiling"):
-    pipe.vae.enable_tiling()
+if hasattr(pipe, "vae"):
+    if hasattr(pipe.vae, "enable_tiling"):
+        pipe.vae.enable_tiling()
+    if hasattr(pipe.vae, "enable_slicing"):
+        pipe.vae.enable_slicing()
 
 gen = torch.Generator(device="cpu").manual_seed(seed)
 
@@ -1673,7 +1935,13 @@ is_ltx = {bool(is_ltx)!r}
 
 device = "cuda" if torch.cuda.is_available() else ("mps" if getattr(torch.backends, "mps", None) and torch.backends.mps.is_available() else "cpu")
 dtype = torch.bfloat16 if device in ("cuda", "mps") else torch.float32
-print(f"PROGRESS 15 加载视频生成权重 ({{device}})…", flush=True)
+if device == "cuda":
+    try:
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+    except Exception:
+        pass
+print("PROGRESS 15 正在加载视频生成权重…", flush=True)
 
 if is_ltx:
     from diffusers import LTXPipeline, LTXImageToVideoPipeline
@@ -1685,10 +1953,34 @@ else:
 pipe = cls.from_pretrained(model_dir, torch_dtype=dtype)
 if device == "cuda":
     pipe.enable_model_cpu_offload()
+    try:
+        import torch.nn.functional as F
+        from sageattention import sageattn
+        _orig_sdpa = F.scaled_dot_product_attention
+        def _cosmic_fast_sdpa(q, k, v, attn_mask=None, dropout_p=0.0, is_causal=False, scale=None, **kw):
+            if attn_mask is None and dropout_p == 0.0 and q.is_cuda and q.ndim == 4:
+                try:
+                    return sageattn(q, k, v, tensor_layout="HND", is_causal=is_causal)
+                except Exception:
+                    pass
+            return _orig_sdpa(q, k, v, attn_mask=attn_mask, dropout_p=dropout_p, is_causal=is_causal, scale=scale)
+        F.scaled_dot_product_attention = _cosmic_fast_sdpa
+    except Exception:
+        pass
+    if steps >= 8:
+        try:
+            from para_attn.first_block_cache.diffusers_adapters import apply_cache_on_pipe
+            apply_cache_on_pipe(pipe, residual_diff_threshold=0.12)
+            print("PROGRESS 18 已激活 Cosmic 视频极速加速通道…", flush=True)
+        except Exception:
+            pass
 else:
     pipe.to(device)
-if hasattr(pipe, "vae") and hasattr(pipe.vae, "enable_tiling"):
-    pipe.vae.enable_tiling()
+if hasattr(pipe, "vae"):
+    if hasattr(pipe.vae, "enable_tiling"):
+        pipe.vae.enable_tiling()
+    if hasattr(pipe.vae, "enable_slicing"):
+        pipe.vae.enable_slicing()
 
 gen = torch.Generator(device="cpu").manual_seed(seed)
 

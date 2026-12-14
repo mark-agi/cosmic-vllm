@@ -4,6 +4,7 @@ import { useGSAP } from "@gsap/react";
 import { api } from "../lib/api";
 import type { AppEdition, HardwareCalcPayload, HardwareSnapshot } from "../types";
 import { IconBolt, IconDownload, IconRefresh, IconSearch } from "../components/Icons";
+import { ApplePillDropdown } from "../components/ApplePillDropdown";
 
 interface Props {
   hardware: HardwareSnapshot | null;
@@ -85,7 +86,7 @@ export const CalculatorView: React.FC<Props> = ({ hardware, edition, onRefreshDo
   const [quantLevel, setQuantLevel] = useState<"q4" | "q8" | "fp16">("q4");
   const [archFilter, setArchFilter] = useState<"all" | "dense" | "moe">("all");
   const [inferenceMode, setInferenceMode] = useState<
-    "auto" | "cosmic_turbo" | "cosmic_compress" | "cosmic_universe" | "standard" | "vllm"
+    "auto" | "cosmic_turbo" | "cosmic_compress" | "cosmic_hyper" | "cosmic_universe" | "standard" | "vllm"
   >("auto");
   const [customParamsStr, setCustomParamsStr] = useState("27");
   const [customIsMoe, setCustomIsMoe] = useState(false);
@@ -203,10 +204,13 @@ export const CalculatorView: React.FC<Props> = ({ hardware, edition, onRefreshDo
     setDlToast(null);
     try {
       const res = await api.hubQuickDownload("modelscope", repoId);
-      const names = (res.selected_files || []).map((f) => f.name).join(" / ");
+      const selected = res.selected_files || [];
       setDlToast({
         ok: true,
-        msg: `已为「${modelLabel}」自动匹配最优量化并加入下载队列：${names || repoId}`,
+        msg:
+          selected.length > 1
+            ? `已为「${modelLabel}」开始下载（共 ${selected.length} 个文件），完成后自动入库`
+            : `已为「${modelLabel}」加入下载队列：${selected[0]?.name || repoId}`,
       });
       onRefreshDownloads?.();
     } catch (e) {
@@ -266,16 +270,17 @@ export const CalculatorView: React.FC<Props> = ({ hardware, edition, onRefreshDo
   const gpuSupportsUnlock = data?.inputs?.gpu_supports_unlock ?? true;
   const isAppleSelected = gpuModel.startsWith("apple_");
 
+  // Keep inferenceMode clean when switching between Apple Silicon (2 modes) and NVIDIA GPUs
+  useEffect(() => {
+    if (isAppleSelected && !["auto", "cosmic_turbo", "standard"].includes(inferenceMode)) {
+      setInferenceMode("auto");
+    }
+  }, [isAppleSelected, inferenceMode]);
+
   return (
     <div ref={rootRef} className="page-scroll scroll-area">
       <div className="page-header">
-        <div>
-          <p className="page-eyebrow">TOKENS & CONCURRENCY ENGINE</p>
-          <h1 className="page-title">Tokens 算力与并发计算器</h1>
-          <p className="page-sub">
-            内置 54 款 GPU 与 Apple Silicon 芯片 · 覆盖 0.5B 至 3000B 速度与并发测算
-          </p>
-        </div>
+        <h1 className="page-title">算力计算器</h1>
 
         <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
           <button type="button" className="btn" onClick={syncFromLocalHardware} disabled={!hardware}>
@@ -305,7 +310,7 @@ export const CalculatorView: React.FC<Props> = ({ hardware, edition, onRefreshDo
         <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: 14 }}>
           <div style={{ gridColumn: "span 2", minWidth: 260, display: "flex", flexDirection: "column", gap: 6 }}>
             <label style={{ fontSize: 12, fontWeight: 700, color: "var(--ink-secondary)" }}>
-              GPU 显卡型号（全系列 {data?.catalog?.gpus?.length || 44} 款）
+              GPU 显卡型号
             </label>
             <div style={{ display: "grid", gridTemplateColumns: "150px minmax(0, 1fr)", gap: 8 }}>
               <div style={{ position: "relative" }}>
@@ -331,22 +336,21 @@ export const CalculatorView: React.FC<Props> = ({ hardware, edition, onRefreshDo
                   onChange={(e) => setGpuFilter(e.target.value)}
                 />
               </div>
-              <select
-                className="select"
+              <ApplePillDropdown
+                ariaLabel="选择 GPU 显卡型号"
+                fullWidth
+                maxMenuHeight={360}
                 value={gpuModel}
-                onChange={(e) => setGpuModel(e.target.value)}
-                aria-label="选择 GPU 显卡型号"
-              >
-                {groupedGpus.map(([groupName, gpus]) => (
-                  <optgroup key={groupName} label={groupName}>
-                    {gpus.map((g) => (
-                      <option key={g.id} value={g.id}>
-                        {g.name} · {g.vram_gib}G · {g.bw_gbs} GB/s
-                      </option>
-                    ))}
-                  </optgroup>
-                ))}
-              </select>
+                onChange={setGpuModel}
+                options={groupedGpus.flatMap(([groupName, gpus]) =>
+                  gpus.map((g) => ({
+                    value: g.id,
+                    label: `${g.name} · ${g.vram_gib}G`,
+                    subtitle: `${g.bw_gbs} GB/s 显存带宽`,
+                    group: groupName,
+                  })),
+                )}
+              />
             </div>
           </div>
 
@@ -363,10 +367,10 @@ export const CalculatorView: React.FC<Props> = ({ hardware, edition, onRefreshDo
           <div style={{ gridColumn: "span 2", minWidth: 260, display: "flex", flexDirection: "column", gap: 6 }}>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
               <label style={{ fontSize: 12, fontWeight: 700, color: "var(--ink-secondary)" }}>
-                内存代数 & 通道数（影响大模型混跑速度）
+                内存代数与通道
               </label>
               <span style={{ fontSize: 11.5, fontFamily: "var(--font-mono)", fontWeight: 700, color: "var(--cyan-600)" }}>
-                实测带宽 {data?.summary?.ram_bw_gbs || "—"} GB/s
+                {data?.summary?.ram_bw_gbs || "—"} GB/s
               </span>
             </div>
             <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
@@ -433,13 +437,13 @@ export const CalculatorView: React.FC<Props> = ({ hardware, edition, onRefreshDo
           </div>
 
           <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-            <label style={{ fontSize: 12, fontWeight: 700, color: "var(--cyan-600)" }}>模拟并发用户数 (路 · 默认 1 路独享)</label>
+            <label style={{ fontSize: 12, fontWeight: 700, color: "var(--cyan-600)" }}>并发用户数</label>
             <input {...intInputProps(concurrencyStr, setConcurrencyStr)} placeholder="1" />
           </div>
 
           <div style={{ gridColumn: "span 2", minWidth: 260, display: "flex", flexDirection: "column", gap: 6 }}>
             <label style={{ fontSize: 12, fontWeight: 700, color: "var(--cyan-600)" }}>
-              上下文档位（自动按每个模型原生上限测算 · 表格同时展示三档速度）
+              上下文档位
             </label>
             <div className="seg-pills" style={{ width: "100%" }}>
               {(
@@ -513,22 +517,28 @@ export const CalculatorView: React.FC<Props> = ({ hardware, edition, onRefreshDo
           <div style={{ gridColumn: "1 / -1", display: "flex", flexDirection: "column", gap: 6 }}>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
               <label style={{ fontSize: 12, fontWeight: 700, color: "var(--cyan-600)" }}>
-                推理引擎 / 加速模式（切换可实时对比吞吐、显存占用与最大并发）
+                推理引擎模式
               </label>
               {data?.summary?.mode_note && (
                 <span style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>{data.summary.mode_note}</span>
               )}
             </div>
             <div className="seg-pills" style={{ width: "100%", flexWrap: "wrap" }}>
-              {(
-                [
-                  { id: "auto", label: "自动推荐" },
-                  { id: "cosmic_turbo", label: edition === "macos" || isAppleSelected ? "Cosmic 苹果超频" : "Cosmic 极速狂飙" },
-                  { id: "cosmic_compress", label: "Cosmic 超级压缩 (KV省半)" },
-                  ...(edition === "macos" || isAppleSelected ? [] : [{ id: "cosmic_universe" as const, label: "压缩宇宙 (Linux大MoE)" }]),
-                  { id: "standard", label: "Cosmic 通用引擎" },
-                  { id: "vllm", label: "Cosmic 高并发引擎" },
-                ] as const
+              {(isAppleSelected
+                ? ([
+                    { id: "auto", label: "自动推荐" },
+                    { id: "cosmic_turbo", label: "Cosmic 苹果极速 (生态最佳)" },
+                    { id: "standard", label: "Cosmic 通用兼容 (GGUF)" },
+                  ] as const)
+                : ([
+                    { id: "auto", label: "自动推荐" },
+                    { id: "cosmic_turbo", label: "Cosmic 极速狂飙" },
+                    { id: "cosmic_compress", label: "Cosmic 超级压缩 (KV省半)" },
+                    { id: "cosmic_hyper", label: "单卡极限专核 (V100/5090)" },
+                    { id: "cosmic_universe", label: "压缩宇宙 (Linux大MoE)" },
+                    { id: "standard", label: "Cosmic 通用引擎" },
+                    { id: "vllm", label: "Cosmic 高并发引擎" },
+                  ] as const)
               ).map((m) => (
                 <button
                   key={m.id}
@@ -599,12 +609,12 @@ export const CalculatorView: React.FC<Props> = ({ hardware, edition, onRefreshDo
         const cm = data?.custom_model;
         const statusTone =
           cm?.status === "ready"
-            ? { color: "var(--ok)", border: "rgba(5,150,105,0.32)", bg: "rgba(5,150,105,0.06)", tag: "ok" }
+            ? { color: "var(--ok)", border: "rgba(31, 138, 76, 0.28)", bg: "var(--ok-soft)", tag: "ok" }
             : cm?.status === "playable"
-              ? { color: "var(--cyan-600)", border: "rgba(8,145,178,0.32)", bg: "rgba(8,145,178,0.06)", tag: "cyan" }
+              ? { color: "var(--accent)", border: "var(--accent-border)", bg: "var(--accent-soft)", tag: "cyan" }
               : cm?.status === "slow"
-                ? { color: "var(--warn)", border: "rgba(217,119,6,0.34)", bg: "rgba(217,119,6,0.07)", tag: "warn" }
-                : { color: "var(--danger)", border: "rgba(220,38,38,0.34)", bg: "rgba(220,38,38,0.06)", tag: "danger" };
+                ? { color: "var(--warn)", border: "rgba(154, 85, 52, 0.28)", bg: "var(--warn-soft)", tag: "warn" }
+                : { color: "var(--danger)", border: "rgba(192, 57, 43, 0.28)", bg: "var(--danger-soft)", tag: "danger" };
         const quickSizes: { label: string; b: string; moe: boolean; active?: string }[] = [
           { label: "5B 稠密", b: "5", moe: false },
           { label: "12B 稠密", b: "12", moe: false },

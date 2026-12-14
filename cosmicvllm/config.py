@@ -251,9 +251,84 @@ def _default_strata_data_dir() -> str:
     return str(default_data_dir() / "engine-data")
 
 
+CN_RELAY_ORIGINS: tuple[str, ...] = (
+    "https://xn--api-o99fw79b.com",
+    "https://cosmicagi.cn",
+    "https://cosmicagi.online",
+)
+GLOBAL_RELAY_ORIGINS: tuple[str, ...] = (
+    "https://cosmicagi.online",
+    "https://cosmicagi.cn",
+    "https://xn--api-o99fw79b.com",
+)
+BUILTIN_RELAY_ORIGINS: frozenset[str] = frozenset(CN_RELAY_ORIGINS) | frozenset(GLOBAL_RELAY_ORIGINS)
+BUILTIN_RELAY_WS_URLS: frozenset[str] = frozenset(
+    f"{o.replace('https://', 'wss://', 1)}/vllm-tunnel/_ws" for o in BUILTIN_RELAY_ORIGINS
+)
+
+
+def resolve_relay_origins(site: str | None = None, configured_origin: str = "") -> list[str]:
+    """Return ordered relay HTTP origins with CN/Global routing and automatic failover.
+
+    - Custom non-builtin origins (e.g., self-hosted or test servers) are respected exclusively.
+    - For site == "cn", prioritizes https://xn--api-o99fw79b.com -> https://cosmicagi.cn -> https://cosmicagi.online.
+    - For site == "global" (default), preserves https://cosmicagi.online -> https://cosmicagi.cn -> https://xn--api-o99fw79b.com.
+    """
+    clean = (configured_origin or "").strip().rstrip("/")
+    if clean and clean not in BUILTIN_RELAY_ORIGINS:
+        return [clean]
+    s_key = "cn" if (site or "").strip().lower() == "cn" else "global"
+    return list(CN_RELAY_ORIGINS if s_key == "cn" else GLOBAL_RELAY_ORIGINS)
+
+
+def _origin_to_ws(origin: str) -> str:
+    clean = (origin or "").strip().rstrip("/")
+    if clean.startswith("https://"):
+        return "wss://" + clean[len("https://"):] + "/vllm-tunnel/_ws"
+    if clean.startswith("http://"):
+        return "ws://" + clean[len("http://"):] + "/vllm-tunnel/_ws"
+    return f"wss://{clean}/vllm-tunnel/_ws"
+
+
+def _ws_to_origin(ws_url: str) -> str:
+    clean = (ws_url or "").strip()
+    if clean.startswith("wss://"):
+        rest = clean[len("wss://"):]
+        scheme = "https://"
+    elif clean.startswith("ws://"):
+        rest = clean[len("ws://"):]
+        scheme = "http://"
+    else:
+        return "https://cosmicagi.online"
+    host = rest.split("/", 1)[0]
+    return f"{scheme}{host}"
+
+
+def resolve_tunnel_ws_candidates(
+    site: str | None = None,
+    configured_ws: str = "",
+    configured_origin: str = "",
+) -> list[tuple[str, str]]:
+    """Return ordered (ws_url, public_origin) pairs for reverse tunnel connections with automatic failover."""
+    clean_ws = (configured_ws or "").strip()
+    clean_origin = (configured_origin or "").strip().rstrip("/")
+    if clean_ws and clean_ws not in BUILTIN_RELAY_WS_URLS:
+        pub = clean_origin if (clean_origin and clean_origin not in BUILTIN_RELAY_ORIGINS) else _ws_to_origin(clean_ws)
+        return [(clean_ws, pub)]
+    origins = resolve_relay_origins(site, clean_origin)
+    out: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for origin in origins:
+        ws = _origin_to_ws(origin)
+        if ws not in seen:
+            seen.add(ws)
+            out.append((ws, origin))
+    return out
+
+
 @dataclass
 class CosmicConfig:
-    gateway_host: str = "0.0.0.0"
+    gateway_host: str = "127.0.0.1"
     gateway_port: int = 1234
     api_key: str = ""
     api_keys: list[dict[str, Any]] = field(default_factory=list)
@@ -270,12 +345,15 @@ class CosmicConfig:
     llamacpp_bin: str = ""
     kt_bin: str = ""
     cosmic_mlx_bin: str = ""
+    volta_vf_bin: str = ""
+    cosmic_hyper_bin: str = ""
     # Runtime & add-on settings
     turboquant_enabled: bool = True
     turboquant_preset: str = "iso4"
     speculative_enabled: bool = True
     speculative_method: str = "auto"
     gpu_unlock_linux_enabled: bool = False
+    volta_revive_enabled: bool = True
     tailscale_expose: bool = True
     context_length: int = 32768
     gpu_memory_utilization: float = 0.88
@@ -286,9 +364,28 @@ class CosmicConfig:
     tunnel_secret: str = field(default_factory=lambda: secrets.token_hex(16))
     tunnel_relay_ws: str = "wss://cosmicagi.online/vllm-tunnel/_ws"
     tunnel_public_origin: str = "https://cosmicagi.online"
+    auto_bind_cloud: bool = True
     dashboard_pin: str = field(default_factory=lambda: f"{secrets.randbelow(900000) + 100000}")
     dashboard_pin_version: int = 1
     cosmic_account: dict[str, Any] = field(default_factory=dict)
+    # Desktop lifecycle & background residency preferences
+    close_to_tray: bool = True
+    auto_start: bool = False
+    auto_restore_last_model: bool = True
+    last_loaded_model: dict[str, Any] = field(default_factory=dict)
+
+    def effective_site(self) -> str:
+        acc = self.cosmic_account or {}
+        s = str(acc.get("site") or "").strip().lower()
+        return s if s in ("cn", "global") else ""
+
+    def relay_origins(self, site: str | None = None) -> list[str]:
+        s = (site or self.effective_site() or "global").strip().lower()
+        return resolve_relay_origins(s, self.tunnel_public_origin)
+
+    def tunnel_ws_candidates(self, site: str | None = None) -> list[tuple[str, str]]:
+        s = (site or self.effective_site() or "global").strip().lower()
+        return resolve_tunnel_ws_candidates(s, self.tunnel_relay_ws, self.tunnel_public_origin)
 
     def resolved_binaries(self) -> dict[str, str | None]:
         managed_roots: list[Path] = [default_runtimes_dir(), default_data_dir() / "runtimes"]
@@ -309,6 +406,7 @@ class CosmicConfig:
 
         ft_candidates = [
             *[str(r / "turbo" / ("Scripts" if IS_WINDOWS else "bin") / ("ft.exe" if IS_WINDOWS else "ft")) for r in managed_roots],
+            *([str(r / "turbo" / "Scripts" / "ft.cmd") for r in managed_roots] if IS_WINDOWS else []),
             "/opt/cosmicvllm/runtime/turbo/bin/ft",
         ]
         st_candidates = [
@@ -344,6 +442,19 @@ class CosmicConfig:
             *[str(r / "universe" / "bin" / "ktransformers") for r in managed_roots],
             "/opt/cosmicvllm/runtime/universe/bin/ktransformers",
             "/usr/local/bin/ktransformers",
+        ]
+        volta_candidates = [
+            str(Path.home() / ".local" / "bin" / "vf"),
+            *[str(r / "volta" / "bin" / "vf") for r in managed_roots],
+            "/opt/cosmicvllm/runtime/volta/bin/vf",
+            "/usr/local/bin/vf",
+        ]
+        hyper_candidates = [
+            *[str(r / "hyper" / "apps" / "ninfer-serve") for r in managed_roots],
+            *[str(r / "hyper" / "bin" / "ninfer-serve") for r in managed_roots],
+            "/opt/cosmicvllm/runtime/hyper/apps/ninfer-serve",
+            "/opt/cosmicvllm/runtime/hyper/bin/ninfer-serve",
+            "/usr/local/bin/ninfer-serve",
         ]
         if IS_WINDOWS:
             ft_candidates.append(r"F:\ft-venv-cu130\Scripts\ft.exe")
@@ -391,6 +502,16 @@ class CosmicConfig:
                 "COSMIC_UNIVERSE_BIN",
                 kt_candidates,
                 ["ktransformers"],
+            ),
+            "volta_vf": self.volta_vf_bin or detect_binary(
+                "COSMIC_VOLTA_BIN",
+                volta_candidates,
+                ["vf"] if (not IS_WINDOWS and not IS_MACOS) else [],
+            ),
+            "cosmic_hyper": self.cosmic_hyper_bin or detect_binary(
+                "COSMIC_HYPER_BIN",
+                hyper_candidates,
+                ["ninfer-serve"] if (not IS_WINDOWS and not IS_MACOS) else [],
             ),
             "tailscale": detect_binary(
                 "COSMIC_TAILSCALE_BIN",

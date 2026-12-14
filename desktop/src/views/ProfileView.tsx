@@ -1,14 +1,16 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import gsap from "gsap";
 import { useGSAP } from "@gsap/react";
-import { api, getApiBase } from "../lib/api";
-import type { CosmicProfilePayload, NavTab } from "../types";
+import { loginInBrowser } from "../lib/browserLogin";
+import { api, fmtBytes, getApiBase } from "../lib/api";
+import type { AppEdition, AppUpdateCheckResult, AppUpdateStatus, CosmicProfilePayload, NavTab } from "../types";
 import {
   IconAlertTriangle,
   IconBolt,
   IconCamera,
   IconCheck,
   IconCloud,
+  IconDownload,
   IconGlobe,
   IconLock,
   IconLogOut,
@@ -21,15 +23,30 @@ import {
 } from "../components/Icons";
 
 interface Props {
+  edition: AppEdition;
   isRemote: boolean;
   theme: "light" | "dark";
+  initialUpdateInfo?: AppUpdateCheckResult | null;
+  autoCheckUpdateNonce?: number;
+  onUpdateInfoChange?: (info: AppUpdateCheckResult | null) => void;
   onToggleTheme: () => void;
   onRefreshAll: () => void;
   onLogout: () => void;
   onNavigate: (tab: NavTab) => void;
 }
 
-export const ProfileView: React.FC<Props> = ({ isRemote, theme, onToggleTheme, onRefreshAll, onLogout, onNavigate }) => {
+export const ProfileView: React.FC<Props> = ({
+  edition,
+  isRemote,
+  theme,
+  initialUpdateInfo = null,
+  autoCheckUpdateNonce = 0,
+  onUpdateInfoChange,
+  onToggleTheme,
+  onRefreshAll,
+  onLogout,
+  onNavigate,
+}) => {
   const rootRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -48,13 +65,144 @@ export const ProfileView: React.FC<Props> = ({ isRemote, theme, onToggleTheme, o
 
   // Region switch & re-auth state
   const [switchingSite, setSwitchingSite] = useState<"cn" | "global" | null>(null);
-  const [awaitingSiteSwitch, setAwaitingSiteSwitch] = useState<"cn" | "global" | null>(null);
+  const loginTask = useRef<AbortController | null>(null);
+  useEffect(() => () => loginTask.current?.abort(), []);
   const [reauthBusy, setReauthBusy] = useState(false);
 
   // Hardware payback ROI cost edit state
   const [editingRigCost, setEditingRigCost] = useState(false);
   const [rigCostDraft, setRigCostDraft] = useState("");
   const [savingRigCost, setSavingRigCost] = useState(false);
+
+  // Desktop background residency, auto-start, auto-restore & in-app hot update
+  const [closeToTray, setCloseToTray] = useState<boolean>(true);
+  const [autoStart, setAutoStart] = useState<boolean>(false);
+  const [autoRestoreModel, setAutoRestoreModel] = useState<boolean>(true);
+  const [lastLoadedName, setLastLoadedName] = useState<string>("");
+  const [savingPref, setSavingPref] = useState<string>("");
+  const [updateInfo, setUpdateInfo] = useState<AppUpdateCheckResult | null>(initialUpdateInfo);
+  const [updateChecking, setUpdateChecking] = useState<boolean>(false);
+  const [updateStatus, setUpdateStatus] = useState<AppUpdateStatus | null>(null);
+  const [updateMsg, setUpdateMsg] = useState<string>("");
+  const [autoInstallAfterDownload, setAutoInstallAfterDownload] = useState<boolean>(false);
+  const autoInstallTriggeredRef = useRef<boolean>(false);
+
+  const hasDesktopBridge = typeof window !== "undefined" && Boolean(window.cosmic?.getDesktopPrefs);
+
+  const loadDesktopPrefs = useCallback(async () => {
+    try {
+      const cfg = await api.config();
+      if (typeof cfg.close_to_tray === "boolean") setCloseToTray(cfg.close_to_tray);
+      if (typeof cfg.auto_start === "boolean") setAutoStart(cfg.auto_start);
+      if (typeof cfg.auto_restore_last_model === "boolean") setAutoRestoreModel(cfg.auto_restore_last_model);
+      const last = cfg.last_loaded_model as { model_name?: string } | undefined;
+      if (last?.model_name) setLastLoadedName(last.model_name);
+    } catch {
+      /* noop */
+    }
+    try {
+      const nativePrefs = await window.cosmic?.getDesktopPrefs?.();
+      if (nativePrefs) {
+        setCloseToTray(nativePrefs.closeToTray);
+        setAutoStart(nativePrefs.autoStart);
+      }
+    } catch {
+      /* noop */
+    }
+    try {
+      const st = await api.appUpdateStatus();
+      if (st && st.status !== "idle") setUpdateStatus(st);
+    } catch {
+      /* noop */
+    }
+  }, []);
+
+  const handleCheckUpdate = useCallback(async () => {
+    setUpdateChecking(true);
+    setUpdateMsg("");
+    try {
+      const res = await api.appUpdateCheck(edition);
+      setUpdateInfo(res);
+      onUpdateInfoChange?.(res);
+      setUpdateMsg(res.message || (res.has_update ? `发现新版本 v${res.latest_version}` : `当前已是最新版本 v${res.current_version}`));
+    } catch (e) {
+      setUpdateMsg(`检查更新失败：${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      setUpdateChecking(false);
+    }
+  }, [edition, onUpdateInfoChange]);
+
+  const handleDownloadUpdate = async () => {
+    if (!updateInfo?.download_url) {
+      setUpdateMsg("当前更新源未提供直链安装包，请稍后重试检查更新。");
+      return;
+    }
+    setUpdateMsg("正在下载并校验更新包，验证成功后将启动安装流程…");
+    autoInstallTriggeredRef.current = false;
+    setAutoInstallAfterDownload(true);
+    try {
+      const st = await api.appUpdateDownload({
+        download_url: updateInfo.download_url,
+        mirrors: updateInfo.mirrors || [],
+        version: updateInfo.latest_version,
+        filename: updateInfo.filename,
+        sha256: updateInfo.sha256,
+      });
+      setUpdateStatus(st);
+    } catch (e) {
+      setAutoInstallAfterDownload(false);
+      setUpdateMsg(`启动下载失败：${e instanceof Error ? e.message : String(e)}`);
+    }
+  };
+
+  const handleInstallDownloadedUpdate = useCallback(async () => {
+    if (!updateStatus?.file_path || !updateStatus.sha256_verified) return;
+    if (window.cosmic?.openUpdateInstaller) {
+      setUpdateMsg("正在复核安装包，请稍候…");
+      const res = await window.cosmic.openUpdateInstaller(updateStatus.file_path);
+      if (!res.ok) {
+        setUpdateMsg(`应用更新失败：${res.error || "未知错误"}`);
+      } else {
+        setUpdateMsg("已启动安装流程，请按系统提示完成更新。");
+      }
+    } else {
+      setUpdateMsg(`安装包已就绪：${updateStatus.file_path}`);
+    }
+  }, [updateStatus?.file_path, updateStatus?.sha256_verified]);
+
+  const handleToggleDesktopPref = async (key: "close_to_tray" | "auto_start" | "auto_restore_last_model", nextVal: boolean) => {
+    setSavingPref(key);
+    if (key === "close_to_tray") setCloseToTray(nextVal);
+    if (key === "auto_start") setAutoStart(nextVal);
+    if (key === "auto_restore_last_model") setAutoRestoreModel(nextVal);
+    try {
+      await api.patchConfig({ [key]: nextVal });
+      if (key === "close_to_tray") {
+        await window.cosmic?.setDesktopPrefs?.({ closeToTray: nextVal });
+      } else if (key === "auto_start") {
+        await window.cosmic?.setDesktopPrefs?.({ autoStart: nextVal });
+      }
+      setToast({
+        ok: true,
+        msg:
+          key === "close_to_tray"
+            ? nextVal
+              ? "已开启关窗最小化到系统托盘（后台持续运行不断网）"
+              : "已设为关闭窗口时直接退出应用"
+            : key === "auto_start"
+              ? nextVal
+                ? "已开启开机自动启动（后台静默拉起网关）"
+                : "已关闭开机自动启动"
+              : nextVal
+                ? "已开启启动后自动恢复上次加载的模型"
+                : "已关闭启动自动恢复模型",
+      });
+    } catch (e) {
+      setToast({ ok: false, msg: `保存设置失败：${e instanceof Error ? e.message : String(e)}` });
+    } finally {
+      setSavingPref("");
+    }
+  };
 
   const loadProfile = useCallback(async () => {
     setLoading(true);
@@ -75,29 +223,42 @@ export const ProfileView: React.FC<Props> = ({ isRemote, theme, onToggleTheme, o
 
   useEffect(() => {
     void loadProfile();
-  }, [loadProfile]);
+    void loadDesktopPrefs();
+  }, [loadProfile, loadDesktopPrefs]);
 
-  // Poll until OAuth completes after clicking "Switch Region"
   useEffect(() => {
-    if (!awaitingSiteSwitch) return;
+    if (initialUpdateInfo) setUpdateInfo(initialUpdateInfo);
+  }, [initialUpdateInfo]);
+
+  useEffect(() => {
+    if (autoCheckUpdateNonce > 0) {
+      void handleCheckUpdate();
+    }
+  }, [autoCheckUpdateNonce, handleCheckUpdate]);
+
+  useEffect(() => {
+    if (updateStatus?.status !== "downloading") return;
     const t = window.setInterval(() => {
-      api
-        .accountStatus()
-        .then((st) => {
-          if (st.logged_in && st.account?.site === awaitingSiteSwitch) {
-            setAwaitingSiteSwitch(null);
-            setToast({
-              ok: true,
-              msg: `已成功切换至${awaitingSiteSwitch === "cn" ? "中国站 · 牛来API" : "国际站 · cosmicapi.cn"}并同步算力通道！`,
-            });
-            onRefreshAll();
-            void loadProfile();
-          }
-        })
-        .catch(() => {});
-    }, 1800);
+      api.appUpdateStatus().then(setUpdateStatus).catch(() => {});
+    }, 700);
     return () => window.clearInterval(t);
-  }, [awaitingSiteSwitch, loadProfile, onRefreshAll]);
+  }, [updateStatus?.status]);
+
+  // True 1-click flow: once verified download finishes, trigger in-place upgrade & relaunch automatically
+  useEffect(() => {
+    if (
+      autoInstallAfterDownload &&
+      !autoInstallTriggeredRef.current &&
+      updateStatus?.status === "ready" &&
+      updateStatus.sha256_verified &&
+      updateStatus.file_path &&
+      window.cosmic?.openUpdateInstaller
+    ) {
+      autoInstallTriggeredRef.current = true;
+      setAutoInstallAfterDownload(false);
+      void handleInstallDownloadedUpdate();
+    }
+  }, [autoInstallAfterDownload, updateStatus?.status, updateStatus?.file_path, handleInstallDownloadedUpdate]);
 
   useGSAP(
     () => {
@@ -167,56 +328,31 @@ export const ProfileView: React.FC<Props> = ({ isRemote, theme, onToggleTheme, o
     }
   };
 
-  const handleSwitchSite = async (targetSite: "cn" | "global") => {
-    if (profile?.site === targetSite) return;
-    setSwitchingSite(targetSite);
+  const authorize = async (site: "cn" | "global", switching: boolean) => {
+    if (loginTask.current || (switching && profile?.site === site)) return;
+    const task = new AbortController();
+    loginTask.current = task;
+    if (switching) setSwitchingSite(site);
+    else setReauthBusy(true);
     setToast(null);
     try {
-      const res = await api.accountSwitchSite(targetSite);
-      window.open(res.auth_url, "_blank", "noopener,noreferrer");
-      setAwaitingSiteSwitch(targetSite);
-      setToast({
-        ok: true,
-        msg: `已打开${targetSite === "cn" ? "中国站（牛来API）" : "国际站（cosmicapi.cn）"}官方授权页，确认登录后将自动切换并重新绑定本机！`,
-      });
+      await loginInBrowser(site, task.signal, switching);
+      if (task.signal.aborted) return;
+      setToast({ ok: true, msg: switching ? "已切换到" + (site === "cn" ? "牛来 API" : "CosmicAPI") : "已重新授权" });
+      onRefreshAll();
+      void loadProfile();
     } catch (err) {
-      setToast({ ok: false, msg: err instanceof Error ? err.message : String(err) });
+      if (!task.signal.aborted) setToast({ ok: false, msg: err instanceof Error ? err.message : "授权未完成" });
     } finally {
-      setSwitchingSite(null);
+      loginTask.current = null;
+      if (!task.signal.aborted) {
+        setSwitchingSite(null);
+        setReauthBusy(false);
+      }
     }
   };
-
-  const handleReauthSync = async () => {
-    if (!profile) return;
-    setReauthBusy(true);
-    setToast(null);
-    try {
-      const res = await api.accountOAuthStart(profile.site);
-      window.open(res.auth_url, "_blank", "noopener,noreferrer");
-      setToast({
-        ok: true,
-        msg: "已打开 Cosmic 官方授权页，完成确认后将自动刷新云端余额并建立长期保活会话。",
-      });
-      const poll = window.setInterval(() => {
-        api
-          .accountProfile()
-          .then((p) => {
-            if (p.balance_live) {
-              window.clearInterval(poll);
-              setProfile(p);
-              setToast({ ok: true, msg: "云端余额与累计消费已实时同步！" });
-              onRefreshAll();
-            }
-          })
-          .catch(() => {});
-      }, 2200);
-      window.setTimeout(() => window.clearInterval(poll), 90000);
-    } catch (err) {
-      setToast({ ok: false, msg: err instanceof Error ? err.message : String(err) });
-    } finally {
-      setReauthBusy(false);
-    }
-  };
+  const handleSwitchSite = (site: "cn" | "global") => authorize(site, true);
+  const handleReauthSync = () => profile && authorize(profile.site, false);
 
   const handleSaveRigCost = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -256,13 +392,7 @@ export const ProfileView: React.FC<Props> = ({ isRemote, theme, onToggleTheme, o
   return (
     <div ref={rootRef} className="page-scroll scroll-area">
       <div className="page-header">
-        <div>
-          <p className="page-eyebrow">ACCOUNT & PREFERENCES</p>
-          <h1 className="page-title">账号与偏好设置</h1>
-          <p className="page-sub">
-            账号资料、钱包余额、外观主题与换区设置
-          </p>
-        </div>
+        <h1 className="page-title">账号与偏好</h1>
 
         <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
           <button type="button" className="btn" onClick={() => void loadProfile()} disabled={loading}>
@@ -304,8 +434,8 @@ export const ProfileView: React.FC<Props> = ({ isRemote, theme, onToggleTheme, o
 
       {/* Identity + Wallet Two-Column Hero */}
       <div className="grid-2">
-        {/* Identity Card */}
-        <section className="glass-card prof-anim" style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+        {/* Identity Card (Brushed Titanium Apple Wallet Hero) */}
+        <section className="apple-titanium-card prof-anim" style={{ display: "flex", flexDirection: "column", gap: 16 }}>
           <div style={{ display: "flex", alignItems: "center", gap: 16 }}>
             <div style={{ position: "relative", flexShrink: 0 }}>
               <div
@@ -319,9 +449,9 @@ export const ProfileView: React.FC<Props> = ({ isRemote, theme, onToggleTheme, o
                   display: "grid",
                   placeItems: "center",
                   color: "var(--btn-primary-ink)",
-                  fontFamily: "var(--font-serif)",
+                  fontFamily: "var(--font-display)",
                   fontSize: 28,
-                  fontWeight: 500,
+                  fontWeight: 600,
                 }}
               >
                 {resolvedAvatarSrc ? (
@@ -380,7 +510,7 @@ export const ProfileView: React.FC<Props> = ({ isRemote, theme, onToggleTheme, o
               <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
                 <span className="tag cyan">
                   <IconGlobe size={11} />
-                  {profile?.site === "cn" ? "中国站 · 牛来API" : "国际站 · cosmicapi.cn"}
+                  {profile?.site === "cn" ? "牛来 API" : "CosmicAPI"}
                 </span>
                 <span className="tag">@{profile?.username || "—"}</span>
                 {profile?.group && <span className="tag indigo">用户组: {profile.group}</span>}
@@ -518,11 +648,11 @@ export const ProfileView: React.FC<Props> = ({ isRemote, theme, onToggleTheme, o
               <button
                 type="button"
                 className="btn btn-primary"
-                disabled={reauthBusy}
+                disabled={reauthBusy || switchingSite !== null}
                 onClick={() => void handleReauthSync()}
               >
                 <IconRefresh size={14} />
-                {reauthBusy ? "正在打开授权…" : "重新授权同步云端余额"}
+                {reauthBusy ? "等待浏览器授权…" : "重新授权同步云端余额"}
               </button>
             )}
             <button
@@ -779,21 +909,21 @@ export const ProfileView: React.FC<Props> = ({ isRemote, theme, onToggleTheme, o
                   width: 38,
                   height: 28,
                   borderRadius: 7,
-                  background: "#FAF9F5",
-                  border: "1px solid #DCD7CB",
+                  background: "#F5F5F7",
+                  border: "1px solid #DCDCE0",
                   display: "flex",
                   overflow: "hidden",
                   flexShrink: 0,
                 }}
               >
-                <span style={{ width: 12, background: "#F3F1EA", borderRight: "1px solid #E6E2D8" }} />
+                <span style={{ width: 12, background: "#FFFFFF", borderRight: "1px solid #E5E5EA" }} />
                 <span style={{ flex: 1, display: "grid", placeItems: "center" }}>
                   <span style={{ width: 10, height: 3, borderRadius: 2, background: "#C96442" }} />
                 </span>
               </span>
               <div>
-                <div style={{ fontWeight: 600, fontSize: 13.5, color: "var(--ink)" }}>暖白浅色（默认）</div>
-                <div style={{ fontSize: 12, color: "var(--ink-muted)" }}>Warm Alabaster · 柔和纸感护眼阅读</div>
+                <div style={{ fontWeight: 600, fontSize: 13.5, color: "var(--ink)" }}>纯净浅色（默认）</div>
+                <div style={{ fontSize: 12, color: "var(--ink-muted)" }}>Apple Porcelain · 澄澈液态玻璃</div>
               </div>
             </div>
             {theme === "light" && <span className="tag cyan"><IconCheck size={11} /> 当前</span>}
@@ -822,25 +952,216 @@ export const ProfileView: React.FC<Props> = ({ isRemote, theme, onToggleTheme, o
                   width: 38,
                   height: 28,
                   borderRadius: 7,
-                  background: "#1F1E1B",
-                  border: "1px solid #3D3A33",
+                  background: "#1C1C1E",
+                  border: "1px solid #3A3A3C",
                   display: "flex",
                   overflow: "hidden",
                   flexShrink: 0,
                 }}
               >
-                <span style={{ width: 12, background: "#181714", borderRight: "1px solid #32302A" }} />
+                <span style={{ width: 12, background: "#121214", borderRight: "1px solid #2C2C2E" }} />
                 <span style={{ flex: 1, display: "grid", placeItems: "center" }}>
                   <span style={{ width: 10, height: 3, borderRadius: 2, background: "#D97757" }} />
                 </span>
               </span>
               <div>
-                <div style={{ fontWeight: 600, fontSize: 13.5, color: "var(--ink)" }}>暖炭深色</div>
-                <div style={{ fontSize: 12, color: "var(--ink-muted)" }}>Warm Charcoal · 低眩光夜间专注模式</div>
+                <div style={{ fontWeight: 600, fontSize: 13.5, color: "var(--ink)" }}>深空暗黑</div>
+                <div style={{ fontSize: 12, color: "var(--ink-muted)" }}>Space Black · 低眩光深邃钛金</div>
               </div>
             </div>
             {theme === "dark" && <span className="tag cyan"><IconCheck size={11} /> 当前</span>}
           </button>
+        </div>
+      </section>
+
+      {/* Desktop Background Residency, Auto-Start, Auto-Restore & In-App Hot Update */}
+      <section className="glass-card prof-anim" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+          <div>
+            <div style={{ fontWeight: 600, fontSize: 15, display: "flex", alignItems: "center", gap: 7 }}>
+              <IconDownload size={16} />
+              后台运行、自启动与自动更新
+            </div>
+            <div style={{ fontSize: 12.5, color: "var(--ink-muted)", marginTop: 2 }}>
+              关窗不中断本地 API 与内网穿透，支持开机后台自启、模型自动恢复与客户端一键热更新
+            </div>
+          </div>
+          <span className="tag" style={{ fontFamily: "var(--font-mono)" }}>
+            v{updateInfo?.current_version || "4.0.1"} · {edition === "macos" ? "macOS" : edition === "linux" ? "Linux" : "Windows"}
+          </span>
+        </div>
+
+        <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+          <div
+            className="glass-card-subtle"
+            style={{ padding: "12px 15px", display: "flex", alignItems: "center", justifyContent: "space-between", gap: 14 }}
+          >
+            <div>
+              <div style={{ fontWeight: 600, fontSize: 13.5, color: "var(--ink)" }}>关闭窗口后后台运行（关窗不断网）</div>
+              <div style={{ fontSize: 12, color: "var(--ink-muted)", marginTop: 2 }}>
+                点击窗口关闭按钮时最小化到系统托盘，本地推理网关、API 与公网穿透持续在线
+              </div>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-label="关闭窗口后后台运行"
+              aria-checked={closeToTray}
+              disabled={savingPref === "close_to_tray"}
+              className={`apple-switch ${closeToTray ? "is-on" : ""}`}
+              onClick={() => void handleToggleDesktopPref("close_to_tray", !closeToTray)}
+            >
+              <span className="apple-switch-thumb" />
+            </button>
+          </div>
+
+          <div
+            className="glass-card-subtle"
+            style={{ padding: "12px 15px", display: "flex", alignItems: "center", justifyContent: "space-between", gap: 14 }}
+          >
+            <div>
+              <div style={{ fontWeight: 600, fontSize: 13.5, color: "var(--ink)" }}>开机自动启动</div>
+              <div style={{ fontSize: 12, color: "var(--ink-muted)", marginTop: 2 }}>
+                系统登录后自动在后台托盘拉起 Cosmic vLLM，适合 7×24 小时个人算力节点
+              </div>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-label="开机自动启动"
+              aria-checked={autoStart}
+              disabled={savingPref === "auto_start"}
+              className={`apple-switch ${autoStart ? "is-on" : ""}`}
+              onClick={() => void handleToggleDesktopPref("auto_start", !autoStart)}
+            >
+              <span className="apple-switch-thumb" />
+            </button>
+          </div>
+
+          <div
+            className="glass-card-subtle"
+            style={{ padding: "12px 15px", display: "flex", alignItems: "center", justifyContent: "space-between", gap: 14 }}
+          >
+            <div>
+              <div style={{ fontWeight: 600, fontSize: 13.5, color: "var(--ink)" }}>启动后自动恢复上次加载的模型</div>
+              <div style={{ fontSize: 12, color: "var(--ink-muted)", marginTop: 2 }}>
+                {lastLoadedName
+                  ? `上次运行模型：${lastLoadedName}（重启客户端后将自动挂载）`
+                  : "下次启动时自动按上次参数挂载模型，开箱即用"}
+              </div>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-label="启动后自动恢复上次加载的模型"
+              aria-checked={autoRestoreModel}
+              disabled={savingPref === "auto_restore_last_model"}
+              className={`apple-switch ${autoRestoreModel ? "is-on" : ""}`}
+              onClick={() => void handleToggleDesktopPref("auto_restore_last_model", !autoRestoreModel)}
+            >
+              <span className="apple-switch-thumb" />
+            </button>
+          </div>
+        </div>
+
+        {/* In-App Update Bar */}
+        <div
+          className="glass-card-subtle"
+          style={{
+            padding: "14px 16px",
+            display: "flex",
+            flexDirection: "column",
+            gap: 10,
+            borderColor: updateInfo?.has_update ? "var(--accent-border)" : undefined,
+          }}
+        >
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+              <span style={{ fontWeight: 600, fontSize: 13.5, color: "var(--ink)" }}>客户端热更新</span>
+              {updateInfo?.has_update ? (
+                <span className="tag cyan">发现新版本 v{updateInfo.latest_version}</span>
+              ) : (
+                <span className="tag">当前 v{updateInfo?.current_version || "4.0.1"}</span>
+              )}
+              {updateMsg && (
+                <span style={{ fontSize: 12, color: updateInfo?.has_update ? "var(--accent)" : "var(--ink-secondary)" }}>
+                  {updateMsg}
+                </span>
+              )}
+            </div>
+
+            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={updateChecking}
+                onClick={() => void handleCheckUpdate()}
+              >
+                <IconRefresh size={13} />
+                {updateChecking ? "正在检查…" : "检查更新"}
+              </button>
+
+              {updateInfo?.has_update && updateStatus?.status !== "downloading" && updateStatus?.status !== "ready" && (
+                <button type="button" className="btn btn-primary btn-sm" onClick={() => void handleDownloadUpdate()}>
+                  <IconDownload size={13} />
+                  一键更新到 v{updateInfo.latest_version}
+                </button>
+              )}
+
+              {updateStatus?.status === "ready" && (
+                <button type="button" className="btn btn-primary btn-sm" onClick={() => void handleInstallDownloadedUpdate()}>
+                  <IconCheck size={13} />
+                  立即原地重启更新
+                </button>
+              )}
+
+              {hasDesktopBridge && (
+                <button type="button" className="btn btn-sm" onClick={() => window.cosmic?.hideToTray?.()}>
+                  最小化到托盘
+                </button>
+              )}
+            </div>
+          </div>
+
+          {updateInfo?.has_update && updateInfo.release_notes && (
+            <div
+              style={{
+                fontSize: 12.5,
+                lineHeight: 1.6,
+                color: "var(--ink-secondary)",
+                whiteSpace: "pre-wrap",
+                padding: "8px 10px",
+                borderRadius: 10,
+                background: "var(--surface-panel)",
+                border: "1px solid var(--line)",
+              }}
+            >
+              {updateInfo.release_notes}
+            </div>
+          )}
+
+          {updateStatus && (updateStatus.status === "downloading" || updateStatus.status === "error" || updateStatus.status === "ready") && (
+            <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+              <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12, fontFamily: "var(--font-mono)", color: "var(--ink-secondary)" }}>
+                <span>
+                  {updateStatus.status === "downloading"
+                    ? `正在下载 ${updateStatus.filename || "更新包"}…`
+                    : updateStatus.status === "ready"
+                      ? `更新包已就绪：${updateStatus.filename}`
+                      : updateStatus.error}
+                </span>
+                <span>
+                  {updateStatus.progress}%
+                  {updateStatus.speed_bps > 0 && updateStatus.status === "downloading"
+                    ? ` · ${fmtBytes(updateStatus.speed_bps)}/s`
+                    : ""}
+                </span>
+              </div>
+              <div className="progress-track">
+                <div className="progress-fill" style={{ width: `${Math.max(4, Math.min(100, updateStatus.progress || 0))}%` }} />
+              </div>
+            </div>
+          )}
         </div>
       </section>
 
@@ -852,7 +1173,7 @@ export const ProfileView: React.FC<Props> = ({ isRemote, theme, onToggleTheme, o
             中国站 / 国际站一键换区
           </div>
           <p style={{ margin: 0, fontSize: 12.5, color: "var(--ink-secondary)", lineHeight: 1.6 }}>
-            Cosmic vLLM 统一支持中国站与国际站，点击即可自动授权切换。
+            切换后将通过浏览器重新登录。
           </p>
 
           <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
@@ -860,10 +1181,10 @@ export const ProfileView: React.FC<Props> = ({ isRemote, theme, onToggleTheme, o
               type="button"
               className={`btn ${profile?.site === "cn" ? "btn-primary" : ""}`}
               style={{ height: 46, justifyContent: "space-between", padding: "0 14px" }}
-              disabled={profile?.site === "cn" || switchingSite !== null}
+              disabled={profile?.site === "cn" || switchingSite !== null || reauthBusy}
               onClick={() => void handleSwitchSite("cn")}
             >
-              <span>中国站 · 牛来API</span>
+              <span>牛来 API</span>
               {profile?.site === "cn" ? (
                 <span className="tag" style={{ background: "rgba(255,255,255,0.18)", color: "inherit", border: "none" }}>
                   <IconCheck size={11} /> 当前
@@ -879,10 +1200,10 @@ export const ProfileView: React.FC<Props> = ({ isRemote, theme, onToggleTheme, o
               type="button"
               className={`btn ${profile?.site === "global" ? "btn-primary" : ""}`}
               style={{ height: 46, justifyContent: "space-between", padding: "0 14px" }}
-              disabled={profile?.site === "global" || switchingSite !== null}
+              disabled={profile?.site === "global" || switchingSite !== null || reauthBusy}
               onClick={() => void handleSwitchSite("global")}
             >
-              <span>国际站 · cosmicapi.cn</span>
+              <span>CosmicAPI</span>
               {profile?.site === "global" ? (
                 <span className="tag" style={{ background: "rgba(255,255,255,0.18)", color: "inherit", border: "none" }}>
                   <IconCheck size={11} /> 当前

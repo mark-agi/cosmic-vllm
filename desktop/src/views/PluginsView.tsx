@@ -1,7 +1,8 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import gsap from "gsap";
 import { useGSAP } from "@gsap/react";
 import { api } from "../lib/api";
+import { driverPlan, gpuInventoryKey } from "../lib/gpuInventory";
 import type {
   AddonItem,
   AddonTask,
@@ -36,6 +37,16 @@ import {
   IconX,
 } from "../components/Icons";
 
+const DRIVER_LABELS: Record<string, string> = {
+  ready: "驱动正常",
+  blocked: "暂不可安装",
+  review: "需人工核对",
+  available: "有可用驱动",
+  reboot: "需重启复检",
+  empty: "未检测到 NVIDIA 显卡",
+  manual: "手动检查驱动",
+};
+
 interface Props {
   hardware: HardwareSnapshot | null;
   engines: EngineInfo[];
@@ -57,7 +68,11 @@ export const PluginsView: React.FC<Props> = ({ hardware, engines, plugins, runti
   const rootRef = useRef<HTMLDivElement | null>(null);
   const [installingAddonId, setInstallingAddonId] = useState<string | null>(null);
   const [installingEngineId, setInstallingEngineId] = useState<string | null>(null);
+  const inventoryKey = gpuInventoryKey(edition, hardware);
+  const [driverRevision, setDriverRevision] = useState(0);
+  const driverGeneration = useRef(0);
   const [driverCheckBusy, setDriverCheckBusy] = useState(false);
+  const [driverError, setDriverError] = useState("");
   const [driverReport, setDriverReport] = useState<DriverCheckResult | null>(null);
   const [activeTask, setActiveTask] = useState<AddonTask | null>(null);
   const [toast, setToast] = useState<{ ok: boolean; message: string } | null>(null);
@@ -66,7 +81,12 @@ export const PluginsView: React.FC<Props> = ({ hardware, engines, plugins, runti
   const [finetuneBusy, setFinetuneBusy] = useState(false);
   const [mediaSt, setMediaSt] = useState<MediaStudioStatus | null>(null);
   const [mediaInstBusyId, setMediaInstBusyId] = useState<string | null>(null);
-  const [sudoPromptAddon, setSudoPromptAddon] = useState<AddonItem | null>(null);
+  const [sudoPrompt, setSudoPrompt] = useState<{ addon: AddonItem; planId?: string } | null>(null);
+  const sudoPromptAddon = sudoPrompt?.addon;
+  const closeSudoPrompt = () => {
+    setSudoPrompt(null);
+    setSudoPassword("");
+  };
   const [sudoPassword, setSudoPassword] = useState("");
   const [sudoBusy, setSudoBusy] = useState(false);
 
@@ -88,13 +108,16 @@ export const PluginsView: React.FC<Props> = ({ hardware, engines, plugins, runti
   );
 
   useEffect(() => {
+    let disposed = false;
+    setSpeedMatrix(null);
     const activeCtx = runtime?.context_length || 32768;
     const activeMid = runtime?.model?.id || "";
     api
       .hardwareSpeedMatrix(activeMid, activeCtx)
-      .then((res) => setSpeedMatrix(res))
+      .then((res) => { if (!disposed) setSpeedMatrix(res); })
       .catch(() => {});
-  }, [hardware?.total_vram_gib, runtime?.model?.id, runtime?.context_length]);
+    return () => { disposed = true; };
+  }, [inventoryKey, hardware?.total_vram_gib, runtime?.model?.id, runtime?.context_length]);
 
   useEffect(() => {
     api
@@ -164,7 +187,10 @@ export const PluginsView: React.FC<Props> = ({ hardware, engines, plugins, runti
         .addonTaskDetail(activeTask.id)
         .then((next) => {
           setActiveTask(next);
-          if (next.status !== "running") onRefresh();
+          if (next.status !== "running") {
+            if (next.addon_id === "nvidia_driver") setDriverRevision(v => v + 1);
+            onRefresh();
+          }
         })
         .catch(() => {});
     }, 1200);
@@ -178,36 +204,80 @@ export const PluginsView: React.FC<Props> = ({ hardware, engines, plugins, runti
     return () => window.clearInterval(t);
   }, [engines, onRefresh]);
 
-  const handleCheckDriver = async () => {
-    setDriverCheckBusy(true);
-    setToast(null);
-    try {
-      const res = await api.checkDriver(edition);
-      setDriverReport(res);
-      onRefresh();
-    } catch (e) {
-      setToast({ ok: false, message: `驱动检测失败：${e instanceof Error ? e.message : String(e)}` });
-    } finally {
+  const refreshRef = useRef(onRefresh);
+  useLayoutEffect(() => { refreshRef.current = onRefresh; }, [onRefresh]);
+
+  useLayoutEffect(() => {
+    const generation = ++driverGeneration.current;
+    setDriverError("");
+    setDriverReport(null);
+    if (sudoPrompt?.planId) closeSudoPrompt();
+    if (!inventoryKey || edition === "macos") {
       setDriverCheckBusy(false);
+      return;
     }
+    const controller = new AbortController();
+    setDriverCheckBusy(true);
+    // Defer the request so a StrictMode remount does not issue a second scan.
+    const timer = window.setTimeout(async () => {
+      try {
+        const result = await api.checkDriver(edition, controller.signal);
+        if (controller.signal.aborted || generation !== driverGeneration.current) return;
+        setDriverReport(result);
+        refreshRef.current();
+      } catch (e) {
+        if (!controller.signal.aborted && generation === driverGeneration.current) {
+          setDriverError(e instanceof Error ? e.message : String(e));
+        }
+      } finally {
+        if (!controller.signal.aborted && generation === driverGeneration.current) setDriverCheckBusy(false);
+      }
+    }, 100);
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+      driverGeneration.current++;
+    };
+  }, [edition, inventoryKey, driverRevision]);
+
+  const handleCheckDriver = () => {
+    setToast(null);
+    setDriverRevision(v => v + 1);
+    if (!inventoryKey) onRefresh();
   };
 
-  const handleInstallAddon = async (addon: AddonItem, pwd = "") => {
+  const plan = driverPlan(edition, hardware, driverReport);
+  const driverAddon = plugins?.addons?.find(a => a.id === "nvidia_driver");
+  const driverInstalling = installingAddonId === "nvidia_driver" ||
+    (activeTask?.addon_id === "nvidia_driver" && activeTask.status === "running");
+  const driverStatus = driverReport?.status === "available" && !plan ? "review" : driverReport?.status;
+  const driverLabel = DRIVER_LABELS[driverStatus ?? ""] ?? "驱动检测结果";
+
+  const handleInstallAddon = async (addon: AddonItem, pwd = "", planId?: string) => {
+    const isDriver = addon.id === "nvidia_driver";
+    if (isDriver && (!plan || plan.id !== planId || driverInstalling || driverCheckBusy)) {
+      handleCheckDriver();
+      return;
+    }
+    const generation = driverGeneration.current;
     setInstallingAddonId(addon.id);
     setToast(null);
     try {
-      const res = await api.installAddon(addon.id, edition, pwd);
+      const res = await api.installAddon(addon.id, edition, pwd, planId);
       if (res.needs_sudo_password) {
-        setSudoPromptAddon(addon);
+        if (isDriver && generation !== driverGeneration.current) return;
+        setSudoPrompt({ addon, planId });
         setSudoPassword("");
         return;
       }
       if (res.task) {
         setActiveTask(res.task);
+        if (isDriver) setDriverReport(null);
       } else {
         setToast({ ok: res.ok, message: res.message });
+        if (isDriver) setDriverRevision(v => v + 1);
       }
-      if (res.open_url) {
+      if (res.open_url && !isDriver) {
         window.open(res.open_url, "_blank", "noopener,noreferrer");
       }
       onRefresh();
@@ -218,16 +288,31 @@ export const PluginsView: React.FC<Props> = ({ hardware, engines, plugins, runti
     }
   };
 
+  const confirmDriverInstall = () => {
+    if (!plan || !driverAddon || driverCheckBusy || driverInstalling) return;
+    const message = [
+      "确认安装 NVIDIA 驱动？", plan.spec, ...plan.changes,
+      "安装会更改系统驱动。请先保存工作并停止推理任务。安装完成后需要手动重启电脑。",
+    ].join("\n");
+    if (window.confirm(message)) void handleInstallAddon(driverAddon, "", plan.id);
+  };
+
+  const confirmUnlockRollback = (addon: AddonItem) => {
+    if (addon.id !== "gpu_unlock" || !addon.can_rollback || edition !== "linux") return;
+    if (window.confirm("确认备份启动设置并在下次重启后禁用 GPU Unlock？已安装文件将保留。")) {
+      void handleInstallAddon({ ...addon, id: "gpu_unlock_rollback", name: "停用 GPU Unlock" });
+    }
+  };
+
   const submitSudoInstall = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!sudoPromptAddon || !sudoPassword) return;
-    const addon = sudoPromptAddon;
+    if (!sudoPrompt || !sudoPassword || sudoBusy) return;
+    const { addon, planId } = sudoPrompt;
     const p = sudoPassword;
-    setSudoPassword("");
+    closeSudoPrompt();
     setSudoBusy(true);
     try {
-      await handleInstallAddon(addon, p);
-      setSudoPromptAddon(null);
+      await handleInstallAddon(addon, p, planId);
     } finally {
       setSudoBusy(false);
     }
@@ -247,33 +332,26 @@ export const PluginsView: React.FC<Props> = ({ hardware, engines, plugins, runti
     }
   };
 
-  const visibleAddons = plugins?.addons || [];
+  const visibleAddons = (plugins?.addons || []).filter(addon =>
+    addon.id === "nvidia_driver" || addon.can_install !== false || addon.installed || addon.can_rollback
+  );
   const pendingItems = plugins?.pending_required_items || [];
   const pendingCount = plugins?.pending_required_count || 0;
-  const primaryGpu = hardware?.gpus?.[0];
-  const gpuVramPct = primaryGpu && primaryGpu.vram_total_mib > 0
-    ? Math.round((primaryGpu.vram_used_mib / primaryGpu.vram_total_mib) * 100)
-    : 0;
+  const boards = hardware?.gpus || [];
+  const offline = hardware?.unavailable_gpus || [];
+  const count = boards.length + offline.length;
   const primaryDisk = hardware?.disks?.[0];
-  const bareGpus = hardware?.bare_gpus || [];
+
 
   return (
     <div ref={rootRef} className="page-scroll scroll-area" style={{ gap: 22 }}>
       {/* Clean Page Header */}
       <div className="page-header">
-        <div>
-          <p className="page-eyebrow">ENGINES & HARDWARE</p>
-          <h1 className="page-title">引擎与硬件</h1>
-          <p className="page-sub">
-            {edition === "macos"
-              ? "Apple Silicon 统一内存概览、苹果超频引擎、本地微调与速度预估"
-              : "本机硬件概览、五大推理引擎、模型微调与速度预估"}
-          </p>
-        </div>
+        <h1 className="page-title">引擎与硬件</h1>
 
         <div style={{ display: "flex", gap: 8 }}>
           {edition !== "macos" && (
-            <button type="button" className="btn btn-primary" onClick={handleCheckDriver} disabled={driverCheckBusy}>
+            <button type="button" className="btn btn-primary" onClick={handleCheckDriver} disabled={driverCheckBusy || driverInstalling}>
               <IconShield size={14} />
               {driverCheckBusy ? "检测中…" : "检查驱动"}
             </button>
@@ -309,130 +387,134 @@ export const PluginsView: React.FC<Props> = ({ hardware, engines, plugins, runti
               <span key={it.id} className="tag danger">{it.name}</span>
             ))}
           </div>
-          {pendingItems.some((it) => it.id === "cosmic_core") && (
+          {(pendingItems.some((it) => it.id === "cosmic_core" || it.id === "cosmic_turbo")) && (
             <button
               type="button"
               className="btn btn-primary btn-sm"
               disabled={installingEngineId !== null}
-              onClick={() => handleInstallEngine("cosmic_turbo")}
+              onClick={() => handleInstallEngine(edition === "macos" ? "cosmic_turbo" : "cosmic_suite")}
             >
-              <IconDownload size={13} /> 一键安装核心
+              <IconDownload size={13} /> 一键自动安装专属引擎
             </button>
           )}
         </section>
       )}
 
-      {/* Driver Check Result Banner */}
+      {driverError && (
+        <div className="glass-card" role="alert" style={{ padding: 14, color: "var(--warn)" }}>
+          驱动检查失败 · {driverError}
+        </div>
+      )}
       {driverReport && (
-        <section
-          className="glass-card"
-          style={{
-            padding: "13px 16px",
-            borderColor: driverReport.driver_installed ? "rgba(63, 115, 84, 0.32)" : "rgba(168, 100, 29, 0.35)",
-            display: "flex",
-            justifyContent: "space-between",
-            alignItems: "center",
-            gap: 12,
-            flexWrap: "wrap",
-          }}
-        >
-          <div>
-            <div style={{ fontWeight: 600, fontSize: 13.5, color: driverReport.driver_installed ? "var(--ok)" : "var(--warn)", display: "inline-flex", alignItems: "center", gap: 6 }}>
-              <IconSearch size={14} /> 显卡与驱动检测结果
+        <section className="glass-card" aria-live="polite"
+          style={{ padding: "14px 16px", display: "flex", alignItems: "center", flexWrap: "wrap", gap: 12 }}>
+          <div style={{ flex: "1 1 300px", minWidth: 0, overflowWrap: "anywhere" }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 7, fontWeight: 600, fontSize: 14,
+              color: driverStatus === "ready" ? "var(--ok)" : driverStatus === "available" ? "var(--accent)" : "var(--warn)" }}>
+              <IconShield size={15} /> {driverLabel}
             </div>
-            <div style={{ fontSize: 12.5, color: "var(--ink-secondary)", marginTop: 3 }}>{driverReport.message}</div>
+            <div style={{ fontSize: 12.5, color: "var(--ink-secondary)", marginTop: 5, lineHeight: 1.6 }}>
+              {driverReport.status === "available" && !plan
+                ? "设备清单或安装方案尚未核实，请重新检查驱动。"
+                : driverReport.message}
+            </div>
+            {plan && (
+              <details style={{ marginTop: 8, fontSize: 12.5 }}>
+                <summary style={{ cursor: "pointer" }}>{plan.spec} · 安装后需重启</summary>
+                <pre className="code-block scroll-area" style={{ maxHeight: 150, whiteSpace: "pre-wrap" }}>
+                  {plan.changes.join("\n")}
+                </pre>
+              </details>
+            )}
           </div>
-          {(!driverReport.driver_installed || driverReport.upgrade_suggested) && (
-            <button
-              type="button"
-              className="btn btn-primary btn-sm"
-              onClick={() => {
-                const drvAddon = visibleAddons.find((a) => a.id === "nvidia_driver");
-                if (drvAddon) handleInstallAddon(drvAddon);
-              }}
-            >
-              <IconDownload size={13} /> 自动安装推荐驱动
+          {plan && driverAddon && (
+            <button type="button" className="btn btn-primary btn-sm" onClick={confirmDriverInstall}
+              disabled={driverCheckBusy || installingAddonId !== null || activeTask?.status === "running" || Boolean(sudoPrompt)}>
+              <IconDownload size={13} /> 核对并安装
+            </button>
+          )}
+          {edition === "windows" && driverStatus !== "empty" && (
+            <button type="button" className="btn btn-sm"
+              onClick={() => window.open("https://www.nvidia.cn/drivers/lookup/", "_blank", "noopener,noreferrer")}>
+              NVIDIA 官方驱动查询 <IconArrowUpRight size={13} />
             </button>
           )}
         </section>
       )}
 
-      {/* SECTION 1: Unified Single-Card Hardware Overview (Calm, Scannable, Zero Box Clutter!) */}
-      <section className="glass-card hw-card-anim" style={{ padding: "20px 22px", display: "flex", flexDirection: "column", gap: 16 }}>
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 12 }}>
-          <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
-            <span
+      {/* SECTION 1: Brushed Titanium Hardware Overview Hero Card + Platform 3D Studio Art */}
+      <section className="apple-titanium-card hw-card-anim" style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 16 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 14, minWidth: 0 }}>
+            <div
               style={{
-                width: 40,
-                height: 40,
-                borderRadius: 11,
-                background: "var(--surface-subtle)",
-                border: "1px solid var(--line-strong)",
-                display: "grid",
-                placeItems: "center",
-                color: "var(--ink)",
+                width: 82,
+                height: 54,
+                borderRadius: 14,
+                overflow: "hidden",
+                border: "1px solid var(--glass-border)",
+                boxShadow: "0 8px 20px rgba(0, 0, 0, 0.16)",
+                flexShrink: 0,
               }}
             >
-              <IconCpu size={19} />
-            </span>
+              <img
+                src={
+                  hardware?.is_apple_silicon || edition === "macos"
+                    ? "./art/apple-silicon-glass.jpg"
+                    : "./art/gpu-cluster-glass.jpg"
+                }
+                alt={hardware?.is_apple_silicon || edition === "macos" ? "Apple Silicon" : "GPU Hardware"}
+                style={{ width: "100%", height: "100%", objectFit: "cover", display: "block" }}
+              />
+            </div>
             <div>
               <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                <span style={{ fontWeight: 600, fontSize: 16, color: "var(--ink)" }}>
-                  {primaryGpu
-                    ? `${hardware && hardware.gpus.length > 1 ? `${hardware.gpus.length}× ` : ""}${primaryGpu.name}`
-                    : bareGpus.length > 0
-                      ? `${bareGpus[0].name}（未装驱动）`
-                      : "本机算力环境"}
+                <span style={{ fontFamily: "var(--font-display)", fontWeight: 600, fontSize: 19, letterSpacing: "-0.025em", color: "var(--ink)" }}>
+                  {count === 0 ? "未检测到可用显卡" : hardware?.is_apple_silicon ? boards[0]?.name : "图形处理器"}
                 </span>
-                {primaryGpu && (
-                  <span className="tag" style={{ fontFamily: "var(--font-mono)" }}>
-                    {hardware?.is_apple_silicon || primaryGpu.unified_memory
-                      ? "Apple Silicon · 统一内存"
-                      : `PCIe Gen${primaryGpu.pcie_gen} ×${primaryGpu.pcie_width}`}
-                  </span>
+                {count > 0 && !hardware?.is_apple_silicon && (
+                  <span className="tag">{count} 张显卡 · {boards.length} 张可计算</span>
                 )}
               </div>
-              <div style={{ fontSize: 12, color: "var(--ink-muted)", marginTop: 2 }}>
+              <div style={{ fontSize: 12, color: "var(--ink-muted)", marginTop: 3 }}>
                 {hardware?.os || edition.toUpperCase()} · {hardware?.hostname || "Workstation"}
               </div>
             </div>
           </div>
-
-          {primaryGpu && !(hardware?.is_apple_silicon || primaryGpu.unified_memory) && (
-            <div style={{ display: "flex", alignItems: "center", gap: 18, flexWrap: "wrap", fontFamily: "var(--font-mono)", fontSize: 12.5 }}>
-              <span>
-                <span style={{ color: "var(--ink-muted)" }}>负载 </span>
-                <strong>{primaryGpu.utilization_pct}%</strong>
-              </span>
-              <span>
-                <span style={{ color: "var(--ink-muted)" }}>温度 </span>
-                <strong>{primaryGpu.temperature_c}°C</strong>
-              </span>
-              <span>
-                <span style={{ color: "var(--ink-muted)" }}>功耗 </span>
-                <strong>{Math.round(primaryGpu.power_draw_w)}W</strong>
-              </span>
-            </div>
-          )}
+          {!!boards.length && !hardware?.is_apple_silicon && <span style={{ fontSize: 13, color: "var(--ink-secondary)" }}>
+            可用显存 {hardware?.free_vram_gib.toFixed(1)} / {hardware?.total_vram_gib.toFixed(1)} GiB
+          </span>}
         </div>
-
-        {primaryGpu && (
-          <div>
-            <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12, marginBottom: 6 }}>
-              <span style={{ color: "var(--ink-muted)" }}>
-                {hardware?.is_apple_silicon || primaryGpu.unified_memory ? "Apple 统一内存占用" : "显存占用"}
-              </span>
-              <span style={{ fontFamily: "var(--font-mono)", fontWeight: 600 }}>
-                {hardware?.is_apple_silicon || primaryGpu.unified_memory
-                  ? `${hardware ? hardware.ram.used_gib.toFixed(1) : (primaryGpu.vram_used_mib / 1024).toFixed(1)} / ${hardware ? hardware.ram.total_gib.toFixed(0) : (primaryGpu.vram_total_mib / 1024).toFixed(0)} GiB (${hardware ? Math.round(hardware.ram.used_pct) : gpuVramPct}%)`
-                  : `${(primaryGpu.vram_used_mib / 1024).toFixed(1)} / ${(primaryGpu.vram_total_mib / 1024).toFixed(0)} GiB (${gpuVramPct}%)`}
-              </span>
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 300px), 1fr))", gap: 12 }}>
+          {boards.map((gpu) => {
+            const apple = hardware?.is_apple_silicon || gpu.unified_memory;
+            const used = apple ? hardware?.ram.used_gib ?? 0 : gpu.vram_used_mib / 1024;
+            const total = apple ? hardware?.ram.total_gib ?? 0 : gpu.vram_total_mib / 1024;
+            return <article key={gpu.pci_bus_id || gpu.index} className="glass-card-subtle" style={{ padding: 16, minWidth: 0 }}>
+              <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                <span className="tag" style={{ color: "var(--ok)" }}>{apple ? "Metal" : "GPU " + gpu.index}</span>
+                <strong style={{ fontSize: 14 }}>{apple ? "统一内存" : gpu.name}</strong>
+              </div>
+              <div style={{ display: "flex", justifyContent: "space-between", gap: 8, margin: "16px 0 7px", fontSize: 12 }}>
+                <span>{apple ? "内存占用" : "显存占用"}</span>
+                <span style={{ fontVariantNumeric: "tabular-nums" }}>{used.toFixed(1)} / {total.toFixed(1)} GiB</span>
+              </div>
+              <div className="progress-track"><div className="progress-fill" style={{ width: Math.min(100, total ? used / total * 100 : 0) + "%" }} /></div>
+              {!apple && <div style={{ display: "flex", flexWrap: "wrap", gap: 12, color: "var(--ink-secondary)", fontSize: 12, marginTop: 12 }}>
+                <span>负载 {gpu.utilization_pct}%</span><span>{gpu.temperature_c} °C</span><span>{Math.round(gpu.power_draw_w)} W</span>
+                <span title={gpu.pci_bus_id}>{gpu.pcie_width ? "PCIe " + gpu.pcie_gen + " ×" + gpu.pcie_width : gpu.pci_bus_id}</span>
+              </div>}
+            </article>;
+          })}
+          {offline.map(gpu => <article key={"offline-" + (gpu.pci_bus_id || gpu.index)} className="glass-card-subtle" style={{ padding: 16 }}>
+            <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+              <span className="tag" style={{ color: "var(--warn)" }}>驱动未就绪</span>
+              <strong style={{ fontSize: 14 }}>{gpu.name}</strong>
             </div>
-            <div className="progress-track">
-              <div className="progress-fill" style={{ width: `${hardware?.is_apple_silicon || primaryGpu.unified_memory ? (hardware ? Math.round(hardware.ram.used_pct) : gpuVramPct) : gpuVramPct}%` }} />
-            </div>
-          </div>
-        )}
+            <div style={{ fontSize: 13, marginTop: 14, color: "var(--ink-secondary)", lineHeight: 1.6 }}>{gpu.reason}</div>
+            <div style={{ fontFamily: "var(--font-mono)", fontSize: 11, color: "var(--ink-muted)", marginTop: 8 }}>{gpu.pci_bus_id}</div>
+          </article>)}
+        </div>
 
         {/* Clean 4-Column Hairline Spec Row */}
         <div
@@ -464,16 +546,16 @@ export const PluginsView: React.FC<Props> = ({ hardware, engines, plugins, runti
 
           <div>
             <div style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
-              {hardware?.is_apple_silicon || edition === "macos" ? "图形加速引擎" : "驱动与 CUDA"}
+              {hardware?.is_apple_silicon || edition === "macos" ? "芯片加速环境" : "驱动与环境"}
             </div>
             <div style={{ fontFamily: "var(--font-mono)", fontWeight: 600, fontSize: 13.5, color: "var(--ink)", marginTop: 4 }}>
               {hardware?.is_apple_silicon || edition === "macos"
-                ? hardware?.driver_version || "macOS Metal"
+                ? "Apple 原生加速"
                 : `Driver ${hardware?.driver_version || "未安装"}`}
             </div>
             <div style={{ fontSize: 11.5, color: "var(--ok)", marginTop: 2 }}>
               {hardware?.is_apple_silicon || edition === "macos"
-                ? "Metal 原生免驱"
+                ? "免驱就绪"
                 : `CUDA ${hardware?.cuda_version || "待安装"}`}
             </div>
           </div>
@@ -493,12 +575,9 @@ export const PluginsView: React.FC<Props> = ({ hardware, engines, plugins, runti
       {/* SECTION 2: Inference Engines + Fine-Tuning Card (255px min width, zero ellipsis truncation!) */}
       <section style={{ display: "flex", flexDirection: "column", gap: 12 }}>
         <div className="section-heading">
-          <div>
-            <h2 className="section-title">
-              {edition === "macos" ? "Apple Silicon 推理引擎与微调" : "五大推理引擎与模型微调"}
-            </h2>
-            <p className="section-desc">完整展示全部引擎名称，支持一键部署推理内核与直接启动 Cosmic 模型微调工坊</p>
-          </div>
+          <h2 className="section-title">
+            {edition === "macos" ? "推理引擎与微调" : "五大推理引擎与微调"}
+          </h2>
           <span className="tag">官方高速源</span>
         </div>
 
@@ -547,12 +626,8 @@ export const PluginsView: React.FC<Props> = ({ hardware, engines, plugins, runti
                 </div>
 
                 <div style={{ display: "flex", gap: 5, flexWrap: "wrap" }}>
-                  {eng.formats.map((f) => (
-                    <span key={f} className="tag" style={{ height: 20, fontSize: 10.5 }}>
-                      {f.toUpperCase()}
-                    </span>
-                  ))}
-                  {eng.supports_moe_offload && <span className="tag cyan" style={{ height: 20, fontSize: 10.5 }}>MoE 分层</span>}
+                  {eng.supports_moe_offload && <span className="tag cyan" style={{ height: 20, fontSize: 10.5 }}>大参数加速</span>}
+                  {eng.supports_speculative && <span className="tag" style={{ height: 20, fontSize: 10.5 }}>极速出字</span>}
                 </div>
 
                 {isInstalling && (
@@ -569,6 +644,17 @@ export const PluginsView: React.FC<Props> = ({ hardware, engines, plugins, runti
                     onClick={() => window.open("https://cosmicagi.cn/software#cosmic-vllm", "_blank", "noopener,noreferrer")}
                   >
                     获取 Linux 版
+                  </button>
+                ) : eng.available && eng.installable && eng.runtime_tier !== "dedicated" && (eng.id === "cosmic_turbo" || eng.id === "cosmic_compress") ? (
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    style={{ marginTop: "auto" }}
+                    disabled={isInstalling}
+                    onClick={() => handleInstallEngine(eng.id)}
+                  >
+                    <IconDownload size={13} />
+                    {isInstalling ? `升级中 ${inst?.progress || 0}%` : "一键安装专属核心"}
                   </button>
                 ) : eng.available ? (
                   <div
@@ -652,7 +738,7 @@ export const PluginsView: React.FC<Props> = ({ hardware, engines, plugins, runti
             <div style={{ display: "flex", gap: 5, flexWrap: "wrap" }}>
               <span className="tag" style={{ height: 20, fontSize: 10.5 }}>{edition === "macos" ? "Apple LoRA" : "LoRA"}</span>
               <span className="tag" style={{ height: 20, fontSize: 10.5 }}>{edition === "macos" ? "DoRA" : "QLoRA"}</span>
-              <span className="tag cyan" style={{ height: 20, fontSize: 10.5 }}>{edition === "macos" ? "4-bit 省内存" : "内置 WebUI"}</span>
+              <span className="tag cyan" style={{ height: 20, fontSize: 10.5 }}>{edition === "macos" ? "低内存微调" : "可视化微调"}</span>
             </div>
 
             <button
@@ -681,13 +767,8 @@ export const PluginsView: React.FC<Props> = ({ hardware, engines, plugins, runti
       {mediaSt && mediaSt.engines.length > 0 && (
         <section style={{ display: "flex", flexDirection: "column", gap: 12 }}>
           <div className="section-heading">
-            <div>
-              <h2 className="section-title">四大专精多模态引擎（图片 · 视频 · 语音 · 口播数字人）</h2>
-              <p className="section-desc">
-                Windows · Linux · macOS 全平台统一架构 · 当加载对应模态模型时自动路由至对应专精推理系统并导出标准 API
-              </p>
-            </div>
-            <span className="tag cyan">独立隔离环境</span>
+            <h2 className="section-title">多模态引擎</h2>
+            <span className="tag cyan">独立环境</span>
           </div>
 
           <div className="grid-2">
@@ -786,15 +867,8 @@ export const PluginsView: React.FC<Props> = ({ hardware, engines, plugins, runti
       {speedMatrix && (
         <section style={{ display: "flex", flexDirection: "column", gap: 12 }}>
           <div className="section-heading">
-            <div>
-              <h2 className="section-title">本机速度预估</h2>
-              <p className="section-desc">
-                {edition === "macos" || hardware?.is_apple_silicon
-                  ? `基于本机实时探测硬件（${speedMatrix.gpu_name} · ${Math.round(speedMatrix.total_ram_gib)}G 统一内存）动态计算 · ${speedMatrix.model_name}（${Math.round(speedMatrix.context_length / 1024)}K 上下文）`
-                  : `基于本机实时探测硬件（${speedMatrix.gpu_name} · ${Math.round(speedMatrix.total_vram_gib)}G 显存 / ${Math.round(speedMatrix.total_ram_gib)}G 内存）动态计算 · ${speedMatrix.model_name}（${Math.round(speedMatrix.context_length / 1024)}K 上下文）`}
-              </p>
-            </div>
-            <span className="tag cyan">每台设备自动适配</span>
+            <h2 className="section-title">本机速度预估</h2>
+            <span className="tag">{speedMatrix.model_name} · {Math.round(speedMatrix.context_length / 1024)}K</span>
           </div>
 
           <div className="glass-table-wrap">
@@ -834,18 +908,12 @@ export const PluginsView: React.FC<Props> = ({ hardware, engines, plugins, runti
       {/* SECTION 4: Acceleration Addons & Companion Tools */}
       <section style={{ display: "flex", flexDirection: "column", gap: 12 }}>
         <div className="section-heading">
-          <div>
-            <h2 className="section-title">加速组件与工具</h2>
-            <p className="section-desc">
-              {edition === "macos"
-                ? "Apple Silicon Metal 统一内存加速、KV 压缩与远程运维伴侣"
-                : "驱动、融合注意力加速、GPU Unlock 与远程运维伴侣"}
-            </p>
-          </div>
+          <h2 className="section-title">加速组件</h2>
         </div>
 
         <div className="grid-2">
           {visibleAddons.map((addon) => {
+            const isDriver = addon.id === "nvidia_driver";
             const isLinuxOnlyOnWin = !addon.available_on_edition && addon.linux_only;
             const isBuiltinReady = Boolean(addon.installed && addon.builtin_ready);
             return (
@@ -862,13 +930,33 @@ export const PluginsView: React.FC<Props> = ({ hardware, engines, plugins, runti
                       {addon.summary}
                     </div>
                   </div>
-                  <span className={`tag ${addon.installed ? "ok" : isLinuxOnlyOnWin ? "indigo" : ""}`}>
-                    {addon.installed ? "已安装" : isLinuxOnlyOnWin ? "Linux" : "待安装"}
-                  </span>
+                  {isDriver ? (
+                    <span className={`tag ${driverStatus === "ready" ? "ok" : driverStatus === "blocked" ? "danger" : ""}`}>
+                      {driverInstalling ? "安装中" : driverCheckBusy ? "检测中" : driverReport ? driverLabel : "待检测"}
+                    </span>
+                  ) : (
+                    <span className={`tag ${addon.installed ? "ok" : addon.required ? "danger" : isLinuxOnlyOnWin ? "indigo" : ""}`}>
+                      {addon.installed ? "已安装" : addon.required ? "! 必装" : isLinuxOnlyOnWin ? "Linux" : "待安装"}
+                    </span>
+                  )}
                 </div>
 
                 <div style={{ marginTop: "auto", paddingTop: 4 }}>
-                  {isBuiltinReady ? (
+                  {isDriver ? (
+                    <button type="button" className="btn btn-sm" style={{ width: "100%" }}
+                      disabled={driverCheckBusy || driverInstalling}
+                      onClick={() => { handleCheckDriver(); rootRef.current?.scrollTo({ top: 0 }); }}>
+                      <IconSearch size={13} /> 检查驱动兼容性
+                    </button>
+                  ) : addon.can_install === false ? (
+                    addon.id === "gpu_unlock" && addon.can_rollback && edition === "linux" ? (
+                      <button type="button" className="btn btn-sm" style={{ width: "100%" }}
+                        disabled={installingAddonId !== null || activeTask?.status === "running"}
+                        onClick={() => confirmUnlockRollback(addon)}>
+                        本机停用
+                      </button>
+                    ) : null
+                  ) : isBuiltinReady ? (
                     <div
                       style={{
                         padding: "7px 12px",
@@ -900,10 +988,10 @@ export const PluginsView: React.FC<Props> = ({ hardware, engines, plugins, runti
                       type="button"
                       className={`btn btn-sm ${addon.installed ? "" : "btn-primary"}`}
                       style={{ width: "100%" }}
-                      disabled={installingAddonId === addon.id}
+                      disabled={driverInstalling || installingAddonId === addon.id || (addon.id === "gpu_unlock" && !addon.installed && !!hardware?.has_volta_gpu)}
                       onClick={() => handleInstallAddon(addon)}
                     >
-                      {addon.id === "gpu_unlock" ? <IconBolt size={13} /> : <IconDownload size={13} />}
+                      {addon.id === "gpu_unlock" || addon.id === "volta_revive" ? <IconBolt size={13} /> : <IconDownload size={13} />}
                       {installingAddonId === addon.id ? "启动中…" : addon.action_label}
                     </button>
                   )}
@@ -937,12 +1025,16 @@ export const PluginsView: React.FC<Props> = ({ hardware, engines, plugins, runti
               <span style={{ display: "inline-flex", alignItems: "center", gap: 8, fontWeight: 600, fontSize: 15 }}>
                 <IconLock size={15} /> 管理员授权 · {sudoPromptAddon.name}
               </span>
-              <button type="button" className="btn btn-sm" onClick={() => setSudoPromptAddon(null)}>
+              <button type="button" className="btn btn-sm" onClick={closeSudoPrompt}>
                 <IconX size={14} />
               </button>
             </div>
             <p style={{ margin: 0, fontSize: 12.5, color: "var(--ink-secondary)", lineHeight: 1.55 }}>
-              输入本机管理员密码以完成后台自动安装（仅内存中透传，不落盘）。
+              {sudoPrompt?.planId
+                ? `确认安装 ${plan?.spec}。完成后需手动重启电脑。`
+                : sudoPromptAddon.id === "gpu_unlock_rollback"
+                  ? "授权后将备份启动设置。重启后停用 GPU Unlock，保留已安装文件。"
+                  : "输入本机管理员密码以完成安装。"}
             </p>
             <input
               type="password"
@@ -954,9 +1046,9 @@ export const PluginsView: React.FC<Props> = ({ hardware, engines, plugins, runti
               required
             />
             <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
-              <button type="button" className="btn" onClick={() => setSudoPromptAddon(null)}>取消</button>
+              <button type="button" className="btn" onClick={closeSudoPrompt}>取消</button>
               <button type="submit" className="btn btn-primary" disabled={sudoBusy || !sudoPassword}>
-                {sudoBusy ? "授权中…" : "确认安装"}
+                {sudoBusy ? "授权中…" : sudoPromptAddon.id === "gpu_unlock_rollback" ? "确认停用" : "确认安装"}
               </button>
             </div>
           </form>

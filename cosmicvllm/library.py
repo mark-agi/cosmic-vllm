@@ -217,11 +217,18 @@ def _parse_params(name: str) -> str:
         return "125B MoE"
     if "deepseek-v4.1" in low or "deepseekv4.1" in low or "dsv41" in low:
         return "500B MoE"
+    m_mul = re.search(r"(?<![a-z0-9])(\d+)\s*[xX]\s*(\d+(?:\.\d+)?)\s*[bB](?![a-z0-9])", name)
     m = PARAM_RE.search(name)
+    if m and m.group(2):
+        return f"{m.group(1)}B-A{m.group(2)}B MoE"
+    if m_mul:
+        # Check if an explicit total size (e.g. -12B in 2x6B-...-12B) also appears
+        prod = round(float(m_mul.group(1)) * float(m_mul.group(2)), 1)
+        all_b = [float(x.group(1)) for x in re.finditer(r"(?<![a-z0-9])(\d+(?:\.\d+)?)\s*[bB](?![a-z0-9])", name)]
+        best = max(all_b + [prod]) if all_b else prod
+        return f"{int(round(best))}B" if best >= 10 else f"{best:g}B"
     if not m:
         return "未知参数"
-    if m.group(2):
-        return f"{m.group(1)}B-A{m.group(2)}B MoE"
     return f"{m.group(1)}B"
 
 
@@ -256,10 +263,18 @@ def _read_safetensors_meta(dirpath: str) -> dict[str, Any]:
             if isinstance(data.get("quantization"), dict) and "bits" in data["quantization"]:
                 out["is_mlx"] = True
         for k in ("num_local_experts", "num_experts", "n_routed_experts"):
-            ev = data.get(k)
+            ev = data.get(k) or (text_cfg.get(k) if isinstance(text_cfg, dict) else None)
             if isinstance(ev, int) and ev > 1:
                 out["expert_count"] = ev
                 break
+        for k in ("num_experts_per_tok", "experts_per_token", "top_k", "num_selected_experts"):
+            uv = data.get(k) or (text_cfg.get(k) if isinstance(text_cfg, dict) else None)
+            if isinstance(uv, int) and uv >= 1:
+                out["expert_used_count"] = uv
+                break
+        kvh = data.get("num_key_value_heads") or (text_cfg.get("num_key_value_heads") if isinstance(text_cfg, dict) else None)
+        if isinstance(kvh, int) and kvh >= 1:
+            out["kv_heads"] = kvh
         layers = data.get("num_hidden_layers") or (text_cfg.get("num_hidden_layers") if isinstance(text_cfg, dict) else None)
         if isinstance(layers, int) and layers > 0:
             out["block_count"] = layers
@@ -361,7 +376,7 @@ def scan_library(
                     st_ctx = int(st_meta.get("max_context") or 0)
                     quant_label = f"{st_meta['mlx_bits']}-bit MLX" if st_meta.get("mlx_bits") else ("MLX" if is_mlx else parse_quant(folder_name))
                     is_mac = platform.system().lower() == "darwin"
-                    compat = ["cosmic_turbo", "cosmic_compress", "vllm"] if is_mac else ["vllm", "cosmic_turbo"]
+                    compat = ["cosmic_turbo"] if is_mac else ["vllm", "cosmic_turbo"]
                     models.append({
                         "id": _model_id(dirpath),
                         "name": folder_name,
@@ -376,6 +391,9 @@ def scan_library(
                         "architecture": st_meta.get("architecture", ""),
                         "block_count": st_meta.get("block_count"),
                         "expert_count": st_meta.get("expert_count"),
+                        "expert_used_count": st_meta.get("expert_used_count"),
+                        "kv_heads": st_meta.get("kv_heads"),
+                        "mlx_bits": st_meta.get("mlx_bits"),
                         "max_context": _infer_max_context(folder_name, safetensors_ctx=st_ctx),
                         "size_bytes": total_bytes,
                         "size_gib": round(total_bytes / (1024 ** 3), 2),
@@ -388,8 +406,14 @@ def scan_library(
 
             shard_groups: dict[str, list[tuple[int, int, str]]] = {}
             singles: list[str] = []
+            hyper_files: list[str] = []
             for fn in filenames:
                 low = fn.lower()
+                if low.endswith(".ninfer") and not fn.endswith(".part"):
+                    full_h = os.path.join(dirpath, fn)
+                    if not os.path.exists(full_h + ".state.json"):
+                        hyper_files.append(full_h)
+                    continue
                 if not low.endswith(".gguf"):
                     continue
                 if low.startswith("mmproj") or low.startswith("mtp-"):
@@ -495,16 +519,68 @@ def scan_library(
                     "fit": fit,
                 })
 
+            for full_h in hyper_files:
+                norm_h = os.path.normcase(os.path.abspath(full_h))
+                if norm_h in seen_paths:
+                    continue
+                seen_paths.add(norm_h)
+                fn_h = os.path.basename(full_h)
+                stem_h = fn_h[:-7]
+                # Sum multi-part companion files (e.g. model.ninfer + model.ninfer.part001)
+                part_files = [
+                    os.path.join(dirpath, f)
+                    for f in filenames
+                    if f.startswith(fn_h + ".") and not f.endswith(".state.json")
+                ]
+                size_bytes_h = os.path.getsize(full_h) + sum(
+                    os.path.getsize(pf) for pf in part_files if os.path.isfile(pf)
+                )
+                is_moe_h = guess_is_moe(stem_h + " " + dirpath)
+                avatar_url_h, repo_id_h = _lookup_avatar_and_repo(dirpath, fn_h, folder_meta, downloads_index)
+                vendor_h = infer_model_vendor(stem_h + " " + dirpath + " " + repo_id_h)
+                avatar_url_h = resolve_official_avatar(repo_id_h or stem_h, vendor_h, avatar_url_h)
+                quant_h = parse_quant(stem_h)
+                if quant_h == "AUTO":
+                    quant_h = "NVFP4" if "nvfp4" in stem_h.lower() else "GROUPWISE-INT"
+                fit_h = evaluate_model_fit(size_bytes_h, is_moe_h, stem_h, hw)
+                models.append({
+                    "id": _model_id(full_h),
+                    "name": stem_h,
+                    "vendor": vendor_h,
+                    "avatar_url": avatar_url_h,
+                    "repo_id": repo_id_h,
+                    "path": full_h,
+                    "folder": dirpath,
+                    "format": "ninfer",
+                    "quant": quant_h,
+                    "params": _parse_params(stem_h),
+                    "is_moe": is_moe_h,
+                    "architecture": "cosmic_hyper",
+                    "block_count": None,
+                    "expert_count": None,
+                    "expert_used_count": None,
+                    "kv_heads": None,
+                    "is_hybrid_ssm": False,
+                    "max_context": _infer_max_context(stem_h),
+                    "size_bytes": size_bytes_h,
+                    "size_gib": round(size_bytes_h / (1024 ** 3), 2),
+                    "shards": 1 + len(part_files),
+                    "complete_shards": True,
+                    "has_mtp": True,
+                    "compatible_engines": ["cosmic_hyper"],
+                    "fit": fit_h,
+                })
+
     for _m in models:
         _m["display_path"] = re.sub(
-            r"freetoken-models|strata-models|ktransformers-models|freetoken|strata|ktransformers",
+            r"freetoken-models|strata-models|ktransformers-models|ninfer-models|freetoken|strata|ktransformers|ninfer",
             "cosmic-models",
             _m["path"],
             flags=re.IGNORECASE,
         )
         if "folder" in _m and _m["folder"]:
             _m["folder"] = re.sub(
-                r"freetoken-models|strata-models|ktransformers-models|freetoken|strata|ktransformers",
+                r"freetoken-models|strata-models|ktransformers-models|ninfer-models|freetoken|strata|ktransformers|ninfer",
                 "cosmic-models",
                 _m["folder"],
                 flags=re.IGNORECASE,
