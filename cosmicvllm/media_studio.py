@@ -679,7 +679,7 @@ class MediaStudioManager:
         if engine_id == "image":
             return bool({"mflux", "diffusers"} & existing)
         if engine_id == "video":
-            return bool({"diffusers", "mlx_video"} & existing)
+            return bool(("mlx_video" in existing) or ("diffusers" in existing and "torch" in existing))
         if engine_id == "speech":
             return bool({"mlx_audio", "mlx_whisper", "kokoro_onnx", "faster_whisper", "qwen_tts"} & existing)
         if engine_id == "digital_human":
@@ -887,6 +887,23 @@ class MediaStudioManager:
             for idx, pkg in enumerate(pkgs, start=1):
                 pct = 18 + int((idx / max(1, total)) * 75)
                 self._log_install(engine_id, f"安装引擎组件 ({idx}/{total})…", progress=pct, message=f"安装组件 {idx}/{total}")
+                # CRITICAL: On Windows & Linux NVIDIA hosts, default PyPI installs CPU-only torch!
+                # Prefer CUDA 12.4 wheel index (compatible with Volta sm_70 through Blackwell) first.
+                if pkg == "torch" and not is_mac:
+                    installed_cuda_torch = False
+                    for cu_idx in ("https://download.pytorch.org/whl/cu124", "https://download.pytorch.org/whl/cu121"):
+                        cu_cmd = (
+                            [uv, "pip", "install", "--python", py, "--index-url", cu_idx, "torch", "torchvision"]
+                            if uv
+                            else [py, "-m", "pip", "install", "-U", "--index-url", cu_idx, "torch", "torchvision"]
+                        )
+                        cu_env = {k: v for k, v in env.items() if k not in ("PIP_INDEX_URL", "UV_DEFAULT_INDEX")}
+                        r_cu = subprocess.run(cu_cmd, env=cu_env, capture_output=True, text=True, timeout=900)
+                        if r_cu.returncode == 0:
+                            installed_cuda_torch = True
+                            break
+                    if installed_cuda_torch:
+                        continue
                 cmd = ([uv, "pip", "install", "--python", py, pkg] if uv else [py, "-m", "pip", "install", "-U", pkg])
                 r = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=900)
                 if r.returncode != 0:
@@ -896,7 +913,7 @@ class MediaStudioManager:
                     r2 = subprocess.run(cmd, env=fallback_env, capture_output=True, text=True, timeout=900)
                     if r2.returncode != 0:
                         self._log_install(engine_id, f"可选组件跳过: {scrub_media_log((r2.stderr or r2.stdout)[-180:])}")
-                        if pkg in ("huggingface_hub", "diffusers>=0.32.0", "diffusers>=0.31.0"):
+                        if pkg in ("torch", "huggingface_hub", "diffusers>=0.32.0", "diffusers>=0.31.0"):
                             raise RuntimeError(scrub_media_log((r2.stderr or r2.stdout)[-240:]))
 
             # Best-effort installation of Cosmic hardware speed-up accelerators (non-fatal if wheel unavailable)
@@ -1000,7 +1017,7 @@ class MediaStudioManager:
         req = urllib.request.Request(
             tree_url,
             headers={
-                "User-Agent": "Mozilla/5.0 CosmicVLLM/4.0.1",
+                "User-Agent": "Mozilla/5.0 CosmicVLLM/4.0.3",
                 "Referer": f"https://modelscope.cn/models/{ms_repo}",
             },
         )
@@ -1037,7 +1054,7 @@ class MediaStudioManager:
             dl_req = urllib.request.Request(
                 dl_url,
                 headers={
-                    "User-Agent": "Mozilla/5.0 CosmicVLLM/4.0.1",
+                    "User-Agent": "Mozilla/5.0 CosmicVLLM/4.0.3",
                     "Referer": f"https://modelscope.cn/models/{ms_repo}",
                 },
             )
@@ -1413,13 +1430,17 @@ import torch.nn.functional as F
 from diffusers import AutoPipelineForText2Image, AutoPipelineForImage2Image
 
 device = "cuda" if torch.cuda.is_available() else ("mps" if getattr(torch.backends, "mps", None) and torch.backends.mps.is_available() else "cpu")
-dtype = torch.bfloat16 if device in ("cuda", "mps") else torch.float32
 if device == "cuda":
+    cc_major = torch.cuda.get_device_capability()[0]
+    dtype = torch.bfloat16 if (cc_major >= 8 and torch.cuda.is_bf16_supported()) else torch.float16
     try:
-        torch.backends.cuda.matmul.allow_tf32 = True
-        torch.backends.cudnn.allow_tf32 = True
+        torch.backends.cuda.matmul.allow_tf32 = cc_major >= 8
+        torch.backends.cudnn.allow_tf32 = cc_major >= 8
     except Exception:
         pass
+else:
+    cc_major = 0
+    dtype = torch.bfloat16 if device == "mps" else torch.float32
 print("PROGRESS 20 正在加载图像生成权重…", flush=True)
 cls = AutoPipelineForImage2Image if in_img else AutoPipelineForText2Image
 pipe = None
@@ -1438,20 +1459,21 @@ if pipe is None:
     pipe = cls.from_pretrained(model_dir, torch_dtype=dtype)
 if device == "cuda":
     pipe.enable_model_cpu_offload()
-    # Activate quantized fast attention + step-cache acceleration transparently
-    try:
-        from sageattention import sageattn
-        _orig_sdpa = F.scaled_dot_product_attention
-        def _cosmic_fast_sdpa(q, k, v, attn_mask=None, dropout_p=0.0, is_causal=False, scale=None, **kw):
-            if attn_mask is None and dropout_p == 0.0 and q.is_cuda and q.ndim == 4:
-                try:
-                    return sageattn(q, k, v, tensor_layout="HND", is_causal=is_causal)
-                except Exception:
-                    pass
-            return _orig_sdpa(q, k, v, attn_mask=attn_mask, dropout_p=dropout_p, is_causal=is_causal, scale=scale)
-        F.scaled_dot_product_attention = _cosmic_fast_sdpa
-    except Exception:
-        pass
+    # Activate quantized fast attention + step-cache acceleration transparently (Ampere sm_80+ only; V100 sm_70 uses FP16 SDPA)
+    if cc_major >= 8:
+        try:
+            from sageattention import sageattn
+            _orig_sdpa = F.scaled_dot_product_attention
+            def _cosmic_fast_sdpa(q, k, v, attn_mask=None, dropout_p=0.0, is_causal=False, scale=None, **kw):
+                if attn_mask is None and dropout_p == 0.0 and q.is_cuda and q.ndim == 4:
+                    try:
+                        return sageattn(q, k, v, tensor_layout="HND", is_causal=is_causal)
+                    except Exception:
+                        pass
+                return _orig_sdpa(q, k, v, attn_mask=attn_mask, dropout_p=dropout_p, is_causal=is_causal, scale=scale)
+            F.scaled_dot_product_attention = _cosmic_fast_sdpa
+        except Exception:
+            pass
     if steps >= 6:
         try:
             from para_attn.first_block_cache.diffusers_adapters import apply_cache_on_pipe
@@ -1934,13 +1956,17 @@ in_img = {str(t.get('input_image_path') or '')!r}
 is_ltx = {bool(is_ltx)!r}
 
 device = "cuda" if torch.cuda.is_available() else ("mps" if getattr(torch.backends, "mps", None) and torch.backends.mps.is_available() else "cpu")
-dtype = torch.bfloat16 if device in ("cuda", "mps") else torch.float32
 if device == "cuda":
+    cc_major = torch.cuda.get_device_capability()[0]
+    dtype = torch.bfloat16 if (cc_major >= 8 and torch.cuda.is_bf16_supported()) else torch.float16
     try:
-        torch.backends.cuda.matmul.allow_tf32 = True
-        torch.backends.cudnn.allow_tf32 = True
+        torch.backends.cuda.matmul.allow_tf32 = cc_major >= 8
+        torch.backends.cudnn.allow_tf32 = cc_major >= 8
     except Exception:
         pass
+else:
+    cc_major = 0
+    dtype = torch.bfloat16 if device == "mps" else torch.float32
 print("PROGRESS 15 正在加载视频生成权重…", flush=True)
 
 if is_ltx:
@@ -1953,20 +1979,21 @@ else:
 pipe = cls.from_pretrained(model_dir, torch_dtype=dtype)
 if device == "cuda":
     pipe.enable_model_cpu_offload()
-    try:
-        import torch.nn.functional as F
-        from sageattention import sageattn
-        _orig_sdpa = F.scaled_dot_product_attention
-        def _cosmic_fast_sdpa(q, k, v, attn_mask=None, dropout_p=0.0, is_causal=False, scale=None, **kw):
-            if attn_mask is None and dropout_p == 0.0 and q.is_cuda and q.ndim == 4:
-                try:
-                    return sageattn(q, k, v, tensor_layout="HND", is_causal=is_causal)
-                except Exception:
-                    pass
-            return _orig_sdpa(q, k, v, attn_mask=attn_mask, dropout_p=dropout_p, is_causal=is_causal, scale=scale)
-        F.scaled_dot_product_attention = _cosmic_fast_sdpa
-    except Exception:
-        pass
+    if cc_major >= 8:
+        try:
+            import torch.nn.functional as F
+            from sageattention import sageattn
+            _orig_sdpa = F.scaled_dot_product_attention
+            def _cosmic_fast_sdpa(q, k, v, attn_mask=None, dropout_p=0.0, is_causal=False, scale=None, **kw):
+                if attn_mask is None and dropout_p == 0.0 and q.is_cuda and q.ndim == 4:
+                    try:
+                        return sageattn(q, k, v, tensor_layout="HND", is_causal=is_causal)
+                    except Exception:
+                        pass
+                return _orig_sdpa(q, k, v, attn_mask=attn_mask, dropout_p=dropout_p, is_causal=is_causal, scale=scale)
+            F.scaled_dot_product_attention = _cosmic_fast_sdpa
+        except Exception:
+            pass
     if steps >= 8:
         try:
             from para_attn.first_block_cache.diffusers_adapters import apply_cache_on_pipe

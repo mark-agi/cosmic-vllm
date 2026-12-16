@@ -5,10 +5,10 @@
 **High-Speed Local, Cross-OS & Heterogeneous Multi-GPU AI Inference Runtime**  
 **面向个人工作站、二手算力显卡与异构多卡的高速本地 AI 推理运行时**
 
-[![Version](https://img.shields.io/badge/version-4.0.1-6366F1.svg)](https://github.com/mark-agi/cosmic-vllm)
+[![Version](https://img.shields.io/badge/version-4.1.0-6366F1.svg)](https://github.com/mark-agi/cosmic-vllm)
 [![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-06B6D4.svg)](#platform-support)
 [![Benchmarks](https://img.shields.io/badge/5--GPU%20Benchmark-14.87x%20Decode%20%7C%20120.6x%20Prefill-8B5CF6.svg)](docs/BENCHMARK_REPORT_EN.md)
-[![Tests](https://img.shields.io/badge/tests-257%20passing-10B981.svg)](#testing)
+[![Tests](https://img.shields.io/badge/tests-265%20passing-10B981.svg)](#testing)
 
 [**中文完整五卡实测报告 (Benchmark Report ZH)**](docs/BENCHMARK_REPORT_ZH.md) · [**Full 5-GPU Benchmark Report (EN)**](docs/BENCHMARK_REPORT_EN.md)
 
@@ -30,7 +30,8 @@ Mainstream local inference tools (`llama.cpp` / Ollama / LM Studio) collapse to 
   - **Windows V100 Native Support (v4.0.1)**：Automatically detects Windows + `sm_70`, routes MoE/12B+ models to native CUDA 12 `sm_70` Super Compress Core, and configures `vLLM` with `float16` + `XFORMERS` without needing Linux `LD_PRELOAD` layers.
 - **Heterogeneous Multi-GPU（跨代异构混搭）**：Pair **Tesla V100 16G (`sm_70`) + RTX 4070 12G (`sm_89`)** into **28 GB unified mixed VRAM** — turning single-card OOM on 27B Dense into **31.10 tok/s (32K Q4 KV)** and pushing 35B MoE to **105.80 tok/s & 4,092 tok/s prefill (`46.3×` vs single card)** where official `vLLM TP=2` refuses to run.
 - **Linux GPU Unlock**：Built-in power/clock unlocking (`RTX 4070 12G` sustained `216W`).
-- **v4.5 Silicon-Calibrated Calculator**：Calibrated against all 5 physical GPU rigs (`38.5% -> 7.85%` MAPE across 21 core points) with heterogeneous multi-GPU (`extra_gpus`) prediction.
+- **v4.6 Silicon-Calibrated Calculator (v4.1.0)**：Calibrated against all 5 physical GPU rigs (`38.5% -> 7.85%` MAPE across 21 core points), with accurate homogeneous multi-GPU layer-split physics (fixing multi-card bandwidth overestimation on dual V100/RTX rigs) and heterogeneous multi-GPU (`extra_gpus`) prediction.
+- **Real-Time Dark Telemetry HUD & System Ops (v4.1.0)**：Live CPU/RAM/per-GPU VRAM/temperature/power monitoring, active GPU process inspector with **One-Click Clear All VRAM** and **One-Click Uninstall Background Programs**, whole-machine model scanning with restart persistence, independent NVIDIA Driver vs CUDA Toolkit checks, and a unified **Toolbox & AI Companion Library** (GPU Unlock, V100 Optimizer, Cosmic Bots, CC Switch, Codex CLI, Video/Multimodal Studio).
 
 ---
 
@@ -69,14 +70,17 @@ Mainstream local inference tools (`llama.cpp` / Ollama / LM Studio) collapse to 
 
 ---
 
-## Performance Modes / 四大核心推理模式
+## 3 Core Modes + 2 Official Engines + Unified Toolbox / 三大核心模式 + 两大官方推理引擎 + 工具箱
 
-| Mode / 模式 | Best For / 适用场景 | Key Capabilities |
-| :--- | :--- | :--- |
-| **Cosmic Turbo（极致速度 / 极速狂飙）** | Daily flagship speed on single GPU or Apple Silicon | Hot-expert LRU residency, MTP speculative decoding, full memory bandwidth saturation |
-| **Cosmic Super Compress（超级压缩）** | Long context (`32K–256K`) & oversized MoE/Dense models | Q4/Q8 KV compression, RAM Extreme Compression, smart anti-OOM splitting, native Linux & Windows `sm_70` tuning |
-| **Cosmic Universe（压缩宇宙越级）** | Multi-NUMA high-RAM Linux servers (`256 GB – 1 TB`) | Giant 200B–671B+ MoE streaming across multi-socket RAM + GPUs |
-| **Cosmic High-Concurrency（高并发引擎）** | Production multi-user OpenAI API serving | Continuous batching + Linux Volta Compatibility Layer + Windows `sm_70` XFORMERS fallback |
+| Mode / 模式 | Category / 定位 | Best For / 适用场景 | Key Capabilities |
+| :--- | :--- | :--- | :--- |
+| **超极速模式 (Ultra Turbo)** | 核心模式 1 | Pure VRAM flagship speed on single/multi-GPU or Apple Silicon | Maximum HBM/GDDR bandwidth saturation, MTP speculative decoding, smart Volta `sm_70` CUDA routing |
+| **适中模式 (Balanced Compress)** | 核心模式 2 | Daily sweet spot — fast decode + long context (`32K–256K`) | Q4/Q8 KV cache compression + RAM Extreme Compression + anti-OOM hybrid splitting |
+| **超级压缩模式 (Super Compress)** | 核心模式 3 | Oversized 100B–671B+ models exceeding VRAM | Extreme VRAM + multi-channel RAM/SSD streaming & multi-NUMA scheduling |
+| **llama.cpp 官方推理** | 官方原生引擎 1 | Open-source native GGUF baseline | Standard upstream `llama-server` with explicit GPU checkboxes & heterogeneous `--tensor-split` |
+| **vLLM 官方推理** | 官方原生引擎 2 | High-concurrency multi-user API serving | Continuous batching + Tensor Parallelism + Volta `sm_70` (`float16`/`XFORMERS`) compatibility |
+
+> **Unified Toolbox（工具箱）**：All hardware plugins (`GPU Unlock`, `V100 专属优化`, `单卡极限工具`), independent `NVIDIA 驱动` / `CUDA Toolkit` installers, `多模态视频/图像引擎` (CUDA PyTorch + V100 FP16 guard), `模型微调`, and `一键安装常用软件库` (`Cosmic Bots`, `CC Switch`, `ChatGPT / Codex CLI`, `ToDesk`, `Tailscale`) are cleanly organized outside the inference selector.
 
 ---
 

@@ -13,13 +13,15 @@ from typing import Any
 
 from ..config import CosmicConfig, has_multi_turboquant
 from ..library import read_gguf_metadata
-from ..parallel import layer_args, vllm_parallel
+from ..parallel import compute_heterogeneous_split, is_heterogeneous_gpus, layer_args, vllm_parallel
 from ..runtimes import get_install_states, gguf_core_ready, probe_llama_server_caps, probe_vllm_caps, supports_parallel_switch, turbo_compiler_missing
 
-# Customer-facing modes/engines (internal runtime names are NEVER exposed externally)
-ENGINE_ORDER_WIN = ["cosmic_turbo", "cosmic_compress", "vllm", "standard"]
-ENGINE_ORDER_MACOS = ["cosmic_turbo", "standard"]
-ENGINE_ORDER_LINUX = ["cosmic_turbo", "cosmic_compress", "cosmic_hyper", "cosmic_universe", "vllm", "standard"]
+GPU_REQUIRED_ERROR = "未检测到可用 GPU 加速环境，已阻止回退至 CPU，请先检查显卡驱动/CUDA"
+
+# 3 clean speed/compression tiers + 2 baseline reference engines + hardware plugin
+ENGINE_ORDER_WIN = ["cosmic_turbo", "cosmic_compress", "cosmic_universe", "standard", "vllm", "cosmic_hyper"]
+ENGINE_ORDER_MACOS = ["cosmic_turbo", "cosmic_compress", "cosmic_universe", "standard"]
+ENGINE_ORDER_LINUX = ["cosmic_turbo", "cosmic_compress", "cosmic_universe", "standard", "vllm", "cosmic_hyper"]
 _SYS_LOW = platform.system().lower()
 ENGINE_ORDER = ENGINE_ORDER_LINUX if _SYS_LOW == "linux" else (ENGINE_ORDER_MACOS if _SYS_LOW == "darwin" else ENGINE_ORDER_WIN)
 
@@ -46,12 +48,12 @@ PUBLIC_ENGINE_ALIAS: dict[str, str] = {
 }
 
 PUBLIC_ENGINE_LABELS: dict[str, str] = {
-    "cosmic_turbo": "Cosmic 苹果极速引擎" if _SYS_LOW == "darwin" else "Cosmic 极速狂飙模式",
-    "cosmic_compress": "Cosmic 苹果极速引擎" if _SYS_LOW == "darwin" else "Cosmic 超级压缩模式",
-    "cosmic_hyper": "Cosmic 单卡极限专核",
-    "cosmic_universe": "压缩宇宙模式",
-    "vllm": "Cosmic 高并发引擎",
-    "standard": "Cosmic 通用引擎",
+    "cosmic_turbo": "超极速模式",
+    "cosmic_compress": "适中模式",
+    "cosmic_universe": "超级压缩模式",
+    "standard": "llama.cpp 官方推理",
+    "vllm": "vLLM 官方推理",
+    "cosmic_hyper": "单卡极限工具",
 }
 
 
@@ -77,65 +79,39 @@ def resolve_edition(edition: str | None = None) -> str:
 
 def get_performance_modes(edition: str | None = None) -> list[dict[str, Any]]:
     ed = resolve_edition(edition)
-    if ed == "macos":
-        return [
-            {
-                "id": "max_speed",
-                "name": "Cosmic 苹果极速",
-                "en_name": "Cosmic Apple Optimal",
-                "target_tps": "20 – 120+ tok/s（随芯片带宽）",
-                "tagline": "苹果生态最佳主力模式：速度更快、省 ~35% 统一内存，自动内置 KV 省内存优化",
-                "preferred_engines": ["cosmic_turbo", "standard"],
-                "defaults": {"context_length": 32768, "kv_cache": "auto", "speculative": True},
-            },
-            {
-                "id": "balanced",
-                "name": "Cosmic 通用兼容",
-                "en_name": "Cosmic Universal",
-                "target_tps": "15 – 90+ tok/s（全格式兼容）",
-                "tagline": "兼容全网任意 GGUF 模型权重，秒级冷启动，并开放全部进阶参数自定义微调",
-                "preferred_engines": ["standard", "cosmic_turbo"],
-                "defaults": {"context_length": 32768, "kv_cache": "q4_0", "speculative": False},
-            },
-        ]
-    modes: list[dict[str, Any]] = [
+    return [
         {
             "id": "max_speed",
-            "name": "Cosmic 极速狂飙",
-            "en_name": "Cosmic Turbo",
-            "target_tps": "50 – 180+ tok/s",
-            "tagline": "全自动释放本机显卡算力极限，首字更快、出字更顺，适合日常主力高效推理",
-            "preferred_engines": ["cosmic_turbo", "cosmic_compress", "standard", "vllm"],
+            "name": "超极速模式",
+            "en_name": "Ultra Speed",
+            "target_tps": "纯显存满速出字",
+            "tagline": "纯 GPU 显存极限吞吐，最低首字延迟",
+            "preferred_engines": ["cosmic_turbo", "standard", "vllm"],
             "defaults": {"context_length": 32768, "kv_cache": "auto", "speculative": True},
         },
         {
             "id": "balanced",
-            "name": "Cosmic 超级压缩",
-            "en_name": "Cosmic Compress",
-            "target_tps": "30 – 100+ tok/s",
-            "tagline": "显著压缩显存占用，同样显卡轻松拉满 64K–128K 长上下文与百亿级大模型",
-            "preferred_engines": ["cosmic_compress", "cosmic_turbo", "vllm", "standard"],
+            "name": "适中模式",
+            "en_name": "Balanced + Compress",
+            "target_tps": "有点压缩 · 速度依然很快",
+            "tagline": "兼顾高出字速度与智能显存压缩，适合长上下文与大模型",
+            "preferred_engines": ["cosmic_compress", "cosmic_turbo", "standard", "vllm"],
             "defaults": {"context_length": 65536, "kv_cache": "q4_0", "speculative": True},
         },
         {
             "id": "memory_tier",
-            "name": "压缩宇宙越级" if ed == "linux" else "超大内存越级",
-            "en_name": "Cosmic Universe" if ed == "linux" else "Memory Tier",
-            "target_tps": "12 – 45+ tok/s" if ed == "linux" else "8 – 35+ tok/s",
-            "tagline": (
-                "Linux 专属大内存越级加速，充分调动系统大内存，单机轻松挑战 125B–671B 超大模型"
-                if ed == "linux"
-                else "自动联合调动显卡与系统内存，把超大模型稳稳跑在本机，杜绝爆显存卡死"
-            ),
+            "name": "超级压缩模式",
+            "en_name": "Super Compression",
+            "target_tps": "显存 + 内存/SSD 极限越级",
+            "tagline": "极致显存/内存压缩与动态热专家缓存，跑本机能装下的最大模型",
             "preferred_engines": (
-                ["cosmic_universe", "cosmic_compress", "cosmic_turbo", "standard"]
-                if ed == "linux"
-                else ["cosmic_compress", "cosmic_turbo", "standard"]
+                ["cosmic_universe", "cosmic_compress", "standard"]
+                if ed != "macos"
+                else ["cosmic_universe", "cosmic_compress", "cosmic_turbo", "standard"]
             ),
             "defaults": {"context_length": 32768, "kv_cache": "q4_0", "speculative": True},
         },
     ]
-    return modes
 
 
 PERFORMANCE_MODES: list[dict[str, Any]] = get_performance_modes()
@@ -185,223 +161,283 @@ def detect_all_engines(cfg: CosmicConfig, edition: str | None = None) -> list[di
     if ed == "macos":
         mac_turbo_ok = has_mac_mlx or has_cuda_gguf
         mac_turbo_tier = "dedicated" if has_mac_mlx else ("native_builtin" if has_cuda_gguf else "not_installed")
-        mac_turbo_status = "苹果生态极速引擎已就绪" if has_mac_mlx else ("基础加速已就绪 · 可一键升级苹果极速版" if has_cuda_gguf else "待部署 · 点击一键安装")
         return [
             {
                 "id": "cosmic_turbo",
-                "name": "Cosmic 苹果极速引擎",
-                "role": "苹果生态最佳模式 · 更快更省内存",
-                "description": "Apple M 系列芯片主力默认引擎，原生适配海量苹果生态模型并自动开启省内存 KV 压缩，比通用模式更快且省约 35% 统一内存。",
+                "group": "tier",
+                "name": "超极速模式",
+                "role": "纯统一内存满速出字",
+                "description": "Apple Silicon 全速通道，优先吞吐与最低延迟。",
                 "available": mac_turbo_ok,
                 "bundled": has_cuda_gguf or has_mac_mlx,
                 "runtime_tier": mac_turbo_tier,
-                "status_label": mac_turbo_status,
+                "status_label": "专核就绪" if has_mac_mlx else ("基础通道" if has_cuda_gguf else "未安装"),
                 "installable": not has_mac_mlx,
                 "install_state": install_states.get("cosmic_turbo"),
-                "binary": "Cosmic Apple Optimal Core" if has_mac_mlx else ("Cosmic Apple Core" if has_cuda_gguf else None),
-                "version": "v4.0 · 苹果生态极速版" if has_mac_mlx else ("v4.0 · 基础加速" if has_cuda_gguf else "待安装"),
+                "binary": "Cosmic Apple Core" if mac_turbo_ok else None,
+                "version": "v4.1" if mac_turbo_ok else "待安装",
                 "formats": ["mlx", "safetensors", "gguf"] if has_mac_mlx else ["gguf"],
                 "supports_anthropic": True,
                 "supports_moe_offload": True,
                 "supports_speculative": True,
-                "min_driver": "macOS 14+ (Apple 芯片)",
-                "platforms": ["macOS Apple 芯片专属"],
+                "min_driver": "macOS 14+",
+                "platforms": ["macOS"],
+                "edition_scope": "macos",
+            },
+            {
+                "id": "cosmic_compress",
+                "group": "tier",
+                "name": "适中模式",
+                "role": "有点压缩 · 速度依然很快",
+                "description": "兼顾高速度与 4-bit KV 省内存压缩，适合长上下文与大模型。",
+                "available": mac_turbo_ok,
+                "bundled": has_cuda_gguf or has_mac_mlx,
+                "runtime_tier": mac_turbo_tier,
+                "status_label": "已就绪" if mac_turbo_ok else "待部署",
+                "installable": not has_mac_mlx,
+                "install_state": install_states.get("cosmic_compress"),
+                "binary": "Cosmic Apple Compress Core" if mac_turbo_ok else None,
+                "version": "v4.1" if mac_turbo_ok else "待安装",
+                "formats": ["mlx", "safetensors", "gguf"] if has_mac_mlx else ["gguf"],
+                "supports_anthropic": True,
+                "supports_moe_offload": True,
+                "supports_speculative": True,
+                "min_driver": "macOS 14+",
+                "platforms": ["macOS"],
+                "edition_scope": "macos",
+            },
+            {
+                "id": "cosmic_universe",
+                "group": "tier",
+                "name": "超级压缩模式",
+                "role": "统一内存 + SSD 极限越级",
+                "description": "跑本机能装下的最大模型，支持超大规模权重压缩流式加载。",
+                "available": mac_turbo_ok,
+                "bundled": has_cuda_gguf or has_mac_mlx,
+                "runtime_tier": mac_turbo_tier,
+                "status_label": "已就绪" if mac_turbo_ok else "待部署",
+                "installable": not has_mac_mlx,
+                "install_state": install_states.get("cosmic_universe"),
+                "binary": "Cosmic Giant Core" if mac_turbo_ok else None,
+                "version": "v4.1" if mac_turbo_ok else "待安装",
+                "formats": ["mlx", "safetensors", "gguf"] if has_mac_mlx else ["gguf"],
+                "supports_anthropic": True,
+                "supports_moe_offload": True,
+                "supports_speculative": True,
+                "min_driver": "macOS 14+",
+                "platforms": ["macOS"],
                 "edition_scope": "macos",
             },
             {
                 "id": "standard",
-                "name": "Cosmic 通用引擎",
-                "role": "全网 GGUF 通用兼容 · 高级参数可调",
-                "description": "开箱即跑全网任意 GGUF 模型文件，秒级冷启动、零格式门槛，并开放完整进阶参数给高级用户手动微调。",
+                "group": "baseline",
+                "name": "llama.cpp 官方推理",
+                "role": "官方原生 GGUF 引擎 · 开放全手动参数",
+                "description": "标准官方 llama.cpp 推理引擎，方便原生调参与速度对照。",
                 "available": has_cuda_gguf,
                 "bundled": has_cuda_gguf,
                 "runtime_tier": "native_builtin" if has_cuda_gguf else "not_installed",
-                "status_label": "内置通用引擎已就绪" if has_cuda_gguf else "未安装 · 可一键部署",
+                "status_label": "已就绪" if has_cuda_gguf else "未安装",
                 "installable": not has_cuda_gguf,
                 "install_state": install_states.get("standard"),
-                "binary": "Cosmic Standard Core" if has_cuda_gguf else None,
-                "version": "v4.0 · 通用兼容版" if has_cuda_gguf else "待安装",
+                "binary": "llama.cpp" if has_cuda_gguf else None,
+                "version": "官方推理" if has_cuda_gguf else "待安装",
                 "formats": ["gguf"],
                 "supports_anthropic": False,
                 "supports_moe_offload": True,
                 "supports_speculative": False,
-                "min_driver": "macOS 14+ (Apple 芯片)",
-                "platforms": ["macOS Apple 芯片", "Windows / Linux"],
+                "min_driver": "macOS 14+",
+                "platforms": ["macOS", "Windows", "Linux"],
+                "edition_scope": "all",
+            },
+            {
+                "id": "vllm",
+                "group": "baseline",
+                "name": "vLLM 官方推理",
+                "role": "官方高吞吐 Safetensors 推理引擎",
+                "description": "标准官方 vLLM 推理引擎（推荐 NVIDIA GPU 环境）。",
+                "available": vllm_ok,
+                "bundled": False,
+                "runtime_tier": "dedicated" if vllm_ok else "not_installed",
+                "status_label": "已就绪" if vllm_ok else "未安装",
+                "installable": not vllm_ok,
+                "install_state": install_states.get("vllm"),
+                "binary": "vLLM" if vllm_ok else None,
+                "version": "官方推理" if vllm_ok else "待安装",
+                "formats": ["safetensors"],
+                "supports_anthropic": False,
+                "supports_moe_offload": False,
+                "supports_speculative": True,
+                "min_driver": "macOS 14+",
+                "platforms": ["Windows", "Linux", "macOS"],
                 "edition_scope": "all",
             },
         ]
 
     def _gguf_meta(dedicated_bin: str | None, dedicated_label: str) -> tuple[bool, str, str]:
         if dedicated_bin and os.path.isfile(dedicated_bin):
-            return True, "dedicated", f"专属加速已就绪 ({dedicated_label})"
+            return True, "dedicated", f"已就绪 ({dedicated_label})"
         if has_cuda_gguf:
-            return True, "native_builtin", "基础通道就绪 · 可一键升级专核"
-        return False, "not_installed", "未安装 · 点击一键部署"
+            return True, "native_builtin", "基础就绪 · 可升级专核"
+        return False, "not_installed", "未安装"
 
-    turbo_ok, turbo_tier, turbo_status = _gguf_meta(ft_bin, "极速狂飙专核")
+    turbo_ok, turbo_tier, turbo_status = _gguf_meta(ft_bin, "极速专核")
     if turbo_compiler_missing(ft_bin):
         turbo_ok = has_cuda_gguf
         turbo_tier = "native_builtin" if turbo_ok else "not_installed"
-        turbo_status = "缺少 CUDA 编译工具 · 使用通用 GGUF 核心" if turbo_ok else "缺少 CUDA 编译工具和可用的 GGUF 核心"
+        turbo_status = "缺 nvcc · 已用基础核" if turbo_ok else "缺 nvcc 与基础核"
         ft_bin = None
-    comp_ok, comp_tier, comp_status = _gguf_meta(st_bin, "超级压缩专核")
-    uni_ok, uni_tier, uni_status = _gguf_meta(kt_bin, "Linux 压缩宇宙")
+    comp_ok, comp_tier, comp_status = _gguf_meta(st_bin, "压缩专核")
+    uni_bin = kt_bin if ed == "linux" else st_bin
+    uni_ok, uni_tier, uni_status = _gguf_meta(uni_bin, "巨模专核")
     std_ok = has_cuda_gguf
     std_tier = "native_builtin" if has_cuda_gguf else "not_installed"
-    std_status = "Cosmic 通用引擎已就绪" if has_cuda_gguf else "未安装 · 可一键部署"
+    std_status = "已就绪" if has_cuda_gguf else "未安装"
 
     engines: list[dict[str, Any]] = [
+        # --- 3 Clean Speed/Compression Modes ---
         {
             "id": "cosmic_turbo",
-            "name": "Cosmic 极速狂飙",
-            "role": "主力极速出字 · 释放显卡极限",
-            "description": "面向日常对话与大参数推理，全自动榨干本机显卡与内存算力，响应更快、出字更顺。",
+            "group": "tier",
+            "name": "超极速模式",
+            "role": "纯 GPU 显存极限出字速度",
+            "description": "纯显存满速推理，最低首字延迟（未装极速专核时诚实提示基础通道）。",
             "available": turbo_ok,
             "bundled": has_cuda_gguf or bool(ft_bin),
             "runtime_tier": turbo_tier,
             "status_label": turbo_status,
             "installable": not bool(ft_bin),
             "install_state": install_states.get("cosmic_turbo"),
-            "binary": "Cosmic Runtime · Turbo Core" if turbo_ok else None,
-            "version": "v4.0 · 极速专核" if ft_bin else ("v4.0 · 基础加速" if has_cuda_gguf else "待安装"),
+            "binary": "Cosmic Turbo" if turbo_ok else None,
+            "version": "极速专核" if ft_bin else ("基础通道" if has_cuda_gguf else "待安装"),
             "formats": ["gguf", "safetensors"] if ft_bin else ["gguf"],
             "supports_anthropic": bool(ft_bin),
             "supports_moe_offload": True,
             "supports_speculative": True,
-            "min_driver": "NVIDIA 535+",
-            "platforms": ["Windows 独立版", "Linux 独立版", "macOS 独立版"],
+            "min_driver": "NVIDIA 525+",
+            "platforms": ["Windows", "Linux", "macOS"],
             "edition_scope": "both",
         },
         {
             "id": "cosmic_compress",
-            "name": "Cosmic 超级压缩",
-            "role": "省显存 · 越级跑更大模型与长上下文",
-            "description": "大幅压缩显存与内存占用，让有限显卡也能轻松驾驭 64K–128K 长文档与超大参数模型。",
+            "group": "tier",
+            "name": "适中模式",
+            "role": "有点压缩 · 速度依然很快",
+            "description": "兼顾高出字速度与 Q4/Q8 智能显存压缩，轻松装下更大模型与长上下文。",
             "available": comp_ok,
             "bundled": has_cuda_gguf or bool(st_bin),
             "runtime_tier": comp_tier,
             "status_label": comp_status,
             "installable": not bool(st_bin),
             "install_state": install_states.get("cosmic_compress"),
-            "binary": "Cosmic Runtime · Compress Core" if comp_ok else None,
-            "version": "v4.0 · 超级压缩专核" if st_bin else ("v4.0 · 压缩通道" if has_cuda_gguf else "待安装"),
+            "binary": "Cosmic Balanced" if comp_ok else None,
+            "version": "压缩专核" if st_bin else ("压缩通道" if has_cuda_gguf else "待安装"),
             "formats": ["gguf"],
             "supports_anthropic": bool(st_bin),
             "supports_moe_offload": True,
             "supports_speculative": True,
-            "min_driver": "NVIDIA 535+",
-            "platforms": ["Windows 独立版", "Linux 独立版", "macOS 独立版"],
+            "min_driver": "NVIDIA 525+",
+            "platforms": ["Windows", "Linux", "macOS"],
             "edition_scope": "both",
         },
-    ]
-
-    engines.append({
-        "id": "cosmic_hyper",
-        "name": "Cosmic 单卡极限专核",
-        "role": "V100 32G / RTX 5090 极限提速 · NVFP4 + 投机解码",
-        "description": (
-            "针对单张 Tesla V100 32G / RTX 5090 深度优化的原生 C++/CUDA 极限引擎，支持软件级 NVFP4、权重预排布与多令牌投机解码，单卡跑 Qwen3.8-27B / 35B MoE 最高突破 130–200+ tok/s。"
-            if ed == "linux"
-            else "Linux 专属单卡极限专核（面向 Tesla V100 32G / RTX 5090 跑主力 Qwen3.8/Qwen4 模型突破 130–200+ tok/s）。获取 Linux 版即可一键启用。"
-        ),
-        "available": bool(hyper_bin and os.path.isfile(hyper_bin)) if ed == "linux" else False,
-        "available_on_edition": ed == "linux",
-        "bundled": False,
-        "installed_local": bool(hyper_bin and os.path.isfile(hyper_bin)) if ed == "linux" else False,
-        "runtime_tier": ("dedicated" if (hyper_bin and os.path.isfile(hyper_bin)) else "not_installed") if ed == "linux" else "linux_exclusive",
-        "status_label": ("单卡极限专核已就绪" if (hyper_bin and os.path.isfile(hyper_bin)) else "未安装 · 一键针对本卡优化部署") if ed == "linux" else "Linux 专属",
-        "installable": (not bool(hyper_bin and os.path.isfile(hyper_bin))) if ed == "linux" else False,
-        "install_state": install_states.get("cosmic_hyper") if ed == "linux" else None,
-        "binary": ("Cosmic Hyper Core (Linux Native)" if (hyper_bin and os.path.isfile(hyper_bin)) else None) if ed == "linux" else None,
-        "version": ("v4.0 · 极限专核" if (hyper_bin and os.path.isfile(hyper_bin)) else "待安装") if ed == "linux" else "Linux 版专属",
-        "formats": ["cosmic-hyper"],
-        "supports_anthropic": True,
-        "supports_moe_offload": True,
-        "supports_speculative": True,
-        "linux_exclusive": True,
-        "min_driver": "NVIDIA R580 专有版 (V100) / 兼容的开放版 (5090)",
-        "platforms": ["Linux 独立版专属"],
-        "edition_scope": "linux",
-    })
-
-    engines.append({
-        "id": "cosmic_universe",
-        "name": "压缩宇宙",
-        "role": "Linux 专属 · 大内存越级跑超大模型",
-        "description": (
-            "专为 64GB–1TB+ 大内存 Linux 算力机打造，充分释放整机大内存，单机轻松越级运行百亿至 671B 超大模型。"
-            if ed == "linux"
-            else "Linux 专属大内存越级加速引擎（支持 64GB–1TB+ 越级跑 671B 超大模型）。Windows 节点可通过公网穿透直接联动你的 Linux 算力机，或获取 Cosmic vLLM Linux 版。"
-        ),
-        "available": uni_ok if ed == "linux" else False,
-        "available_on_edition": ed == "linux",
-        "bundled": (has_cuda_gguf or bool(kt_bin)) if ed == "linux" else False,
-        "installed_local": uni_ok if ed == "linux" else False,
-        "runtime_tier": uni_tier if ed == "linux" else "linux_exclusive",
-        "status_label": uni_status if ed == "linux" else "Linux 专属",
-        "installable": (not bool(kt_bin)) if ed == "linux" else False,
-        "install_state": install_states.get("cosmic_universe") if ed == "linux" else None,
-        "binary": ("Cosmic Universe (Linux Native)" if uni_ok else None) if ed == "linux" else None,
-        "version": (
-            ("v4.0 · 专属专核" if kt_bin else ("v4.0 · 大内存通道" if has_cuda_gguf else "待安装"))
-            if ed == "linux"
-            else "Linux 版专属"
-        ),
-        "formats": ["gguf", "safetensors"] if (ed == "linux" and kt_bin) else ["gguf"],
-        "supports_anthropic": False,
-        "supports_moe_offload": True,
-        "supports_speculative": True,
-        "linux_exclusive": True,
-        "min_driver": "NVIDIA 535+ (Linux)",
-        "platforms": ["Linux 独立版专属"],
-        "edition_scope": "linux",
-    })
-
-    engines.extend([
         {
-            "id": "vllm",
-            "name": "Cosmic 高并发引擎",
-            "role": "企业级多用户并发 API 引擎",
-            "description": "面向团队多路并发、批量接口服务与高吞吐场景，支持整卡与多卡高速推理。",
-            "available": vllm_ok,
-            "bundled": False,
-            "runtime_tier": "dedicated" if vllm_ok else "not_installed",
-            "status_label": "Cosmic 高并发引擎已就绪" if vllm_ok else "需部署组件 (目录权重)",
-            "installable": not vllm_ok,
-            "install_state": install_states.get("vllm"),
-            "binary": "Cosmic High-Concurrency Runtime" if vllm_ok else None,
-            "version": "v4.0 · 高并发加速" if (vllm_ok and tq_ok) else ("v4.0 · 高并发版" if vllm_ok else "未安装"),
-            "formats": ["safetensors"],
+            "id": "cosmic_universe",
+            "group": "tier",
+            "name": "超级压缩模式",
+            "role": "显存 + 内存/SSD 极限压缩越级",
+            "description": "自动启用动态热专家缓存与内存/SSD 极限压缩，单机挑战超大参数模型。",
+            "available": uni_ok,
+            "available_on_edition": True,
+            "bundled": has_cuda_gguf or bool(uni_bin),
+            "installed_local": uni_ok,
+            "runtime_tier": uni_tier,
+            "status_label": uni_status,
+            "installable": not bool(uni_bin),
+            "install_state": install_states.get("cosmic_universe"),
+            "binary": "Cosmic Giant" if uni_ok else None,
+            "version": "巨模专核" if uni_bin else ("越级通道" if has_cuda_gguf else "待安装"),
+            "formats": ["gguf", "safetensors"] if (ed == "linux" and kt_bin) else ["gguf"],
             "supports_anthropic": False,
-            "supports_moe_offload": False,
+            "supports_moe_offload": True,
             "supports_speculative": True,
-            "turboquant_ready": tq_ok,
-            "min_driver": "NVIDIA 535+",
-            "platforms": ["Windows 独立版", "Linux 独立版", "macOS 独立版"],
+            "linux_exclusive": False,
+            "min_driver": "NVIDIA 525+",
+            "platforms": ["Windows", "Linux", "macOS"],
             "edition_scope": "both",
         },
+        # --- 2 Official Reference Engines ---
         {
             "id": "standard",
-            "name": "Cosmic 通用引擎",
-            "role": "全格式兼容与进阶参数微调",
-            "description": "广泛兼容各类本地模型权重，稳态低占用，支持自定义高级运行参数。",
+            "group": "baseline",
+            "name": "llama.cpp 官方推理",
+            "role": "官方原生 GGUF 引擎 · 全参数开放",
+            "description": "标准官方 llama.cpp 推理引擎，支持全部手动参数与多卡比例分层。",
             "available": std_ok,
             "bundled": std_ok,
             "runtime_tier": std_tier,
             "status_label": std_status,
             "installable": not std_ok,
             "install_state": install_states.get("standard"),
-            "binary": "Cosmic Standard Core" if std_ok else None,
-            "version": "v4.0 · 通用版" if std_ok else "待安装",
+            "binary": "llama.cpp" if std_ok else None,
+            "version": "官方推理" if std_ok else "未安装",
             "formats": ["gguf"],
             "supports_anthropic": False,
             "supports_moe_offload": True,
             "supports_speculative": False,
-            "min_driver": "NVIDIA 535+",
-            "platforms": ["Windows 独立版", "Linux 独立版", "macOS 独立版"],
+            "min_driver": "NVIDIA 525+",
+            "platforms": ["Windows", "Linux", "macOS"],
             "edition_scope": "both",
         },
-    ])
+        {
+            "id": "vllm",
+            "group": "baseline",
+            "name": "vLLM 官方推理",
+            "role": "官方高并发 Safetensors 多卡并行",
+            "description": "标准官方 vLLM 推理引擎，支持高吞吐并发与多卡 TP/PP。",
+            "available": vllm_ok,
+            "bundled": False,
+            "runtime_tier": "dedicated" if vllm_ok else "not_installed",
+            "status_label": "已就绪" if vllm_ok else "未安装",
+            "installable": not vllm_ok,
+            "install_state": install_states.get("vllm"),
+            "binary": "vLLM" if vllm_ok else None,
+            "version": "官方推理" if vllm_ok else "未安装",
+            "formats": ["safetensors"],
+            "supports_anthropic": False,
+            "supports_moe_offload": False,
+            "supports_speculative": True,
+            "turboquant_ready": tq_ok,
+            "min_driver": "NVIDIA 525+",
+            "platforms": ["Windows", "Linux"],
+            "edition_scope": "both",
+        },
+        # --- Hardware Plugin (placed cleanly in bottom 硬件插件 section) ---
+        {
+            "id": "cosmic_hyper",
+            "group": "hardware_plugin",
+            "name": "单卡极限工具",
+            "role": "V100 32G / RTX 5090 单卡专核",
+            "description": "Linux 专属单卡极限硬件插件。",
+            "available": bool(hyper_bin and os.path.isfile(hyper_bin)) if ed == "linux" else False,
+            "available_on_edition": ed == "linux",
+            "bundled": False,
+            "installed_local": bool(hyper_bin and os.path.isfile(hyper_bin)) if ed == "linux" else False,
+            "runtime_tier": ("dedicated" if (hyper_bin and os.path.isfile(hyper_bin)) else "not_installed") if ed == "linux" else "linux_exclusive",
+            "status_label": ("已就绪" if (hyper_bin and os.path.isfile(hyper_bin)) else "未安装") if ed == "linux" else "仅 Linux",
+            "installable": (not bool(hyper_bin and os.path.isfile(hyper_bin))) if ed == "linux" else False,
+            "install_state": install_states.get("cosmic_hyper") if ed == "linux" else None,
+            "binary": ("Cosmic Hyper Core" if (hyper_bin and os.path.isfile(hyper_bin)) else None) if ed == "linux" else None,
+            "version": ("已就绪" if (hyper_bin and os.path.isfile(hyper_bin)) else "待安装") if ed == "linux" else "仅 Linux",
+            "formats": ["cosmic-hyper"],
+            "supports_anthropic": True,
+            "supports_moe_offload": True,
+            "supports_speculative": True,
+            "linux_exclusive": True,
+            "min_driver": "R580 专有版 (V100) / 5090 开放版",
+            "platforms": ["Linux"],
+            "edition_scope": "linux",
+        },
+    ]
     return engines
 
 
@@ -414,7 +450,7 @@ def pick_engine_for_model(model: dict[str, Any], mode: str, requested_engine: st
         "cosmic_turbo": bool(bins["freetoken"]) or has_mac_mlx or has_gguf_core,
         "cosmic_compress": bool(bins["strata"]) or has_mac_mlx or has_gguf_core,
         "cosmic_hyper": bool(bins.get("cosmic_hyper") and os.path.isfile(str(bins.get("cosmic_hyper")))) and resolve_edition() == "linux",
-        "cosmic_universe": (bool(bins["kt"]) or has_gguf_core) and platform.system().lower() == "linux",
+        "cosmic_universe": bool(bins["kt"]) or bool(bins["strata"]) or has_mac_mlx or has_gguf_core,
         "vllm": has_mac_mlx if is_mac else bool(bins["vllm_python"]),
         "standard": has_gguf_core,
     }
@@ -456,7 +492,7 @@ def pick_engine_for_model(model: dict[str, Any], mode: str, requested_engine: st
             return "cosmic_turbo"
         if is_mac:
             raise RuntimeError("请先在「引擎与硬件」页一键部署「Cosmic 苹果极速引擎」，即可在 Apple Silicon 上直接极速运行该目录权重！")
-        raise RuntimeError("未安装支持 Safetensors 目录格式的运行核心（请先在「引擎与组件」页一键部署 Cosmic 高并发引擎，或下载 GGUF 模型直接运行）")
+        raise RuntimeError("未安装支持 Safetensors 目录格式的运行核心（请先在「引擎与硬件」页一键部署「原装 vLLM」，或下载 GGUF 模型直接运行）")
 
     is_compress_flagship = "flash-next" in low or "deepseek-v4.1" in low or "deepseekv4.1" in low
     is_qwen36_moe = "qwen3.6-35b" in low or "35b-a3b" in low
@@ -540,6 +576,7 @@ def plan_auto_offload(
     cpu_threads: int = 0,
     engine_config: dict[str, Any] | None = None,
     is_apple_silicon: bool = False,
+    allow_cpu_fallback: bool = False,
 ) -> dict[str, Any]:
     """Compute optimal VRAM/RAM offload plan for MoE & dense GGUF models.
 
@@ -642,11 +679,19 @@ def plan_auto_offload(
     if cfg_ov.get("n_cpu_moe") is not None and str(cfg_ov["n_cpu_moe"]).strip() != "":
         n_cpu_moe = max(0, min(block_count, int(cfg_ov["n_cpu_moe"])))
 
+    gpu_blocked = False
     if tot_vram <= 0.5:
-        n_gpu_layers = 0
-        offload_mode = "cpu_only"
-        vram_est_gib = 0.0
-        ram_est_gib = round(size_gib + kv_gib + 1.0, 2)
+        if allow_cpu_fallback:
+            n_gpu_layers = 0
+            offload_mode = "cpu_only"
+            vram_est_gib = 0.0
+            ram_est_gib = round(size_gib + kv_gib + 1.0, 2)
+        else:
+            n_gpu_layers = 0
+            offload_mode = "gpu_unavailable"
+            gpu_blocked = True
+            vram_est_gib = 0.0
+            ram_est_gib = round(size_gib + kv_gib + 1.0, 2)
     elif is_apple_silicon:
         # Apple Silicon uses a single unified memory pool (Metal GPU directly accesses all wired memory;
         # there is NO discrete VRAM <-> PCIe <-> CPU RAM layer split!)
@@ -683,7 +728,8 @@ def plan_auto_offload(
         else:
             # Dense model exceeding VRAM -> explicit layer split prevents slow Windows Shared GPU spill
             per_layer = size_gib / max(1, block_count)
-            gpu_layers = max(0, min(block_count, int(vram_for_weights / max(0.05, per_layer))))
+            min_gpu_l = 0 if allow_cpu_fallback else 1
+            gpu_layers = max(min_gpu_l, min(block_count, int(vram_for_weights / max(0.05, per_layer))))
             n_gpu_layers = gpu_layers
             offload_mode = "dense_split"
             vram_est_gib = round(gpu_layers * per_layer + overhead_gib, 2)
@@ -692,7 +738,9 @@ def plan_auto_offload(
     # Human-readable summary + memory pressure warning
     warning = ""
     apple_swap_pressure = False
-    if is_apple_silicon:
+    if gpu_blocked:
+        warning = GPU_REQUIRED_ERROR
+    elif is_apple_silicon:
         if tot_vram > 0 and vram_est_gib > tot_vram:
             apple_swap_pressure = True
             warning = (
@@ -730,12 +778,15 @@ def plan_auto_offload(
         summary = f"全 {block_count} 层 Attention/共享专家与 KV 锁显存 · 路由专家全部分层至系统内存 · KV {kv_type.upper()} · {ctx // 1024}K 上下文"
     elif offload_mode == "dense_split":
         summary = f"稠密模型自动分层：{n_gpu_layers}/{block_count} 层驻留显存 + 其余分层内存 · KV {kv_type.upper()} · {ctx // 1024}K 上下文"
+    elif offload_mode == "gpu_unavailable":
+        summary = GPU_REQUIRED_ERROR
     else:
         summary = f"纯 CPU 内存模式 · {phys_threads} 线程 · KV {kv_type.upper()} · {ctx // 1024}K 上下文"
 
     return {
         "engine_id": engine_id,
         "offload_mode": offload_mode,
+        "gpu_blocked": gpu_blocked,
         "is_moe": is_moe,
         "is_apple_silicon": is_apple_silicon,
         "apple_swap_pressure": apple_swap_pressure,
@@ -973,11 +1024,9 @@ def estimate_mode_speeds(
     ctx, _is_max = _resolve_effective_ctx(model, context_length, 32768)
 
     if ed == "macos":
-        order = ["cosmic_turbo", "standard"]
-    elif ed == "linux":
-        order = ["cosmic_turbo", "cosmic_compress", "cosmic_universe", "standard", "vllm"]
+        order = ["cosmic_turbo", "cosmic_compress", "cosmic_universe", "standard"]
     else:
-        order = ["cosmic_turbo", "cosmic_compress", "standard", "vllm"]
+        order = ["cosmic_turbo", "cosmic_compress", "cosmic_universe", "standard", "vllm"]
     is_apple_hw = bool(hw.get("is_apple_silicon") or hw.get("unified_memory") or ed == "macos")
     out: dict[str, dict[str, Any]] = {}
     for eid in order:
@@ -994,9 +1043,9 @@ def estimate_mode_speeds(
                 out[eid] = {
                     "engine_id": eid,
                     "engine_label": engine_display_name(eid),
-                    "estimated_tps_range": "需目录权重且装入显存",
+                    "estimated_tps_range": "需 Safetensors 且装入显存",
                     "estimated_tps_mid": 0.0,
-                    "speed_note": "Cosmic 高并发引擎适合多路并发且模型完整驻留显存",
+                    "speed_note": "原装 vLLM 适合 Safetensors 多卡高吞吐",
                     "vram_est_gib": base_plan["vram_est_gib"],
                     "ram_est_gib": 1.0,
                     "offload_mode": "vram_only",
@@ -1007,7 +1056,7 @@ def estimate_mode_speeds(
                     "engine_label": engine_display_name(eid),
                     "estimated_tps_range": sp["estimated_tps_range"],
                     "estimated_tps_mid": sp["estimated_tps_mid"],
-                    "speed_note": "高并发满速吞吐（多用户低延迟）",
+                    "speed_note": "原装 vLLM 满速吞吐",
                     "vram_est_gib": base_plan["vram_est_gib"],
                     "ram_est_gib": 1.0,
                     "offload_mode": "full_gpu",
@@ -1084,6 +1133,13 @@ def preview_load_plan(
     plan["engine_label"] = engine_display_name(engine_id)
     plan["supports_custom_config"] = engine_id in ("standard", "vllm")
     plan["mode_estimates"] = estimate_mode_speeds(model, hw, ctx)
+    if len(gpus) > 1 and not bool(hw.get("is_apple_silicon")):
+        split = compute_heterogeneous_split(gpus)
+        plan["heterogeneous_gpus"] = split["heterogeneous"]
+        plan["tensor_split"] = split["tensor_split_arg"]
+        plan["max_memory"] = split["max_memory"]
+        if split["warnings"] and not plan.get("warning"):
+            plan["warning"] = split["warnings"][0]
     return plan
 
 
@@ -1102,10 +1158,13 @@ def _build_native_llama_cmd(
     cpu_threads: int = 0,
     engine_config: dict[str, Any] | None = None,
     use_spec: bool = True,
+    allow_cpu_fallback: bool = False,
 ) -> tuple[list[str], dict[str, str], dict[str, Any]]:
     env = os.environ.copy()
     env["PYTHONUTF8"] = "1"
     env["PYTHONUNBUFFERED"] = "1"
+    if resolve_edition() != "macos":
+        env.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
     if os.name == "nt":
         lc_dir = os.path.dirname(os.path.abspath(lc_bin))
         cur_path = env.get("PATH", "")
@@ -1137,6 +1196,8 @@ def _build_native_llama_cmd(
         total_ram_gib=total_ram_gib,
         cpu_threads=cpu_threads,
         engine_config=cfg_ov,
+        is_apple_silicon=bool(model.get("is_apple_silicon")),
+        allow_cpu_fallback=allow_cpu_fallback,
     )
 
     llama_kv = plan["kv_type"]
@@ -1515,11 +1576,31 @@ def _maybe_wrap_volta_vf(
     bins: dict[str, str | None],
     model: dict[str, Any],
 ) -> EngineLaunchSpec:
-    """Apply Tesla V100 / Volta (sm_70) acceleration on BOTH Linux (vf proxy + tuning) and Windows (native CUDA 12 sm_70 tuning)."""
+    """Apply Tesla V100 / Volta (sm_70) acceleration & stability guards on BOTH Linux and Windows."""
+    # Apply user-switched CUDA Toolkit path if configured
+    pref_cuda = str(getattr(cfg, "preferred_cuda_path", "") or "").strip()
+    if pref_cuda and os.path.isdir(pref_cuda):
+        spec.env = dict(spec.env)
+        spec.env["CUDA_HOME"] = pref_cuda
+        spec.env["CUDA_PATH"] = pref_cuda
+        bin_p = os.path.join(pref_cuda, "bin")
+        if os.path.isdir(bin_p):
+            sep = ";" if os.name == "nt" else ":"
+            spec.env["PATH"] = f"{bin_p}{sep}{spec.env.get('PATH', '')}"
+
     if spec.engine_id in ("cosmic_hyper",):
         return spec
     gpu_hint = str(model.get("host_gpu_name") or "").lower()
-    is_volta = bool(model.get("host_has_volta_gpu")) or any(k in gpu_hint for k in ("v100", "gv100", "titan v"))
+    cards = model.get("host_cards") or []
+    is_volta = (
+        bool(model.get("host_has_volta_gpu"))
+        or any(k in gpu_hint for k in ("v100", "gv100", "titan v"))
+        or any(
+            bool(c.get("volta_revive_supported"))
+            or any(k in str(c.get("name") or "").lower() for k in ("v100", "gv100", "titan v"))
+            for c in cards
+        )
+    )
     if not is_volta:
         return spec
 
@@ -1552,15 +1633,33 @@ def _maybe_wrap_volta_vf(
                     cmd_new.extend(["--dtype", "float16"])
                     i += 2
                     continue
-                if tok == "--quantization" and i + 1 < len(spec.command) and "marlin" in spec.command[i + 1].lower():
+                if tok == "--quantization" and i + 1 < len(spec.command) and any(
+                    bad in spec.command[i + 1].lower() for bad in ("marlin", "fp8")
+                ):
+                    i += 2
+                    continue
+                if tok == "--kv-cache-dtype" and i + 1 < len(spec.command) and "fp8" in spec.command[i + 1].lower():
                     i += 2
                     continue
                 cmd_new.append(tok)
                 i += 1
             if "--dtype" not in cmd_new:
                 cmd_new.extend(["--dtype", "float16"])
+            if getattr(cfg, "v100_enforce_eager", True) and "--enforce-eager" not in cmd_new and spec.resolved_options.get("enforce_eager_explicit") is not False:
+                cmd_new.append("--enforce-eager")
+                spec.resolved_options["enforce_eager"] = True
             spec.command = cmd_new
-            spec.env.setdefault("VLLM_ATTENTION_BACKEND", "XFORMERS")
+            spec.env["VLLM_ATTENTION_BACKEND"] = "XFORMERS"
+            spec.env.setdefault("VLLM_USE_TRITON_FLASH_ATTN", "0")
+            spec.env.setdefault("VLLM_USE_FLASHINFER_SAMPLER", "0")
+            # Prevent multi-V100 PCIe / mixed-GPU NCCL P2P hang on dual V100 servers
+            if len(cards) > 1:
+                all_sxm = all("sxm" in str(c.get("name") or "").lower() for c in cards)
+                if not all_sxm or is_heterogeneous_gpus(cards):
+                    spec.env.setdefault("NCCL_P2P_DISABLE", "1")
+                    spec.env.setdefault("NCCL_IB_DISABLE", "1")
+            spec.resolved_options["dtype"] = "float16"
+            spec.resolved_options["volta_safe_attention"] = "XFORMERS/SDPA"
 
     # Windows native V100 path: no LD_PRELOAD proxy exists on Win32, so apply native CUDA 12 sm_70 tuning directly
     if ed == "windows":
@@ -1570,17 +1669,19 @@ def _maybe_wrap_volta_vf(
         summary = str(spec.resolved_options.get("plan_summary") or "")
         if "Volta" not in summary:
             spec.resolved_options["plan_summary"] = (
-                f"{summary} · Windows V100 原生 CUDA 12 (sm_70) 加速已启用"
-                if summary else "Windows V100 原生 CUDA 12 (sm_70) 加速已启用"
+                f"{summary} · Windows V100 (sm_70) FP16 稳定优化已启用"
+                if summary else "Windows V100 (sm_70) FP16 稳定优化已启用"
             )
         return spec
 
     if ed != "linux" or not getattr(cfg, "volta_revive_enabled", True):
+        _apply_volta_engine_tuning()
         return spec
     vf_bin = bins.get("volta_vf")
     if not vf_bin or not os.path.isfile(vf_bin):
         # Even without vf installed on Linux, still apply safe sm_70 runtime flags
         _apply_volta_engine_tuning()
+        spec.resolved_options["volta_linux_opt_active"] = True
         return spec
     if not spec.command or spec.command[0] == vf_bin:
         return spec
@@ -1590,7 +1691,7 @@ def _maybe_wrap_volta_vf(
     spec.resolved_options["volta_revive_active"] = True
     summary = str(spec.resolved_options.get("plan_summary") or "")
     if "Volta" not in summary:
-        spec.resolved_options["plan_summary"] = f"{summary} · Volta 复活加速已启用" if summary else "Volta 复活加速已启用"
+        spec.resolved_options["plan_summary"] = f"{summary} · V100 Volta 稳定优化已启用" if summary else "V100 Volta 稳定优化已启用"
     return spec
 
 
@@ -1604,12 +1705,24 @@ def resolve_launch_spec(
     kv_cache: str | None = None,
     speculative: bool | None = None,
     engine_config: dict[str, Any] | None = None,
+    allow_cpu_fallback: bool = False,
 ) -> EngineLaunchSpec:
     engine_id = pick_engine_for_model(model, mode, engine_override, cfg)
     bins = cfg.resolved_binaries()
     cfg_ov = engine_config or {}
-    if model.get("explicit_gpu_ids") and len(model.get("host_cards") or []) > 1 and engine_id not in ("vllm", "standard", "cosmic_turbo", "cosmic_compress"):
-        raise ValueError("该专核未验证多卡分片，请选择通用引擎或高并发引擎。")
+    allow_cpu = bool(allow_cpu_fallback or cfg_ov.get("allow_cpu_fallback"))
+    is_mac_ed = resolve_edition() == "macos" or bool(model.get("is_apple_silicon"))
+
+    # Strict GPU-Only Enforcement: NEVER silently fall back to CPU when GPU inference is selected
+    has_hw_info = ("host_cards" in model or "host_vram_gib" in model or "host_gpu_available" in model)
+    if not is_mac_ed and not allow_cpu and has_hw_info:
+        cards_check = model.get("host_cards") or []
+        vram_check = float(model.get("host_vram_gib") or 0.0)
+        if model.get("host_gpu_available") is False or (not cards_check and vram_check <= 0.5):
+            raise RuntimeError(GPU_REQUIRED_ERROR)
+
+    if model.get("explicit_gpu_ids") and len(model.get("host_cards") or []) > 1 and engine_id not in ("vllm", "standard", "cosmic_turbo", "cosmic_compress", "cosmic_universe"):
+        raise ValueError("单卡极限工具仅支持单卡运行，多卡请选择极速档/均衡档/巨模档或原装对照引擎。")
     req_ctx = context_length if context_length is not None else cfg_ov.get("ctx_size")
     ctx, _is_max = _resolve_effective_ctx(model, req_ctx, cfg.context_length or 32768)
     kv = (kv_cache or ("auto" if engine_id == "cosmic_turbo" else (cfg.turboquant_preset or "q4_0"))).lower()
@@ -1618,6 +1731,8 @@ def resolve_launch_spec(
     env = os.environ.copy()
     env["PYTHONUTF8"] = "1"
     env["PYTHONUNBUFFERED"] = "1"
+    if not is_mac_ed:
+        env.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
 
     model_path = model["path"]
     low = (model.get("name", "") + " " + model_path).lower()
@@ -1702,10 +1817,27 @@ def resolve_launch_spec(
 
     cards = model.get("host_cards") or []
     pinned = bool(model.get("explicit_gpu_ids"))
+    split_info = compute_heterogeneous_split(cards) if len(cards) > 1 else None
+    if split_info and split_info.get("max_memory"):
+        env["COSMIC_GPU_MAX_MEMORY"] = json.dumps(split_info["max_memory"], separators=(",", ":"))
+    gpu_hint_all = str(model.get("host_gpu_name") or "").lower()
+    has_volta_card = (
+        bool(model.get("host_has_volta_gpu"))
+        or any(k in gpu_hint_all for k in ("v100", "gv100", "titan v"))
+        or any(
+            bool(c.get("volta_revive_supported"))
+            or any(k in str(c.get("name") or "").lower() for k in ("v100", "gv100", "titan v"))
+            for c in cards
+        )
+    )
+    # On Volta V100 (sm_70), FreeToken 0.2.5 CUDA graphs frequently fail with HTTP 503.
+    # Bypass FreeToken cleanly on Volta so pure-VRAM fits take native CUDA llama.cpp (105-130+ tok/s)
+    # and oversized MoE models take native CUDA 12 sm_70 Strata compression core (61-70 tok/s).
+    volta_bypass_ft = has_volta_card and engine_id == "cosmic_turbo" and fmt == "gguf" and gguf_core_ready(bins.get("llamacpp"))
     compiler_missing = engine_id == "cosmic_turbo" and turbo_compiler_missing(bins.get("freetoken"))
     if compiler_missing and (fmt != "gguf" or not gguf_core_ready(bins.get("llamacpp"))):
         raise ValueError("缺少 CUDA 编译工具，请检查 CUDA Toolkit 和 CUDA_HOME。")
-    if engine_id == "cosmic_turbo" and bins["freetoken"] and not compiler_missing:
+    if engine_id == "cosmic_turbo" and bins["freetoken"] and not compiler_missing and not volta_bypass_ft:
         ft_bin = bins["freetoken"]
         ft_env = env.copy()
         # If FreeToken lives in a venv with pip-installed nvidia-cuda-nvcc (cu13/cu12), prefer its nvcc over stale OS /usr/bin/nvcc
@@ -1731,7 +1863,7 @@ def resolve_launch_spec(
         ft_tp = len(cards) if pinned and len(cards) > 1 else 1
         if ft_tp > 1:
             if not supports_parallel_switch([ft_bin, "serve"], "--tensor-parallel-size"):
-                raise ValueError("当前极速专核未提供张量并行参数，请选择单卡或通用引擎。")
+                raise ValueError("当前极速专核未提供张量并行参数，请选择单卡或原装 llama.cpp。")
             cmd += ["--tensor-parallel-size", str(ft_tp)]
         if model.get("is_moe"):
             cmd += ["--moe-strategy", "auto", "--moe-cache-auto", "--kv-reserve-tokens", str(min(ctx, 32768))]
@@ -1753,13 +1885,15 @@ def resolve_launch_spec(
                     "context_length": ctx,
                     "speculative": use_spec and bool(model.get("has_mtp")),
                     "tensor_parallel_size": ft_tp,
-                    "plan_summary": f"Cosmic 极速狂飙专核 · TP {ft_tp} · {ctx // 1024}K 上下文",
+                    "heterogeneous_gpus": bool(split_info and split_info["heterogeneous"]),
+                    "max_memory": split_info["max_memory"] if split_info else {},
+                    "plan_summary": f"极速档（超快）· TP {ft_tp} · {ctx // 1024}K 上下文",
                 },
             ),
             cfg, bins, model,
         )
 
-    if engine_id == "cosmic_compress" and bins["strata"]:
+    if engine_id in ("cosmic_compress", "cosmic_universe") and bins["strata"]:
         st_bin = bins["strata"]
         matched = _match_strata_model(model)
         if matched is not None:
@@ -1816,15 +1950,16 @@ def resolve_launch_spec(
             ]
             if pinned and cards:
                 if not supports_parallel_switch([*st_prefix, "launch"], "--gpu"):
-                    raise ValueError("当前压缩专核不支持选卡，请升级专核或使用通用引擎。")
+                    raise ValueError("当前压缩专核不支持选卡，请升级专核或使用原装 llama.cpp。")
                 cmd += ["--gpu", ",".join(str(g["index"]) for g in cards)]
             if use_spec:
                 cmd += ["--drafting", "auto"]
             else:
                 cmd += ["--drafting", "off"]
+            tier_label = "超级压缩模式" if engine_id == "cosmic_universe" else "适中模式"
             return _maybe_wrap_volta_vf(
                 EngineLaunchSpec(
-                    engine_id="cosmic_compress",
+                    engine_id=engine_id,
                     internal_driver="compress_core",
                     command=cmd,
                     env=st_env,
@@ -1839,7 +1974,10 @@ def resolve_launch_spec(
                         "context": ctx_k,
                         "context_length": ctx,
                         "kv": kv_arg,
-                        "plan_summary": f"Cosmic 超级压缩专核 · {ctx_k.upper()} 长上下文 · 省显存模式",
+                        "actual_backend": "Cosmic 压缩专核 (动态热专家缓存)",
+                        "heterogeneous_gpus": bool(split_info and split_info["heterogeneous"]),
+                        "max_memory": split_info["max_memory"] if split_info else {},
+                        "plan_summary": f"{tier_label} · {ctx_k.upper()} 上下文 · 动态热专家显存压缩",
                     },
                 ),
                 cfg, bins, model,
@@ -1848,7 +1986,7 @@ def resolve_launch_spec(
     if engine_id == "vllm":
         vl_py = bins["vllm_python"]
         if not vl_py:
-            raise RuntimeError("Cosmic 高并发引擎运行环境尚未安装，请前往「引擎与硬件」页一键部署。")
+            raise RuntimeError("原装 vLLM 运行环境尚未安装，请前往「引擎与硬件」页一键部署。")
         vl_env = env.copy()
         if os.name != "nt":
             venv_root = Path(vl_py).resolve().parent.parent
@@ -1862,9 +2000,10 @@ def resolve_launch_spec(
         v_gpu_util = float(cfg_ov.get("gpu_memory_utilization") or cfg.gpu_memory_utilization or 0.88)
         v_gpu_util = max(0.3, min(0.98, v_gpu_util))
         v_max_len = int(cfg_ov.get("max_model_len") or min(ctx, 65536))
-        parallel_args, v_tp, v_pp = vllm_parallel(vl_py, model, cfg_ov, v_caps, env)
-        # Default False to unlock full GPU graph acceleration (+15–30% decode speedup)
-        v_eager = False if cfg_ov.get("enforce_eager") is None else bool(cfg_ov.get("enforce_eager"))
+        parallel_args, v_tp, v_pp = vllm_parallel(vl_py, model, cfg_ov, v_caps, vl_env)
+        # Default False on non-Volta to unlock full GPU graph acceleration; Volta guard overrides when needed
+        v_eager_explicit = cfg_ov.get("enforce_eager")
+        v_eager = False if v_eager_explicit is None else bool(v_eager_explicit)
         extra_raw = str(cfg_ov.get("extra_args") or "").strip()
         extra_low = extra_raw.lower()
         cmd = [
@@ -1895,6 +2034,7 @@ def resolve_launch_spec(
                 cmd += shlex.split(extra_raw, posix=(os.name != "nt"))
             except Exception:
                 cmd += extra_raw.split()
+        plan_warn = split_info["warnings"][0] if (split_info and split_info.get("warnings")) else ""
         return _maybe_wrap_volta_vf(
             EngineLaunchSpec(
                 engine_id="vllm",
@@ -1913,9 +2053,13 @@ def resolve_launch_spec(
                     "pipeline_parallel_size": v_pp,
                     "distributed_executor": "ray" if v_pp > 1 else "local",
                     "enforce_eager": v_eager,
+                    "enforce_eager_explicit": v_eager_explicit,
                     "prefix_caching": "--enable-prefix-caching" in cmd,
                     "turboquant_preset": kv,
-                    "plan_summary": f"Cosmic 高并发引擎 · TP {v_tp} × PP {v_pp} · 显存占比 {int(v_gpu_util * 100)}% · {v_max_len // 1024}K 上下文",
+                    "heterogeneous_gpus": bool(split_info and split_info["heterogeneous"]),
+                    "max_memory": split_info["max_memory"] if split_info else {},
+                    "plan_warning": plan_warn,
+                    "plan_summary": f"原装 vLLM · TP {v_tp} × PP {v_pp} · 显存 {int(v_gpu_util * 100)}% · {v_max_len // 1024}K",
                 },
             ),
             cfg, bins, model,
@@ -1923,7 +2067,7 @@ def resolve_launch_spec(
 
     lc_bin = bins["llamacpp"]
     if not lc_bin:
-        raise RuntimeError("Cosmic 通用推理核心尚未就绪，请前往「引擎与硬件」页一键部署。")
+        raise RuntimeError("原装 llama.cpp 推理核心尚未就绪，请前往「引擎与硬件」页一键部署。")
     caps = probe_llama_server_caps(lc_bin)
     cmd, lc_env, opts = _build_native_llama_cmd(
         lc_bin=lc_bin,
@@ -1940,17 +2084,36 @@ def resolve_launch_spec(
         cpu_threads=int(model.get("host_cpu_threads") or 0),
         engine_config=cfg_ov,
         use_spec=use_spec,
+        allow_cpu_fallback=allow_cpu,
     )
+    if not is_mac_ed and not allow_cpu and has_hw_info and int(opts.get("n_gpu_layers", 0)) == 0:
+        raise RuntimeError(GPU_REQUIRED_ERROR)
     opts["mode"] = mode
+    if split_info:
+        opts["heterogeneous_gpus"] = split_info["heterogeneous"]
+        opts["max_memory"] = split_info["max_memory"]
+        lc_env["COSMIC_GPU_MAX_MEMORY"] = json.dumps(split_info["max_memory"], separators=(",", ":"))
+        if split_info["warnings"] and not opts.get("plan_warning"):
+            opts["plan_warning"] = split_info["warnings"][0]
     if compiler_missing:
-        opts["fallback_reason"] = "缺少 CUDA 编译工具，使用通用 GGUF 核心"
+        opts["fallback_reason"] = "缺少 CUDA 编译工具，已切换至原生 CUDA GGUF 通道"
         opts["plan_summary"] = opts["fallback_reason"] + " · " + opts.get("plan_summary", "")
+    elif volta_bypass_ft:
+        opts["actual_backend"] = "V100 HBM2 原生 CUDA 满速通道 (防 sm_70 崩核)"
+        opts["plan_summary"] = "V100 HBM2 纯显存满速通道 · " + opts.get("plan_summary", "")
+    elif engine_id in ("cosmic_turbo", "cosmic_compress", "cosmic_universe"):
+        opts["actual_backend"] = "原生 CUDA GGUF 通道（专核未安装或模型未命中专核模板）"
+        if not opts.get("fallback_reason"):
+            opts["fallback_reason"] = "当前使用原生 CUDA 基础通道运行（可在「引擎与硬件」部署对应加速专核进一步提速）"
+    else:
+        opts["actual_backend"] = "llama.cpp 官方推理"
     if len(cards) > 1 and int(opts.get("n_gpu_layers", 1)) != 0:
         split = layer_args(cards, caps, str(cfg_ov.get("extra_args") or ""), bool(model.get("explicit_gpu_ids")))
         if split:
             cmd += split
             opts["split_weights"] = split[-1]
-            opts["plan_summary"] = f"{len(cards)} 卡分层 · " + opts.get("plan_summary", "")
+            mix_tag = "异构混搭" if (split_info and split_info["heterogeneous"]) else f"{len(cards)} 卡"
+            opts["plan_summary"] = f"{mix_tag}分层 · " + opts.get("plan_summary", "")
     return _maybe_wrap_volta_vf(
         EngineLaunchSpec(
             engine_id=engine_id,

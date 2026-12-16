@@ -6,14 +6,17 @@ import type {
   AppUpdateStatus,
   BenchmarkResult,
   ChatFileExtractResult,
+  ClearVramResult,
   CloudChannel,
   CosmicAccountStatus,
+  CosmicHyperProbe,
   CosmicProfilePayload,
   DownloadTask,
   DriverCheckResult,
   EngineCustomConfig,
   EngineInfo,
   EngineInstallState,
+  EnvActionResult,
   FeaturedModel,
   FinetunePreset,
   FinetuneStatus,
@@ -32,11 +35,15 @@ import type {
   HubVendorFilter,
   LoadPlanPreview,
   LocalModel,
+  MachineScanResult,
+  MultiGpuTestResult,
   PerformanceMode,
   PerformanceModeId,
   PluginsPayload,
   RuntimeStatus,
+  SystemProcessesPayload,
   TunnelStatus,
+  UninstallRuntimeResult,
 } from "../types";
 
 declare global {
@@ -80,19 +87,22 @@ export function hubAvatarProxyUrl(url?: string): string {
   return `${getApiBase()}/api/hub/avatar?url=${encodeURIComponent(url)}`;
 }
 
-export function formatEngineLabel(engineId?: string | null, edition?: AppEdition): string {
+export function formatEngineLabel(engineId?: string | null, _edition?: AppEdition): string {
   if (!engineId) return "未加载";
   switch (engineId.toLowerCase()) {
     case "cosmic_turbo":
-      return edition === "macos" ? "Cosmic 苹果极速引擎" : "Cosmic 极速狂飙";
+    case "cosmic_mlx":
+      return "超极速模式";
     case "cosmic_compress":
-      return edition === "macos" ? "Cosmic 苹果极速引擎" : "Cosmic 超级压缩";
+      return "适中模式";
     case "cosmic_universe":
-      return "压缩宇宙";
+      return "超级压缩模式";
+    case "cosmic_hyper":
+      return "单卡极限工具";
     case "vllm":
-      return "Cosmic 高并发引擎";
+      return "vLLM 官方推理";
     case "standard":
-      return "Cosmic 通用引擎";
+      return "llama.cpp 官方推理";
     default:
       return engineId;
   }
@@ -150,8 +160,44 @@ export const api = {
       { method: "POST", body: JSON.stringify({ engine_id }) },
     ),
   enginesInstallStatus: () => req<{ tasks: Record<string, EngineInstallState> }>("/api/engines/install-status"),
-  library: () => req<{ models: LocalModel[]; model_dirs: string[]; count: number }>("/api/library"),
+  library: () => req<{ models: LocalModel[]; model_dirs: string[]; count: number; index_path?: string }>("/api/library"),
+  scanMachineModels: (extra_roots?: string[], max_seconds = 12) =>
+    req<MachineScanResult>("/api/library/scan-machine", {
+      method: "POST",
+      body: JSON.stringify({ extra_roots, max_seconds }),
+    }),
+  addLibraryPath: (path: string) =>
+    req<{ ok: boolean; models: LocalModel[]; model_dirs: string[]; count: number }>("/api/library/add-path", {
+      method: "POST",
+      body: JSON.stringify({ path }),
+    }),
   deleteModel: (id: string) => req<{ deleted: boolean }>(`/api/library/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  testMultiGpu: (gpu_ids?: string, engine = "standard") =>
+    req<MultiGpuTestResult>("/api/hardware/test-multi-gpu", {
+      method: "POST",
+      body: JSON.stringify({ gpu_ids, engine }),
+    }),
+  systemProcesses: () => req<SystemProcessesPayload>("/api/system/processes"),
+  clearVram: (pids?: number[]) =>
+    req<ClearVramResult>("/api/system/clear-vram", {
+      method: "POST",
+      body: JSON.stringify(pids ? { pids } : {}),
+    }),
+  uninstallRuntime: (target = "all", kill_processes = true) =>
+    req<UninstallRuntimeResult>("/api/system/uninstall-runtime", {
+      method: "POST",
+      body: JSON.stringify({ target, kill_processes }),
+    }),
+  envAction: (payload: {
+    target: "nvidia_driver" | "cuda_toolkit";
+    action: "install" | "switch" | "repair" | "uninstall";
+    version?: string;
+    cuda_path?: string;
+    driver_plan?: string;
+    sudo_password?: string;
+    edition?: AppEdition;
+  }) => req<EnvActionResult>("/api/system/env-action", { method: "POST", body: JSON.stringify(payload) }),
+  verifyHyperCore: () => req<CosmicHyperProbe>("/api/plugins/hyper-core/verify", { method: "POST" }),
   runtimeStatus: () => req<RuntimeStatus>("/api/runtime/status"),
   runtimeLogs: (tail = 120, slotId?: string) =>
     req<{ lines: string[] }>(slotId ? `/api/runtime/logs?tail=${tail}&slot_id=${encodeURIComponent(slotId)}` : `/api/runtime/logs?tail=${tail}`),
@@ -223,6 +269,17 @@ export const api = {
     }>(
       "/api/addons/install",
       { method: "POST", body: JSON.stringify({ addon_id, edition, sudo_password, driver_plan }) },
+    ),
+  installCompanionTool: (tool_id: string, edition?: AppEdition, sudo_password = "") =>
+    req<{
+      ok: boolean;
+      message: string;
+      open_url?: string;
+      needs_sudo_password?: boolean;
+      task?: AddonTask;
+    }>(
+      "/api/plugins/companion-install",
+      { method: "POST", body: JSON.stringify({ addon_id: tool_id, edition, sudo_password }) },
     ),
   // Zero-Login Built-in Tunnel
   tunnelStatus: () => req<TunnelStatus>("/api/tunnel/status"),

@@ -25,14 +25,34 @@ from .hardware import get_hardware_snapshot, parse_driver_num
 
 _CAPS_CACHE: dict[str, set[str]] = {}
 _VLLM_CAPS_CACHE: dict[str, set[str]] = {}
+_HYPER_PROBE_CACHE: dict[str, Any] = {"ts": 0.0, "key": "", "data": None}
 _INSTALL_LOCK = threading.Lock()
 _INSTALL_STATE: dict[str, dict[str, Any]] = {}
+
+
+def clear_runtime_caches(engine_ids: list[str] | None = None) -> None:
+    """Reset runtime capability & probe caches after uninstall or repair."""
+    _CAPS_CACHE.clear()
+    _VLLM_CAPS_CACHE.clear()
+    _HYPER_PROBE_CACHE.update(ts=0.0, key="", data=None)
+    try:
+        _managed_linux_core_verified.cache_clear()
+    except Exception:
+        pass
+    try:
+        _dedicated_help.cache_clear()
+    except Exception:
+        pass
+    if engine_ids:
+        with _INSTALL_LOCK:
+            for eid in engine_ids:
+                _INSTALL_STATE.pop(eid, None)
 
 # Single-flight guard for base GGUF core (prevents WinError 32 file-lock collision
 # when multiple engines ensure the shared base runtime simultaneously!)
 _BASE_CORE_LOCK = threading.Lock()
 
-USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) CosmicVLLM/4.0.1"
+USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) CosmicVLLM/4.0.3"
 TSINGHUA_PYPI = "https://pypi.tuna.tsinghua.edu.cn/simple"
 
 # Primary white-label CosmicAGI / 牛来API runtime CDN mirrors (zero external upstream exposure!)
@@ -859,55 +879,156 @@ def _install_cosmic_compress_dedicated(dest_dir: Path, hw: dict[str, Any]) -> st
     raise RuntimeError("Cosmic 超级压缩专核校验未通过，当前已保留通用高速通道可用。")
 
 
+def probe_cosmic_hyper_status(cfg: CosmicConfig, hw: dict[str, Any], force: bool = False) -> dict[str, Any]:
+    """Fast, timeout-bounded & cached probe for 单卡极限工具 (never spins or hangs)."""
+    is_linux = platform.system().lower() == "linux"
+    hyper_bin = cfg.resolved_binaries().get("cosmic_hyper")
+    target_family = hw.get("hyper_core_target")
+    cache_key = f"{is_linux}|{hyper_bin or ''}|{target_family or ''}"
+    now = time.time()
+    if not force and _HYPER_PROBE_CACHE["data"] is not None and _HYPER_PROBE_CACHE["key"] == cache_key and (now - _HYPER_PROBE_CACHE["ts"]) < 60.0:
+        return dict(_HYPER_PROBE_CACHE["data"])
+
+    if not is_linux:
+        res = {
+            "id": "cosmic_hyper",
+            "installed": False,
+            "verified": False,
+            "supported": False,
+            "target_family": target_family,
+            "binary": None,
+            "error": "",
+            "message": "仅支持 Linux（Tesla V100 32G / RTX 5090 / DGX Spark）",
+        }
+        _HYPER_PROBE_CACHE.update(ts=now, key=cache_key, data=dict(res))
+        return res
+
+    if not hyper_bin or not os.path.isfile(hyper_bin):
+        missing_tools = [t for t in ("cmake", "ninja", "git") if not shutil.which(t)]
+        has_nvcc = bool(shutil.which("nvcc") or any(
+            (Path(os.environ[k]) / "bin/nvcc").is_file() for k in ("CUDA_HOME", "CUDA_PATH") if os.environ.get(k)
+        ))
+        if not has_nvcc:
+            missing_tools.append("nvcc")
+        if target_family not in ("v100", "rtx5090", "dgx_spark"):
+            msg = "当前显卡不在单卡极限工具支持列表（仅限 V100 / RTX 5090 / DGX Spark）"
+        elif missing_tools:
+            msg = f"未安装；若预编译包不可达需本机编译，缺少：{', '.join(missing_tools)}"
+        else:
+            msg = f"未安装，可为 {target_family.upper()} 一键部署"
+        res = {
+            "id": "cosmic_hyper",
+            "installed": False,
+            "verified": False,
+            "supported": target_family in ("v100", "rtx5090", "dgx_spark"),
+            "target_family": target_family,
+            "binary": None,
+            "missing_tools": missing_tools,
+            "error": "",
+            "message": msg,
+        }
+        _HYPER_PROBE_CACHE.update(ts=now, key=cache_key, data=dict(res))
+        return res
+
+    # Fast 3-second binary verification
+    verified = False
+    err_msg = ""
+    try:
+        env = os.environ.copy()
+        lib_dir = str(Path(hyper_bin).resolve().parent.parent / "lib")
+        if os.path.isdir(lib_dir):
+            cur_ld = env.get("LD_LIBRARY_PATH", "")
+            env["LD_LIBRARY_PATH"] = f"{lib_dir}:{cur_ld}" if cur_ld else lib_dir
+        r = subprocess.run([hyper_bin, "--help"], capture_output=True, text=True, errors="replace", timeout=3, env=env)
+        verified = r.returncode in (0, 1)
+        if not verified:
+            err_msg = _scrub_runtime_log((r.stderr or r.stdout or f"exit {r.returncode}").strip()[-180:])
+    except subprocess.TimeoutExpired:
+        err_msg = "单卡极限工具校验超时（>3s），可能缺少 CUDA 运行库或与当前驱动不兼容"
+    except OSError as exc:
+        err_msg = f"无法执行二进制：{exc}"
+
+    res = {
+        "id": "cosmic_hyper",
+        "installed": True,
+        "verified": verified,
+        "supported": target_family in ("v100", "rtx5090", "dgx_spark"),
+        "target_family": target_family,
+        "binary": "Cosmic Hyper Core",
+        "error": err_msg,
+        "message": "单卡极限工具校验通过，已就绪" if verified else (err_msg or "校验未通过，建议重新安装"),
+    }
+    _HYPER_PROBE_CACHE.update(ts=now, key=cache_key, data=dict(res))
+    return res
+
+
 def _install_cosmic_hyper_dedicated(target_dir: Path, hw: dict[str, Any]) -> str:
     """Install Linux native Cosmic Hyper Core (V100 Volta NVFP4 build or RTX 5090 / DGX Spark sm_120 build)."""
     if platform.system().lower() != "linux":
-        raise RuntimeError("Cosmic 单卡极限专核仅支持 Linux 系统（V100 32G / RTX 5090 / DGX Spark）")
+        raise RuntimeError("单卡极限工具仅支持 Linux 系统（V100 32G / RTX 5090 / DGX Spark）")
     target_dir.mkdir(parents=True, exist_ok=True)
     target_family = hw.get("hyper_core_target")
     if target_family not in ("v100", "rtx5090", "dgx_spark") or hw.get("gpu_inventory_complete") is False:
-        raise RuntimeError("未确认可用的专核目标显卡，请先检查驱动或使用通用引擎。")
+        raise RuntimeError("未确认可用的专核目标显卡，请先检查驱动或使用极速档/均衡档。")
     is_v100 = target_family == "v100"
     mirrors = COSMIC_HYPER_V100_MIRRORS if is_v100 else COSMIC_HYPER_5090_MIRRORS
     _update_state(
         "cosmic_hyper",
         progress=18,
-        message=f"正在为 {'Tesla V100' if is_v100 else 'RTX 5090 / Blackwell'} 拉取 Cosmic 单卡极限专核...",
+        message=f"正在为 {'Tesla V100' if is_v100 else 'RTX 5090 / Blackwell'} 拉取单卡极限工具...",
         append_log=f"目标架构: {target_family}",
     )
-    # 1. Try prebuilt Cosmic CDN archive first
+    # 1. Try prebuilt Cosmic CDN archive first (strict 8s timeout so UI never hangs)
     arch_path = target_dir / "cosmic-hyper.tar.gz"
     for url in mirrors:
         try:
-            with open_url_resilient(url, timeout=45, headers={"User-Agent": USER_AGENT}) as resp:
+            with open_url_resilient(url, timeout=8, headers={"User-Agent": USER_AGENT}) as resp:
                 with open(arch_path, "wb") as fh:
                     shutil.copyfileobj(resp, fh)
             if arch_path.is_file() and arch_path.stat().st_size > 200_000:
                 with tarfile.open(arch_path, "r:gz") as tf:
-                    tf.extractall(target_dir)
+                    tf.extractall(target_dir, filter="data")
                 arch_path.unlink(missing_ok=True)
                 for cand in (target_dir / "apps" / "ninfer-serve", target_dir / "bin" / "ninfer-serve"):
                     if cand.is_file():
                         os.chmod(cand, 0o755)
+                        _HYPER_PROBE_CACHE.update(ts=0.0, key="", data=None)
                         return str(cand)
         except Exception:
             arch_path.unlink(missing_ok=True)
             continue
 
-    # 2. Fallback: native source build with CMake + Ninja + CUDA toolkit
+    # 2. Fast preflight before source build so missing build tools fail immediately instead of hanging
+    missing_tools = [t for t in ("git", "cmake", "ninja") if not shutil.which(t)]
+    has_nvcc = bool(shutil.which("nvcc") or any(
+        (Path(os.environ[k]) / "bin/nvcc").is_file() for k in ("CUDA_HOME", "CUDA_PATH") if os.environ.get(k)
+    ))
+    if not has_nvcc:
+        missing_tools.append("nvcc")
+    if missing_tools:
+        raise RuntimeError(
+            f"预编译包暂不可达，且本机缺少源码编译依赖：{', '.join(missing_tools)}。"
+            "请先在上方「CUDA 计算环境」安装 CUDA Toolkit 与 cmake/ninja，或直接使用「极速档 / 均衡档」。"
+        )
+
+    # 3. Fallback: native source build with CMake + Ninja + CUDA toolkit (bounded timeouts)
     repo_slug = "geoffwatts/ninfer-v100" if is_v100 else "Neroued/ninfer"
     src_dir = target_dir / "src"
     if not (src_dir / "CMakeLists.txt").is_file():
         cloned = False
         for prefix in GITHUB_MIRRORS:
             url = f"{prefix}https://github.com/{repo_slug}.git"
-            _update_state("cosmic_hyper", progress=35, message="正在同步单卡极限专核源码以本机原生编译...")
-            res = subprocess.run(["git", "clone", "--depth", "1", url, str(src_dir)], capture_output=True, text=True, timeout=180)
-            if res.returncode == 0 and (src_dir / "CMakeLists.txt").is_file():
-                cloned = True
-                break
+            _update_state("cosmic_hyper", progress=35, message="正在同步单卡极限工具源码以本机原生编译...")
+            try:
+                res = subprocess.run(["git", "clone", "--depth", "1", url, str(src_dir)], capture_output=True, text=True, timeout=60)
+                if res.returncode == 0 and (src_dir / "CMakeLists.txt").is_file():
+                    cloned = True
+                    break
+            except subprocess.TimeoutExpired:
+                shutil.rmtree(src_dir, ignore_errors=True)
+                continue
         if not cloned:
-            raise RuntimeError("暂无法拉取 Cosmic 单卡极限专核构建源，请检查网络后重试。")
+            raise RuntimeError("拉取单卡极限工具构建源超时或网络不可达，已快速终止，请检查网络后重试。")
 
     _update_state("cosmic_hyper", progress=55, message="正在针对本机 GPU 架构执行原生 CUDA 编译（约 2–5 分钟）...")
     if is_v100:
@@ -917,15 +1038,15 @@ def _install_cosmic_hyper_dedicated(target_dir: Path, hw: dict[str, Any]) -> str
         preset = "dgx-spark-release" if target_family == "dgx_spark" else "rtx5090-release"
         build_dir = src_dir / "build" / preset
         cfg_cmd = ["cmake", "--preset", preset]
-    r1 = subprocess.run(cfg_cmd, cwd=str(src_dir), capture_output=True, text=True, timeout=300)
+    r1 = subprocess.run(cfg_cmd, cwd=str(src_dir), capture_output=True, text=True, timeout=180)
     if r1.returncode != 0:
-        raise RuntimeError(f"单卡极限专核环境配置失败（请确认已安装 CMake 3.28+、Ninja、C++20 与 CUDA Toolkit）：{_scrub_runtime_log((r1.stderr or r1.stdout)[-260:])}")
-    r2 = subprocess.run(["cmake", "--build", str(build_dir), "-j"], cwd=str(src_dir), capture_output=True, text=True, timeout=1200)
+        raise RuntimeError(f"单卡极限工具环境配置失败（请确认已安装 CMake 3.28+、Ninja、C++20 与 CUDA Toolkit）：{_scrub_runtime_log((r1.stderr or r1.stdout)[-260:])}")
+    r2 = subprocess.run(["cmake", "--build", str(build_dir), "-j"], cwd=str(src_dir), capture_output=True, text=True, timeout=900)
     if r2.returncode != 0:
-        raise RuntimeError(f"单卡极限专核编译失败：{_scrub_runtime_log((r2.stderr or r2.stdout)[-260:])}")
+        raise RuntimeError(f"单卡极限工具编译失败：{_scrub_runtime_log((r2.stderr or r2.stdout)[-260:])}")
     built = build_dir / "apps" / "ninfer-serve"
     if not built.is_file():
-        raise RuntimeError("单卡极限专核编译产物未找到，请查看构建环境。")
+        raise RuntimeError("单卡极限工具编译产物未找到，请查看构建环境。")
     apps_out = target_dir / "apps"
     apps_out.mkdir(parents=True, exist_ok=True)
     dst = apps_out / "ninfer-serve"
@@ -937,6 +1058,7 @@ def _install_cosmic_hyper_dedicated(target_dir: Path, hw: dict[str, Any]) -> str
         if lib_dst.exists():
             shutil.rmtree(lib_dst, ignore_errors=True)
         shutil.copytree(lib_src, lib_dst)
+    _HYPER_PROBE_CACHE.update(ts=0.0, key="", data=None)
     return str(dst)
 
 
@@ -992,23 +1114,23 @@ def install_engine_async(engine_id: str, cfg: CosmicConfig) -> dict[str, Any]:
         return {"ok": True, "state": get_install_states().get(norm_id)}
 
     if norm_id == "vllm" and bins.get("vllm_python") and os.path.isfile(bins["vllm_python"]):
-        _update_state(norm_id, status="completed", progress=100, message="Cosmic 高并发引擎运行环境已就绪")
+        _update_state(norm_id, status="completed", progress=100, message="原装 vLLM 运行环境已就绪")
         return {"ok": True, "state": get_install_states().get(norm_id)}
 
     if norm_id == "standard" and gguf_core_ready(bins.get("llamacpp")):
-        _update_state(norm_id, status="completed", progress=100, message="Cosmic 通用引擎已就绪，可直接加载模型")
+        _update_state(norm_id, status="completed", progress=100, message="原装 llama.cpp 已就绪，可直接加载模型")
         return {"ok": True, "state": get_install_states().get(norm_id)}
 
     if norm_id == "cosmic_turbo" and bins.get("freetoken") and os.path.isfile(bins["freetoken"]):
-        _update_state(norm_id, status="completed", progress=100, message="Cosmic 极速狂飙专核已就绪")
+        _update_state(norm_id, status="completed", progress=100, message="极速档（超快）专核已就绪")
         return {"ok": True, "state": get_install_states().get(norm_id)}
 
     if norm_id == "cosmic_compress" and bins.get("strata") and os.path.isfile(bins["strata"]):
-        _update_state(norm_id, status="completed", progress=100, message="Cosmic 超级压缩专核已就绪")
+        _update_state(norm_id, status="completed", progress=100, message="均衡档（超快与压缩）专核已就绪")
         return {"ok": True, "state": get_install_states().get(norm_id)}
 
     if norm_id == "cosmic_hyper" and bins.get("cosmic_hyper") and os.path.isfile(bins["cosmic_hyper"]):
-        _update_state(norm_id, status="completed", progress=100, message="Cosmic 单卡极限专核已就绪")
+        _update_state(norm_id, status="completed", progress=100, message="单卡极限工具已就绪")
         return {"ok": True, "state": get_install_states().get(norm_id)}
 
     with _INSTALL_LOCK:
@@ -1016,7 +1138,7 @@ def install_engine_async(engine_id: str, cfg: CosmicConfig) -> dict[str, Any]:
         if cur and cur.get("status") == "installing":
             return {"ok": True, "already_running": True, "state": dict(cur)}
 
-    _update_state(norm_id, status="installing", progress=5, message="准备开始部署 Cosmic 专属推理核心...", logs=[])
+    _update_state(norm_id, status="installing", progress=5, message="准备开始部署推理核心...", logs=[])
 
     def _worker() -> None:
         try:
@@ -1024,28 +1146,30 @@ def install_engine_async(engine_id: str, cfg: CosmicConfig) -> dict[str, Any]:
             hw = get_hardware_snapshot(force=True)
             if norm_id == "standard":
                 _ensure_base_core_locked(root, "standard", cfg)
-                _update_state("standard", status="completed", progress=100, message="Cosmic 通用引擎部署完成！", append_log="部署成功并校验通过")
+                _update_state("standard", status="completed", progress=100, message="原装 llama.cpp 部署完成！", append_log="部署成功并校验通过")
             elif norm_id == "cosmic_turbo":
                 _ensure_base_core_locked(root, "cosmic_turbo", cfg)
                 _install_cosmic_turbo_dedicated(root / "turbo", hw)
-                _update_state("cosmic_turbo", status="completed", progress=100, message="Cosmic 极速狂飙专核部署完成！", append_log="极速狂飙专核校验通过")
+                _update_state("cosmic_turbo", status="completed", progress=100, message="极速档（超快）部署完成！", append_log="极速档专核校验通过")
             elif norm_id == "cosmic_compress":
                 _ensure_base_core_locked(root, "cosmic_compress", cfg)
                 _install_cosmic_compress_dedicated(root / "compress", hw)
-                _update_state("cosmic_compress", status="completed", progress=100, message="Cosmic 超级压缩专核部署完成！", append_log="超级压缩专核校验通过")
+                _update_state("cosmic_compress", status="completed", progress=100, message="均衡档（超快与压缩）部署完成！", append_log="均衡档专核校验通过")
             elif norm_id == "vllm":
                 _install_python_engine("vllm", root / "vllm", ["vllm"], hw)
-                _update_state("vllm", status="completed", progress=100, message="Cosmic 高并发引擎部署完成！", append_log="部署成功")
+                _update_state("vllm", status="completed", progress=100, message="原装 vLLM 部署完成！", append_log="部署成功")
             elif norm_id == "cosmic_universe":
-                if platform.system().lower() != "linux":
-                    raise RuntimeError("压缩宇宙核心仅支持 Linux 系统，请前往下载 Cosmic vLLM Linux 版")
-                _install_python_engine("cosmic_universe", root / "universe", ["ktransformers"], hw)
-                _update_state("cosmic_universe", status="completed", progress=100, message="压缩宇宙专属大内存核心部署完成！", append_log="部署成功")
+                _ensure_base_core_locked(root, "cosmic_universe", cfg)
+                if platform.system().lower() == "linux":
+                    _install_python_engine("cosmic_universe", root / "universe", ["ktransformers"], hw)
+                else:
+                    _install_cosmic_compress_dedicated(root / "compress", hw)
+                _update_state("cosmic_universe", status="completed", progress=100, message="巨模档（超级压缩）部署完成！", append_log="部署成功")
             elif norm_id == "cosmic_hyper":
                 if platform.system().lower() != "linux":
-                    raise RuntimeError("Cosmic 单卡极限专核仅支持 Linux 系统（V100 32G / RTX 5090 / DGX Spark）")
+                    raise RuntimeError("单卡极限工具仅支持 Linux 系统（V100 32G / RTX 5090 / DGX Spark）")
                 _install_cosmic_hyper_dedicated(root / "hyper", hw)
-                _update_state("cosmic_hyper", status="completed", progress=100, message="Cosmic 单卡极限专核部署完成！", append_log="单卡极限专核校验通过")
+                _update_state("cosmic_hyper", status="completed", progress=100, message="单卡极限工具部署完成！", append_log="单卡极限工具校验通过")
         except Exception as e:
             msg = _scrub_runtime_log(str(e))
             _update_state(norm_id, status="failed", progress=0, message=msg, append_log=f"部署中断: {msg}")

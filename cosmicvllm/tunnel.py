@@ -517,7 +517,7 @@ def import_to_local_cosmic_bot(
         "siteOrigin": site_origin,
         "accountId": str(acc.get("account_id") or ""),
         "username": str(acc.get("username") or ""),
-        "importedBy": "CosmicVLLM/4.0.1",
+        "importedBy": "CosmicVLLM/4.0.3",
         "updatedAt": int(time.time() * 1000),
     }
     provider_file.write_text(json.dumps(provider_payload, indent=2, ensure_ascii=False), encoding="utf-8")

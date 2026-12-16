@@ -60,9 +60,11 @@ export interface HardwareSnapshot {
   hyper_core_target?: string | null;
   cpu_model?: string;
   cpu_count: number;
+  cpu_usage_pct?: number;
   cuda_version: string | null;
   driver_version: string | null;
   driver_installed?: boolean;
+  driver_mode?: string | null;
   gpu_inventory_complete?: boolean;
   gpu_driver_degraded?: boolean;
   nvidia_kernel_flavor?: "open" | "proprietary" | null;
@@ -197,6 +199,10 @@ export interface LoadPlanPreview {
   engine_label?: string;
   supports_custom_config?: boolean;
   offload_mode: string;
+  gpu_blocked?: boolean;
+  heterogeneous_gpus?: boolean;
+  tensor_split?: string;
+  max_memory?: Record<string, string>;
   is_moe: boolean;
   is_hybrid_ssm?: boolean;
   block_count: number;
@@ -244,6 +250,7 @@ export interface EngineInstallState {
 
 export interface EngineInfo {
   id: string;
+  group?: "tier" | "baseline" | "hardware_plugin";
   name: string;
   role: string;
   description: string;
@@ -281,6 +288,9 @@ export interface RuntimeSlot {
   is_primary: boolean;
   status: "loading" | "ready" | "error";
   error: string;
+  error_tail?: string[];
+  verified_ready?: boolean;
+  vram_allocated_gib?: number;
   engine_id: string | null;
   engine_label?: string | null;
   mode: PerformanceModeId;
@@ -308,6 +318,9 @@ export interface RuntimeStatus {
   slot_id?: string | null;
   status: "idle" | "loading" | "ready" | "error";
   error: string;
+  error_tail?: string[];
+  verified_ready?: boolean;
+  vram_allocated_gib?: number;
   engine_id: string | null;
   engine_label?: string | null;
   mode: PerformanceModeId;
@@ -565,6 +578,175 @@ export interface FinetuneStatus {
   apple_job?: AppleFinetuneJob;
 }
 
+export interface V100CompatInfo {
+  has_volta: boolean;
+  compatible: boolean;
+  status: string;
+  recommended_series: string;
+  warning: string;
+  enforce_eager?: boolean;
+  optimizations: string[];
+}
+
+export interface NvidiaDriverStatus {
+  id: string;
+  applicable: boolean;
+  installed: boolean;
+  ready: boolean;
+  driver_version: string | null;
+  driver_mode: string | null;
+  gpu_count: number;
+  compute_gpu_count: number;
+  v100_compat: V100CompatInfo;
+  status: string;
+  status_label: string;
+  download_url: string;
+}
+
+export interface CudaToolkitStatus {
+  id: string;
+  applicable: boolean;
+  ready: boolean;
+  runtime_ready: boolean;
+  toolkit_installed: boolean;
+  nvcc_path: string | null;
+  nvcc_version: string | null;
+  cuda_path: string | null;
+  preferred_cuda_path?: string;
+  preferred_cuda_version?: string;
+  driver_max_cuda: string | null;
+  bundled_cudart: { source: string; path: string; name: string; version: string }[];
+  available_installations: { path: string; nvcc: string; version: string }[];
+  active_version: string | null;
+  status: string;
+  status_label: string;
+  message: string;
+  warnings: string[];
+}
+
+export interface CosmicHyperProbe {
+  id: string;
+  installed: boolean;
+  verified: boolean;
+  supported: boolean;
+  target_family: string | null;
+  binary: string | null;
+  missing_tools?: string[];
+  error: string;
+  message: string;
+}
+
+export interface GpuProcessItem {
+  pid: number;
+  name: string;
+  cmdline: string;
+  category: string;
+  vram_mib: number;
+  ram_mib: number;
+  cpu_pct: number;
+  gpu_uuids: string[];
+  protected: boolean;
+  killable: boolean;
+}
+
+export interface InstalledRuntimeItem {
+  id: string;
+  name: string;
+  installed: boolean;
+  managed: boolean;
+  paths: string[];
+  binary: string | null;
+  size_mb: number;
+}
+
+export interface SystemProcessesPayload {
+  processes: GpuProcessItem[];
+  count: number;
+  killable_count: number;
+  total_vram_mib: number;
+  runtimes: InstalledRuntimeItem[];
+  timestamp: number;
+}
+
+export interface ClearVramResult {
+  ok: boolean;
+  killed_pids: number[];
+  killed_processes: { pid: number; name: string; vram_mib: number; category: string }[];
+  skipped_pids: number[];
+  freed_vram_mib: number;
+  remaining_processes: GpuProcessItem[];
+  message: string;
+}
+
+export interface UninstallRuntimeResult {
+  ok: boolean;
+  target: string;
+  removed_paths: string[];
+  freed_disk_mb: number;
+  killed_pids: number[];
+  errors: string[];
+  runtimes: InstalledRuntimeItem[];
+  message: string;
+}
+
+export interface MultiGpuTestResult {
+  ok: boolean;
+  heterogeneous: boolean;
+  has_volta?: boolean;
+  gpu_count: number;
+  total_vram_gib: number;
+  free_vram_gib: number;
+  selected_gpus: { index: number; name: string; vram_total_gib: number; vram_free_gib: number; gpu_uuid: string; volta?: boolean }[];
+  cuda_visible_devices: string;
+  tensor_split: string;
+  tensor_split_ratios?: number[];
+  max_memory: Record<string, string>;
+  recommended_strategy: string;
+  checks: { name: string; ok: boolean; detail: string }[];
+  warnings: string[];
+  summary: string;
+}
+
+export interface MachineScanResult {
+  ok: boolean;
+  models: LocalModel[];
+  count: number;
+  newly_discovered: number;
+  scanned_dirs: number;
+  discovered_dirs: string[];
+  model_dirs: string[];
+  elapsed_ms: number;
+  timed_out: boolean;
+  index_path: string;
+  message: string;
+}
+
+export interface EnvActionResult {
+  ok: boolean;
+  target: string;
+  action: string;
+  message: string;
+  open_url?: string;
+  command?: string;
+  manual_required?: boolean;
+  needs_sudo_password?: boolean;
+  driver_report?: DriverCheckResult;
+  cuda_env?: CudaToolkitStatus;
+  task?: AddonTask;
+}
+
+export interface CompanionToolItem {
+  id: string;
+  name: string;
+  category: "ai_app" | "ops_tool" | string;
+  installed: boolean;
+  binary?: string | null;
+  summary: string;
+  action_label: string;
+  download_url: string;
+  can_auto_install?: boolean;
+}
+
 export interface PluginsPayload {
   edition?: AppEdition;
   doctor: {
@@ -573,6 +755,10 @@ export interface PluginsPayload {
     recommended_driver: string;
     checks: { id: string; title: string; status: string; value: string; action: string | null }[];
   };
+  nvidia_driver?: NvidiaDriverStatus;
+  cuda_toolkit?: CudaToolkitStatus;
+  v100_optimizer?: V100CompatInfo;
+  cosmic_hyper_probe?: CosmicHyperProbe;
   tailscale: {
     installed: boolean;
     connected: boolean;
@@ -601,6 +787,7 @@ export interface PluginsPayload {
     note: string;
   };
   addons: AddonItem[];
+  companion_tools?: CompanionToolItem[];
   pending_required_count?: number;
   pending_required_items?: { id: string; name: string; reason: string }[];
   turboquant: {

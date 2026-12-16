@@ -11,7 +11,7 @@ from typing import Any
 from .downloads import open_url_resilient
 from .hardware import evaluate_model_fit
 
-USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) CosmicVLLM/4.0.1"
+USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) CosmicVLLM/4.0.3"
 
 _REMOTE_FEATURED_CACHE: dict[str, Any] = {"ts": 0.0, "items": None}
 _REMOTE_FEATURED_TTL_S = 300.0
@@ -462,7 +462,7 @@ def get_featured_models(hw: dict[str, Any]) -> list[dict[str, Any]]:
             "size_bytes": 16_564_259_744,
             "is_moe": False,
             "benchmark_note": "通用编程与复杂逻辑推理主力稠密模型",
-            "recommended_engine": "Cosmic 通用引擎",
+            "recommended_engine": "均衡档（超快与压缩）",
             "tags": ["27B Dense", "GGUF", "ModelScope"],
         },
         {
@@ -477,7 +477,7 @@ def get_featured_models(hw: dict[str, Any]) -> list[dict[str, Any]]:
             "size_bytes": 404_000_000_000,
             "is_moe": True,
             "benchmark_note": "旗舰级满血开源推理模型 · 支持大内存跨层压缩部署",
-            "recommended_engine": "压缩宇宙模式",
+            "recommended_engine": "巨模档（超级压缩）",
             "tags": ["671B MoE", "GGUF", "深度思考"],
         },
         {
@@ -492,7 +492,7 @@ def get_featured_models(hw: dict[str, Any]) -> list[dict[str, Any]]:
             "size_bytes": 5_027_784_704,
             "is_moe": False,
             "benchmark_note": "入门级极速本地推理主力 · 单卡 8G 以上显存或 16G Mac 即可满速运行",
-            "recommended_engine": "Cosmic 通用引擎",
+            "recommended_engine": "极速档（超快）",
             "tags": ["8B Dense", "GGUF", "极速入门"],
         },
         {
@@ -507,7 +507,7 @@ def get_featured_models(hw: dict[str, Any]) -> list[dict[str, Any]]:
             "size_bytes": 141_733_920_768,
             "is_moe": True,
             "benchmark_note": "旗舰级超长上下文稀疏模型 · 适合多卡或大内存异构部署",
-            "recommended_engine": "Cosmic 超级压缩模式",
+            "recommended_engine": "巨模档（超级压缩）",
             "tags": ["235B MoE", "GGUF", "超长上下文"],
         },
     ]

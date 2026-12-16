@@ -5,7 +5,7 @@ import { chmodSync, closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, o
 import { createServer } from "node:net";
 import { delimiter, dirname, join, resolve } from "node:path";
 
-const APP_VERSION = "4.0.1";
+const APP_VERSION = "4.0.3";
 const IS_DEV = !app.isPackaged;
 const DEFAULT_GATEWAY_PORT = Number(process.env.COSMICVLLM_PORT || "1234");
 const START_HIDDEN = process.argv.includes("--hidden") || (process.platform === "darwin" && app.isPackaged && app.getLoginItemSettings().wasOpenedAtLogin);

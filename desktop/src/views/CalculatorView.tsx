@@ -526,18 +526,19 @@ export const CalculatorView: React.FC<Props> = ({ hardware, edition, onRefreshDo
             <div className="seg-pills" style={{ width: "100%", flexWrap: "wrap" }}>
               {(isAppleSelected
                 ? ([
-                    { id: "auto", label: "自动推荐" },
-                    { id: "cosmic_turbo", label: "Cosmic 苹果极速 (生态最佳)" },
-                    { id: "standard", label: "Cosmic 通用兼容 (GGUF)" },
+                    { id: "auto", label: "智能推荐" },
+                    { id: "cosmic_turbo", label: "超极速模式" },
+                    { id: "cosmic_compress", label: "适中模式" },
+                    { id: "cosmic_universe", label: "超级压缩模式" },
+                    { id: "standard", label: "llama.cpp 官方推理" },
                   ] as const)
                 : ([
-                    { id: "auto", label: "自动推荐" },
-                    { id: "cosmic_turbo", label: "Cosmic 极速狂飙" },
-                    { id: "cosmic_compress", label: "Cosmic 超级压缩 (KV省半)" },
-                    { id: "cosmic_hyper", label: "单卡极限专核 (V100/5090)" },
-                    { id: "cosmic_universe", label: "压缩宇宙 (Linux大MoE)" },
-                    { id: "standard", label: "Cosmic 通用引擎" },
-                    { id: "vllm", label: "Cosmic 高并发引擎" },
+                    { id: "auto", label: "智能推荐" },
+                    { id: "cosmic_turbo", label: "超极速模式" },
+                    { id: "cosmic_compress", label: "适中模式" },
+                    { id: "cosmic_universe", label: "超级压缩模式" },
+                    { id: "standard", label: "llama.cpp 官方推理" },
+                    { id: "vllm", label: "vLLM 官方推理" },
                   ] as const)
               ).map((m) => (
                 <button

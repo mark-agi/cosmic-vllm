@@ -365,14 +365,28 @@ class DownloadManager:
                         task.eta_seconds = round(eta, 1) if eta is not None else None
                         task.updated_at = now
 
+                def _safe_replace(src: str, dst: str) -> None:
+                    last_exc: Exception | None = None
+                    for i in range(6):
+                        try:
+                            os.replace(src, dst)
+                            return
+                        except PermissionError as exc:
+                            last_exc = exc
+                            time.sleep(0.35 * (i + 1))
+                    if last_exc is not None:
+                        raise last_exc
+
+                fallback_single_stream = threading.Event()
+
                 def fetch_chunk(idx: int) -> None:
-                    if cancel_ev.is_set():
+                    if cancel_ev.is_set() or fallback_single_stream.is_set():
                         return
                     s = idx * CHUNK_SIZE
                     e = min(total - 1, s + CHUNK_SIZE - 1)
                     elen = e - s + 1
                     for attempt in range(6):
-                        if cancel_ev.is_set():
+                        if cancel_ev.is_set() or fallback_single_stream.is_set():
                             return
                         parts: list[bytes] = []
                         chunk_got = 0
@@ -382,8 +396,13 @@ class DownloadManager:
                                 headers={"User-Agent": USER_AGENT, "Range": f"bytes={s}-{e}"},
                             )
                             with open_url_resilient(req, timeout=25) as resp:
+                                status_code = getattr(resp, "status", None) or resp.getcode()
+                                # If upstream CDN ignored Range and returned full HTTP 200, abort chunked mode cleanly!
+                                if status_code == 200 and total > CHUNK_SIZE:
+                                    fallback_single_stream.set()
+                                    return
                                 while True:
-                                    if cancel_ev.is_set():
+                                    if cancel_ev.is_set() or fallback_single_stream.is_set():
                                         return
                                     piece = resp.read(READ_SLICE)
                                     if not piece:
@@ -398,10 +417,11 @@ class DownloadManager:
                             buf = b"".join(parts)
                             if len(buf) != elen:
                                 raise IOError(f"short read {len(buf)} != {elen}")
-                            with open(part_path, "r+b") as f:
-                                f.seek(s)
-                                f.write(buf)
+                            # Serialize writes inside wlock to prevent Windows [WinError 32] file-sharing lock errors
                             with wlock:
+                                with open(part_path, "r+b") as f:
+                                    f.seek(s)
+                                    f.write(buf)
                                 inflight_by_chunk.pop(idx, None)
                                 done.add(idx)
                                 completed_bytes[0] = min(total, completed_bytes[0] + elen)
@@ -426,9 +446,37 @@ class DownloadManager:
 
                 if cancel_ev.is_set():
                     return
-                os.replace(part_path, task.dest_path)
+                if fallback_single_stream.is_set():
+                    # Server ignored Range: download cleanly via single resumable stream without OOM
+                    req_s = urllib.request.Request(task.url, headers={"User-Agent": USER_AGENT})
+                    got_s = 0
+                    t0_s = time.time()
+                    last_ui_s = 0.0
+                    with open_url_resilient(req_s, timeout=30) as resp, open(part_path, "wb") as f:
+                        while True:
+                            if cancel_ev.is_set():
+                                return
+                            piece = resp.read(READ_SLICE)
+                            if not piece:
+                                break
+                            f.write(piece)
+                            got_s += len(piece)
+                            now_s = time.time()
+                            if now_s - last_ui_s >= 0.25 or got_s == total:
+                                last_ui_s = now_s
+                                spd_s = got_s / max(now_s - t0_s, 0.1)
+                                with self._lock:
+                                    task.downloaded_bytes = got_s
+                                    task.total_bytes = max(total, got_s)
+                                    task.speed_bps = spd_s
+                                    task.eta_seconds = round((task.total_bytes - got_s) / spd_s, 1) if spd_s > 0 else None
+                                    task.updated_at = now_s
+                _safe_replace(part_path, task.dest_path)
                 if os.path.exists(state_path):
-                    os.remove(state_path)
+                    try:
+                        os.remove(state_path)
+                    except OSError:
+                        pass
 
             if task.expected_sha256:
                 with self._lock:

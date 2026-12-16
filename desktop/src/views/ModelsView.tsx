@@ -2,7 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import gsap from "gsap";
 import { useGSAP } from "@gsap/react";
 import { api, formatEngineLabel } from "../lib/api";
-import type { AppEdition, HardwareSnapshot, LocalModel, MediaModelItem, MediaStudioStatus, RuntimeStatus } from "../types";
+import type { AppEdition, HardwareSnapshot, LocalModel, MachineScanResult, MediaModelItem, MediaStudioStatus, RuntimeStatus } from "../types";
 import {
   IconArrowUpRight,
   IconAvatar,
@@ -14,6 +14,7 @@ import {
   IconMic,
   IconModels,
   IconPlay,
+  IconPlus,
   IconRefresh,
   IconSearch,
   IconStop,
@@ -61,6 +62,43 @@ export const ModelsView: React.FC<Props> = ({
   const [error, setError] = useState("");
   const [mediaSt, setMediaSt] = useState<MediaStudioStatus | null>(null);
   const [mediaBusyId, setMediaBusyId] = useState<string | null>(null);
+  const [machineScanning, setMachineScanning] = useState(false);
+  const [scanResult, setScanResult] = useState<MachineScanResult | null>(null);
+  const [showAddPath, setShowAddPath] = useState(false);
+  const [customPath, setCustomPath] = useState("");
+  const [addingPath, setAddingPath] = useState(false);
+
+  const handleMachineScan = async () => {
+    setMachineScanning(true);
+    setError("");
+    try {
+      const res = await api.scanMachineModels();
+      setScanResult(res);
+      onRefresh();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setMachineScanning(false);
+    }
+  };
+
+  const handleAddPath = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = customPath.trim();
+    if (!trimmed) return;
+    setAddingPath(true);
+    setError("");
+    try {
+      await api.addLibraryPath(trimmed);
+      setCustomPath("");
+      setShowAddPath(false);
+      onRefresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setAddingPath(false);
+    }
+  };
 
   useEffect(() => {
     api.mediaStatus(edition).then(setMediaSt).catch(() => {});
@@ -169,12 +207,67 @@ export const ModelsView: React.FC<Props> = ({
                 : `显存 ${hardware.total_vram_gib.toFixed(0)}G · 内存 ${hardware.ram.total_gib.toFixed(0)}G`}
             </span>
           )}
+          <button type="button" className="btn btn-primary" disabled={machineScanning} onClick={handleMachineScan}>
+            <IconSearch size={14} />
+            {machineScanning ? "全机扫描中…" : "全机扫描"}
+          </button>
+          <button type="button" className="btn" onClick={() => setShowAddPath((v) => !v)}>
+            <IconPlus size={14} />
+            添加目录
+          </button>
           <button type="button" className="btn" onClick={refreshAll}>
             <IconRefresh size={15} />
-            重新扫描
+            刷新
           </button>
         </div>
       </div>
+
+      {scanResult && (
+        <div
+          className="glass-card"
+          style={{
+            padding: "10px 14px",
+            display: "flex",
+            justifyContent: "space-between",
+            alignItems: "center",
+            gap: 10,
+            flexWrap: "wrap",
+            borderColor: "rgba(52, 211, 153, 0.32)",
+            background: "var(--ok-soft)",
+          }}
+        >
+          <span style={{ fontSize: 12.5, color: "var(--ok)", fontWeight: 600 }}>
+            {scanResult.message}（已持久化索引，重启不丢失）
+          </span>
+          <span style={{ fontSize: 11.5, fontFamily: "var(--font-mono)", color: "var(--ink-secondary)" }}>
+            扫描 {scanResult.scanned_dirs} 目录 · {scanResult.elapsed_ms} ms
+          </span>
+        </div>
+      )}
+
+      {showAddPath && (
+        <form
+          onSubmit={handleAddPath}
+          className="glass-card"
+          style={{ padding: "12px 14px", display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}
+        >
+          <input
+            type="text"
+            className="input"
+            style={{ flex: "1 1 280px", fontFamily: "var(--font-mono)", fontSize: 12.5 }}
+            placeholder="输入本地模型目录或 .gguf 文件绝对路径（例如 D:\Models 或 /data/models）"
+            value={customPath}
+            onChange={(e) => setCustomPath(e.target.value)}
+            autoFocus
+          />
+          <button type="submit" className="btn btn-primary btn-sm" disabled={addingPath || !customPath.trim()}>
+            {addingPath ? "保存中…" : "加入并持久化"}
+          </button>
+          <button type="button" className="btn btn-sm" onClick={() => setShowAddPath(false)}>
+            取消
+          </button>
+        </form>
+      )}
 
       {/* Modality Filter Pills */}
       <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 10 }}>
@@ -278,11 +371,19 @@ export const ModelsView: React.FC<Props> = ({
               ? "从模型广场下载的大语言模型与多模态模型会自动入库到这里。"
               : "尝试清空搜索关键词或切换到「全部」查看已下载模型。"}
           </p>
-          {!hasAnyLocal && onNavigateDiscover ? (
-            <button type="button" className="btn btn-primary" style={{ marginTop: 4 }} onClick={onNavigateDiscover}>
-              <IconDiscover size={14} />
-              前往模型广场
-            </button>
+          {!hasAnyLocal ? (
+            <div style={{ display: "flex", gap: 8, marginTop: 4, flexWrap: "wrap", justifyContent: "center" }}>
+              <button type="button" className="btn btn-primary" disabled={machineScanning} onClick={handleMachineScan}>
+                <IconSearch size={14} />
+                {machineScanning ? "正在扫描全机…" : "全机扫描本地模型"}
+              </button>
+              {onNavigateDiscover && (
+                <button type="button" className="btn" onClick={onNavigateDiscover}>
+                  <IconDiscover size={14} />
+                  前往模型广场
+                </button>
+              )}
+            </div>
           ) : hasAnyLocal ? (
             <button
               type="button"

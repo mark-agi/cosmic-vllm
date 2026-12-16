@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .gpu_ids import EITHER_MODULE, OPEN_ONLY, PROPRIETARY_ONLY
+from .hardware import check_v100_driver_compatibility
 
 _OPEN_SUPPORTED = OPEN_ONLY | EITHER_MODULE
 _KNOWN = PROPRIETARY_ONLY | _OPEN_SUPPORTED
@@ -52,7 +53,10 @@ def driver_ready(hw: dict, edition: str) -> bool:
         return False
     branch = _branch(hw)
     if edition != "linux":
-        return branch >= 570
+        # Windows: CUDA 12 drivers start at R525; Volta (V100 sm_70) requires <= R580
+        if hw.get("has_volta_gpu"):
+            return 525 <= branch <= 580
+        return branch >= 525
     ids = {_device(c) for c in cards}
     flavor = hw.get("nvidia_kernel_flavor")
     if ids & PROPRIETARY_ONLY and (branch > 580 or flavor == "open" or ids & OPEN_ONLY):
@@ -149,8 +153,12 @@ def plan_driver(hw: dict[str, Any], edition: str) -> dict[str, Any]:
     names = "、".join(str(c.get("name") or _device(c)) for c in cards)
     version = hw.get("driver_version")
     prefix = f"{names}。{len(cards)} 张显卡，{len(active)} 张驱动可见。" if cards else ""
-    report = dict(ok=False, status="blocked", driver_installed=bool(version and active),
-                  driver_version=version, cuda_version=hw.get("cuda_version"), gpus=cards,
+    v100_compat = check_v100_driver_compatibility(hw, edition)
+    report = dict(ok=False, status="blocked", driver_installed=bool(version and (active or hw.get("driver_installed"))),
+                  driver_version=version, cuda_version=hw.get("cuda_version"),
+                  driver_mode=hw.get("driver_mode") or hw.get("nvidia_kernel_flavor"),
+                  v100_compat=v100_compat,
+                  gpus=cards,
                   recommended_package="", recommended_version="", available_packages=[],
                   can_install=False, plan_id="", changes=[], upgrade_suggested=True)
 
@@ -165,9 +173,16 @@ def plan_driver(hw: dict[str, Any], edition: str) -> dict[str, Any]:
     if edition == "linux" and ids & PROPRIETARY_ONLY and ids & OPEN_ONLY:
         return finish("blocked", "这组显卡分别需要专有和开放内核模块，没有共同的 Linux 驱动。请分机部署。")
     if driver_ready(hw, edition):
-        return finish("ready", f"保留当前驱动 {version}。", ok=True, upgrade_suggested=False)
+        ok_msg = f"NVIDIA 显卡驱动 {version} 已就绪。"
+        if v100_compat.get("has_volta") and v100_compat.get("compatible"):
+            ok_msg += " V100 (Volta sm_70) 兼容检查通过。"
+        return finish("ready", ok_msg, ok=True, upgrade_suggested=False)
     if edition != "linux":
-        return finish("manual", "请在 NVIDIA 官方驱动页核对全部型号及 Windows 版本。")
+        if v100_compat.get("has_volta") and v100_compat.get("warning"):
+            return finish("manual", v100_compat["warning"], recommended_package=v100_compat.get("recommended_series", ""))
+        if version and not hw.get("unavailable_gpus"):
+            return finish("manual", f"当前 Windows 驱动 {version} 偏旧，建议升级至 R550 / R566 / R572+ 官方驱动。")
+        return finish("manual", "检测到未就绪显卡，请下载安装匹配的 Windows NVIDIA 官方驱动（R550 / R566 / R572+）。")
     if ids - _KNOWN:
         return finish("blocked", "存在未核验的 PCI 设备型号，无法确认共同驱动。")
     if hw.get("unavailable_gpus") and len(cards) < len(active) + len(hw["unavailable_gpus"]):
@@ -180,7 +195,7 @@ def plan_driver(hw: dict[str, Any], edition: str) -> dict[str, Any]:
         catalog = ""
     if not catalog:
         hint = "nvidia-driver-580" if ids & PROPRIETARY_ONLY else ""
-        return finish("review", "未取得发行版驱动清单，仅供手动核对。", recommended_package=hint)
+        return finish("review", "本地软件源未返回驱动包列表，建议执行 apt update 后重试。", recommended_package=hint)
     options = compatible(hw, catalog)
     report["available_packages"] = [c.package for c in options]
     if not options:
@@ -196,7 +211,7 @@ def plan_driver(hw: dict[str, Any], edition: str) -> dict[str, Any]:
         if not actions:
             if hw.get("nvidia_kernel_flavor") == ("proprietary" if candidate.is_open else "open"):
                 return finish("reboot", "目标包已安装，当前模块尚未切换。保存工作后重启并复检。")
-            return finish("review", "匹配的驱动已安装。请检查模块加载、设备绑定和系统日志。")
+            return finish("review", "匹配的驱动包已安装但内核模块未激活，请检查 dkms / nvidia 内核模块状态。")
         return finish("available", "已核对全部设备并预演安装，切换后需重启复检。",
                       can_install=True, changes=changes, plan_id=_fingerprint(hw, candidate.spec, actions))
     return finish("blocked", "无法安全预演驱动切换，请检查软件源、依赖和待处理的系统更新。")

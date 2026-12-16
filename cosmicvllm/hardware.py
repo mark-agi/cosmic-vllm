@@ -87,6 +87,10 @@ _CACHE: dict[str, Any] = {"ts": 0.0, "data": None}
 _LAST_GPU_CACHE: dict[str, Any] = {"ts": 0.0, "gpus": [], "cuda_ver": None}
 _APPLE_STATIC_CACHE: dict[str, Any] | None = None
 _CPU_MODEL_CACHE: str | None = None
+_CPU_SAMPLE_LOCK = threading.Lock()
+_LAST_CPU_TIMES: tuple[int, int] | None = None
+_LAST_CPU_PCT: float = 0.0
+_CUDA_ENV_CACHE: dict[str, Any] = {"ts": 0.0, "key": "", "data": None}
 _NVSMI_LOCK = threading.Lock()
 _NVSMI_COOLDOWN_UNTIL: float = 0.0
 _NVSMI_DEGRADED: bool = False
@@ -577,6 +581,492 @@ def _kernel_flavor() -> str | None:
     return None
 
 
+def _linux_proc_driver_version() -> str | None:
+    if platform.system() != "Linux":
+        return None
+    try:
+        with open("/proc/driver/nvidia/version", encoding="utf-8", errors="ignore") as fh:
+            txt = fh.read()
+        m = re.search(r"Kernel Module\s+(\d+\.\d+(?:\.\d+)?)", txt)
+        return m.group(1) if m else None
+    except OSError:
+        return None
+
+
+def _windows_registry_nvidia_driver() -> dict[str, Any]:
+    """Detect installed NVIDIA driver on Windows via Registry / NVML DLL even if nvidia-smi is off PATH."""
+    if os.name != "nt":
+        return {"installed": False, "version": None, "mode": None, "nvml_present": False}
+    nvml_present = any(
+        os.path.isfile(p)
+        for p in (
+            r"C:\Windows\System32\nvml.dll",
+            r"C:\Program Files\NVIDIA Corporation\NVSMI\nvml.dll",
+        )
+    )
+    ver: str | None = None
+    mode: str | None = None
+    try:
+        import winreg  # type: ignore
+
+        class_key = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, class_key) as root:
+            idx = 0
+            while True:
+                try:
+                    sub_name = winreg.EnumKey(root, idx)
+                    idx += 1
+                except OSError:
+                    break
+                if not sub_name.isdigit():
+                    continue
+                try:
+                    with winreg.OpenKey(root, sub_name) as sub:
+                        desc = ""
+                        try:
+                            desc = str(winreg.QueryValueEx(sub, "DriverDesc")[0] or "")
+                        except OSError:
+                            pass
+                        if "nvidia" not in desc.lower():
+                            continue
+                        raw_ver = str(winreg.QueryValueEx(sub, "DriverVersion")[0] or "").strip()
+                        # Windows DriverVersion e.g. "32.0.15.6636" -> last 5 digits "566.36"
+                        digits = re.sub(r"[^0-9]", "", raw_ver)
+                        if len(digits) >= 5:
+                            tail = digits[-5:]
+                            ver = f"{tail[:3]}.{tail[3:]}"
+                        elif raw_ver:
+                            ver = raw_ver
+                        try:
+                            tcc = int(winreg.QueryValueEx(sub, "AdapterType")[0])
+                            mode = "TCC" if tcc == 2 else "WDDM"
+                        except OSError:
+                            mode = "WDDM"
+                        break
+                except OSError:
+                    continue
+    except Exception:
+        pass
+    return {
+        "installed": bool(ver or nvml_present),
+        "version": ver,
+        "mode": mode or ("WDDM" if (ver or nvml_present) else None),
+        "nvml_present": nvml_present,
+    }
+
+
+def query_cpu_percent() -> float:
+    """Fast, non-blocking live CPU utilization percentage (0.0 - 100.0)."""
+    global _LAST_CPU_TIMES, _LAST_CPU_PCT
+    with _CPU_SAMPLE_LOCK:
+        try:
+            sys_low = platform.system().lower()
+            if os.name == "nt":
+                class FILETIME(ctypes.Structure):
+                    _fields_ = [("dwLowDateTime", ctypes.c_ulong), ("dwHighDateTime", ctypes.c_ulong)]
+
+                idle_ft, kernel_ft, user_ft = FILETIME(), FILETIME(), FILETIME()
+                if ctypes.windll.kernel32.GetSystemTimes(ctypes.byref(idle_ft), ctypes.byref(kernel_ft), ctypes.byref(user_ft)):  # type: ignore[attr-defined]
+                    idle = (idle_ft.dwHighDateTime << 32) | idle_ft.dwLowDateTime
+                    kernel = (kernel_ft.dwHighDateTime << 32) | kernel_ft.dwLowDateTime
+                    user = (user_ft.dwHighDateTime << 32) | user_ft.dwLowDateTime
+                    total = kernel + user
+                    prev = _LAST_CPU_TIMES
+                    _LAST_CPU_TIMES = (idle, total)
+                    if prev is not None:
+                        d_tot = total - prev[1]
+                        d_idle = idle - prev[0]
+                        if d_tot > 0:
+                            _LAST_CPU_PCT = round(max(0.0, min(100.0, 100.0 * (d_tot - d_idle) / d_tot)), 1)
+                    return _LAST_CPU_PCT
+            elif sys_low == "linux" and os.path.isfile("/proc/stat"):
+                with open("/proc/stat", "r", encoding="utf-8", errors="ignore") as fh:
+                    first = fh.readline().split()
+                if len(first) >= 5 and first[0] == "cpu":
+                    vals = [int(x) for x in first[1:9] if x.isdigit()]
+                    idle = vals[3] + (vals[4] if len(vals) > 4 else 0)
+                    total = sum(vals)
+                    prev = _LAST_CPU_TIMES
+                    _LAST_CPU_TIMES = (idle, total)
+                    if prev is not None:
+                        d_tot = total - prev[1]
+                        d_idle = idle - prev[0]
+                        if d_tot > 0:
+                            _LAST_CPU_PCT = round(max(0.0, min(100.0, 100.0 * (d_tot - d_idle) / d_tot)), 1)
+                    return _LAST_CPU_PCT
+            elif sys_low == "darwin":
+                res = subprocess.run(["ps", "-A", "-o", "%cpu"], capture_output=True, text=True, timeout=1.5)
+                if res.returncode == 0:
+                    tot_cpu = 0.0
+                    for ln in res.stdout.splitlines()[1:]:
+                        v = _safe_float(ln, -1.0)
+                        if v >= 0.0:
+                            tot_cpu += v
+                    cores = max(1, int(os.cpu_count() or 1))
+                    _LAST_CPU_PCT = round(max(0.0, min(100.0, tot_cpu / cores)), 1)
+                    return _LAST_CPU_PCT
+        except Exception:
+            pass
+        return _LAST_CPU_PCT
+
+
+def check_v100_driver_compatibility(hw: dict[str, Any], edition: str | None = None) -> dict[str, Any]:
+    """Dedicated Tesla V100 (sm_70 Volta) Windows & Linux driver compatibility evaluator."""
+    ed = (edition or platform.system()).lower()
+    if ed in ("darwin", "mac", "osx"):
+        ed = "macos"
+    elif ed != "linux":
+        ed = "windows"
+
+    has_volta = bool(hw.get("has_volta_gpu")) or any(
+        g.get("volta_revive_supported") or detect_volta_gpu(str(g.get("name") or ""), str(g.get("device_hex") or ""))
+        for g in (hw.get("bare_gpus") or hw.get("gpus") or [])
+    )
+    drv_ver = str(hw.get("driver_version") or "").strip()
+    drv_num = parse_driver_num(drv_ver)
+    branch = int(drv_num) if drv_num > 0 else 0
+    flavor = hw.get("nvidia_kernel_flavor")
+
+    if not has_volta:
+        return {
+            "has_volta": False,
+            "compatible": True,
+            "status": "not_applicable",
+            "recommended_series": "",
+            "warning": "",
+            "optimizations": [],
+        }
+
+    optimizations = [
+        "强制 --dtype float16（禁用 Volta sm_70 不支持的 BF16）",
+        "自动切换 Volta 兼容注意力（禁用 FA2 / Marlin sm_80+ 算子）",
+        "支持 --enforce-eager 稳定模式与 2GB PTX JIT 缓存",
+    ]
+    if ed == "windows":
+        recommended = "NVIDIA R550 / R566 / R572 / R580 Data Center 或 Studio 驱动（CUDA 12.x）"
+        if branch <= 0:
+            return {
+                "has_volta": True,
+                "compatible": False,
+                "status": "missing_driver",
+                "recommended_series": recommended,
+                "warning": "检测到 Tesla V100，尚未安装 Windows NVIDIA 驱动。建议安装 R550 / R566 / R572 系列。",
+                "optimizations": optimizations,
+            }
+        if branch < 525:
+            return {
+                "has_volta": True,
+                "compatible": False,
+                "status": "too_old",
+                "recommended_series": recommended,
+                "warning": f"Windows V100 当前驱动 {drv_ver} 过旧（不支持 CUDA 12），请升级至 {recommended}。",
+                "optimizations": optimizations,
+            }
+        if branch > 580:
+            return {
+                "has_volta": True,
+                "compatible": False,
+                "status": "too_new_volta_dropped",
+                "recommended_series": recommended,
+                "warning": f"Windows V100 当前驱动 {drv_ver} (R{branch}) 可能已移除 Volta sm_70 支持，建议回退至 {recommended}。",
+                "optimizations": optimizations,
+            }
+        return {
+            "has_volta": True,
+            "compatible": True,
+            "status": "ok",
+            "recommended_series": recommended,
+            "warning": "",
+            "optimizations": optimizations,
+        }
+
+    # Linux V100
+    recommended = "nvidia-driver-580（专有内核模块，不可使用 -open 版）"
+    if branch <= 0:
+        return {
+            "has_volta": True,
+            "compatible": False,
+            "status": "missing_driver",
+            "recommended_series": recommended,
+            "warning": f"检测到 Tesla V100，请安装 {recommended}。",
+            "optimizations": optimizations,
+        }
+    if flavor == "open":
+        return {
+            "has_volta": True,
+            "compatible": False,
+            "status": "open_kernel_incompatible",
+            "recommended_series": recommended,
+            "warning": "Tesla V100 (Volta) 不支持 NVIDIA 开放内核模块，请切换为专有内核驱动 nvidia-driver-580。",
+            "optimizations": optimizations,
+        }
+    if branch > 580:
+        return {
+            "has_volta": True,
+            "compatible": False,
+            "status": "too_new_volta_dropped",
+            "recommended_series": recommended,
+            "warning": f"Linux 驱动 {drv_ver} 超过 R580，Volta 架构可能掉卡，建议锁定 {recommended}。",
+            "optimizations": optimizations,
+        }
+    if branch < 535:
+        return {
+            "has_volta": True,
+            "compatible": False,
+            "status": "too_old",
+            "recommended_series": recommended,
+            "warning": f"Linux 驱动 {drv_ver} 偏旧，建议升级至 {recommended}。",
+            "optimizations": optimizations,
+        }
+    return {
+        "has_volta": True,
+        "compatible": True,
+        "status": "ok",
+        "recommended_series": recommended,
+        "warning": "" if branch == 580 else f"当前专有驱动 {drv_ver} 可用（推荐 R580 专有版以获得最佳兼容）。",
+        "optimizations": optimizations,
+    }
+
+
+def _find_bundled_cudart_paths(cfg: Any = None) -> list[dict[str, str]]:
+    """Locate bundled CUDA runtime shared libraries inside CosmicVLLM managed runtimes or PyTorch."""
+    found: list[dict[str, str]] = []
+    seen: set[str] = set()
+    search_roots: list[tuple[str, Path]] = []
+    try:
+        from .config import default_data_dir, default_runtimes_dir
+        rt_root = default_runtimes_dir()
+        search_roots.append(("managed_standard", rt_root / "standard"))
+        search_roots.append(("managed_vllm", rt_root / "vllm"))
+        search_roots.append(("managed_turbo", rt_root / "turbo"))
+        search_roots.append(("managed_cuda", rt_root / "cuda"))
+        alt_rt = default_data_dir() / "runtimes"
+        if alt_rt != rt_root:
+            search_roots.append(("data_standard", alt_rt / "standard"))
+    except Exception:
+        pass
+    if cfg is not None:
+        try:
+            bins = cfg.resolved_binaries()
+            for key in ("llamacpp", "vllm_python", "freetoken"):
+                p = bins.get(key)
+                if p and os.path.isfile(p):
+                    pp = Path(p).resolve().parent
+                    search_roots.append((key, pp))
+                    if key in ("vllm_python", "freetoken"):
+                        search_roots.append((f"{key}_venv", pp.parent))
+        except Exception:
+            pass
+
+    for source, root in search_roots:
+        if not root.is_dir():
+            continue
+        patterns = ("cudart64_*.dll", "cublas64_*.dll") if os.name == "nt" else ("libcudart.so*", "libcublas.so*")
+        # Check direct files + nvidia/cuda_runtime/lib inside venvs (bounded, no deep walk)
+        candidate_dirs = [root, root / "lib", root / "bin"]
+        for pat_dir in ("Lib/site-packages/nvidia/cuda_runtime/bin", "Lib/site-packages/nvidia/cuda_runtime/lib",
+                        "lib/python*/site-packages/nvidia/cuda_runtime/lib",
+                        "Lib/site-packages/torch/lib", "lib/python*/site-packages/torch/lib"):
+            if "*" in pat_dir:
+                for hit in root.glob(pat_dir):
+                    if hit.is_dir():
+                        candidate_dirs.append(hit)
+            else:
+                d = root / pat_dir
+                if d.is_dir():
+                    candidate_dirs.append(d)
+        for cdir in candidate_dirs:
+            if not cdir.is_dir():
+                continue
+            for pat in patterns:
+                for lib in cdir.glob(pat):
+                    if lib.is_file():
+                        s = str(lib)
+                        if s not in seen:
+                            seen.add(s)
+                            ver = ""
+                            m = re.search(r"cudart64_(\d+)", lib.name, re.I)
+                            if m:
+                                vraw = m.group(1)
+                                ver = f"{vraw[:-1]}.{vraw[-1]}" if len(vraw) >= 3 else vraw
+                            else:
+                                m2 = re.search(r"libcudart\.so\.(\d+(?:\.\d+)?)", lib.name)
+                                if m2:
+                                    ver = m2.group(1)
+                            found.append({"source": source, "path": s, "name": lib.name, "version": ver})
+                            break
+    return found
+
+
+def detect_cuda_environment(
+    cfg: Any = None,
+    hw: dict[str, Any] | None = None,
+    edition: str | None = None,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Independently probe CUDA Toolkit (nvcc / CUDA_PATH), bundled cudart runtime, and driver max CUDA."""
+    ed = (edition or platform.system()).lower()
+    if ed in ("darwin", "mac", "osx"):
+        ed = "macos"
+    elif ed != "linux":
+        ed = "windows"
+
+    if ed == "macos" or (hw and hw.get("is_apple_silicon")):
+        return {
+            "id": "cuda_toolkit",
+            "applicable": False,
+            "ready": True,
+            "runtime_ready": True,
+            "toolkit_installed": False,
+            "nvcc_path": None,
+            "nvcc_version": None,
+            "cuda_path": None,
+            "driver_max_cuda": hw.get("cuda_version") if hw else "Metal",
+            "bundled_cudart": [],
+            "available_installations": [],
+            "active_version": "Metal",
+            "status": "ok",
+            "status_label": "Apple Metal 原生就绪",
+            "message": "macOS 使用 Apple Metal 统一内存加速，无需 CUDA。",
+            "warnings": [],
+        }
+
+    pref_path = str(getattr(cfg, "preferred_cuda_path", "") or "").strip() if cfg else ""
+    pref_ver = str(getattr(cfg, "preferred_cuda_version", "") or "").strip() if cfg else ""
+    drv_cuda = str((hw or {}).get("cuda_version") or "").strip() or None
+    cache_key = f"{ed}|{pref_path}|{pref_ver}|{drv_cuda}"
+    now = time.time()
+    if not force and _CUDA_ENV_CACHE["data"] is not None and _CUDA_ENV_CACHE["key"] == cache_key and (now - _CUDA_ENV_CACHE["ts"]) < 15.0:
+        return dict(_CUDA_ENV_CACHE["data"])
+
+    # 1. Discover installed CUDA Toolkit directories
+    installations: list[dict[str, str]] = []
+    seen_roots: set[str] = set()
+    cand_roots: list[Path] = []
+    if pref_path:
+        cand_roots.append(Path(pref_path))
+    for env_k in ("CUDA_HOME", "CUDA_PATH"):
+        v = (os.environ.get(env_k) or "").strip()
+        if v:
+            cand_roots.append(Path(v))
+    if os.name == "nt":
+        tk_base = Path(r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA")
+        if tk_base.is_dir():
+            for child in sorted(tk_base.iterdir(), reverse=True):
+                if child.is_dir():
+                    cand_roots.append(child)
+    else:
+        for base in (Path("/usr/local"), Path("/opt")):
+            if base.is_dir():
+                for child in sorted(base.glob("cuda*"), reverse=True):
+                    if child.is_dir():
+                        cand_roots.append(child)
+
+    nvcc_name = "nvcc.exe" if os.name == "nt" else "nvcc"
+    nvcc_path: str | None = None
+    cuda_path: str | None = None
+    for root in cand_roots:
+        try:
+            real = str(root.resolve())
+        except OSError:
+            real = str(root)
+        if real in seen_roots or not root.is_dir():
+            continue
+        nv = root / "bin" / nvcc_name
+        if nv.is_file():
+            seen_roots.add(real)
+            m_ver = re.search(r"(\d+\.\d+)", root.name)
+            installations.append({
+                "path": str(root),
+                "nvcc": str(nv),
+                "version": m_ver.group(1) if m_ver else "",
+            })
+            if not nvcc_path:
+                nvcc_path = str(nv)
+                cuda_path = str(root)
+
+    if not nvcc_path:
+        which_nv = shutil.which("nvcc")
+        if which_nv and os.path.isfile(which_nv):
+            nvcc_path = which_nv
+            cuda_path = str(Path(which_nv).resolve().parent.parent)
+            if cuda_path not in seen_roots:
+                installations.append({"path": cuda_path, "nvcc": nvcc_path, "version": ""})
+
+    nvcc_ver: str | None = None
+    if nvcc_path:
+        try:
+            res = subprocess.run(
+                [nvcc_path, "--version"],
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=4,
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+            )
+            txt = (res.stdout or "") + "\n" + (res.stderr or "")
+            m = re.search(r"release\s+(\d+\.\d+(?:\.\d+)?)", txt, re.I)
+            if m:
+                nvcc_ver = m.group(1)
+                if installations and not installations[0]["version"]:
+                    installations[0]["version"] = nvcc_ver
+        except Exception:
+            pass
+
+    # 2. Detect bundled cudart / runtime libraries
+    bundled = _find_bundled_cudart_paths(cfg)
+    bundled_ver = next((b["version"] for b in bundled if b.get("version")), None)
+    toolkit_installed = bool(nvcc_path)
+    runtime_ready = bool(bundled or toolkit_installed or drv_cuda)
+
+    warnings: list[str] = []
+    if nvcc_ver and drv_cuda:
+        if parse_driver_num(nvcc_ver) > parse_driver_num(drv_cuda) + 0.05:
+            warnings.append(f"CUDA Toolkit ({nvcc_ver}) 高于当前驱动支持上限 (CUDA {drv_cuda})，建议切换低版本 CUDA 或升级驱动。")
+
+    active_ver = nvcc_ver or bundled_ver or drv_cuda
+    has_gpu = bool((hw or {}).get("gpus") or (hw or {}).get("bare_gpus"))
+    if toolkit_installed:
+        status = "warn" if warnings else "ok"
+        label = f"Toolkit {nvcc_ver or '已装'} · 就绪"
+        msg = f"CUDA Toolkit {nvcc_ver or ''} ({cuda_path or nvcc_path}) · 驱动最高支持 CUDA {drv_cuda or '未知'}"
+    elif bundled:
+        status = "ok"
+        label = f"内置运行库 CUDA {bundled_ver or drv_cuda or '12'} · 就绪"
+        msg = f"已检测到内置 CUDA 运行库（推理免装完整 Toolkit）；驱动最高支持 CUDA {drv_cuda or '未知'}"
+    elif drv_cuda:
+        status = "ok"
+        label = f"驱动支持 CUDA {drv_cuda} · 可推理"
+        msg = f"驱动支持最高 CUDA {drv_cuda}；如需源码编译/JIT 可选装 CUDA Toolkit"
+    else:
+        status = "warn" if has_gpu else "idle"
+        label = "未检测到 CUDA" if has_gpu else "无 NVIDIA GPU"
+        msg = "未检测到 CUDA Toolkit 或内置运行库，请先安装显卡驱动或一键配置 CUDA 环境。" if has_gpu else "当前无 NVIDIA GPU，无需 CUDA。"
+
+    result = {
+        "id": "cuda_toolkit",
+        "applicable": True,
+        "ready": bool(runtime_ready and not warnings),
+        "runtime_ready": runtime_ready,
+        "toolkit_installed": toolkit_installed,
+        "nvcc_path": nvcc_path,
+        "nvcc_version": nvcc_ver,
+        "cuda_path": cuda_path,
+        "preferred_cuda_path": pref_path,
+        "preferred_cuda_version": pref_ver,
+        "driver_max_cuda": drv_cuda,
+        "bundled_cudart": bundled[:6],
+        "available_installations": installations,
+        "active_version": active_ver,
+        "status": status,
+        "status_label": label,
+        "message": msg,
+        "warnings": warnings,
+    }
+    _CUDA_ENV_CACHE.update(ts=now, key=cache_key, data=dict(result))
+    return result
+
+
 def query_ram() -> dict[str, float]:
     if os.name == "nt":
         class MEMORYSTATUSEX(ctypes.Structure):
@@ -745,6 +1235,27 @@ def _read_snapshot(extra_paths: list[str] | None, force: bool) -> dict[str, Any]
     used_vram_gib = round(sum(g["vram_used_mib"] for g in gpus) / 1024.0, 2)
     is_apple = bool(gpus and gpus[0].get("is_apple_silicon"))
 
+    drv_ver: str | None = gpus[0]["driver_version"] if gpus else None
+    drv_installed = bool(gpus and gpus[0].get("driver_version"))
+    drv_mode: str | None = None
+    if not drv_installed and not is_apple and not _NVSMI_DEGRADED:
+        if os.name == "nt":
+            win_reg = _windows_registry_nvidia_driver()
+            if win_reg.get("installed"):
+                drv_installed = True
+                drv_ver = win_reg.get("version") or drv_ver
+                drv_mode = win_reg.get("mode")
+        elif platform.system() == "Linux":
+            proc_ver = _linux_proc_driver_version()
+            if proc_ver:
+                drv_installed = True
+                drv_ver = proc_ver
+                drv_mode = kernel
+
+    has_volta = any(
+        g.get("volta_revive_supported") or detect_volta_gpu(str(g.get("name") or ""), str(g.get("device_hex") or ""))
+        for g in bare_gpus
+    )
     snap = {
         "hostname": platform.node(),
         "os": platform.system(),
@@ -752,20 +1263,23 @@ def _read_snapshot(extra_paths: list[str] | None, force: bool) -> dict[str, Any]
         "arch": platform.machine(),
         "cpu_model": query_cpu_model(),
         "cpu_count": os.cpu_count() or 1,
+        "cpu_usage_pct": query_cpu_percent(),
         "cuda_version": cuda_ver if gpus else None,
-        "driver_version": gpus[0]["driver_version"] if gpus else None,
-        "driver_installed": bool(gpus and gpus[0].get("driver_version")),
+        "driver_version": drv_ver,
+        "driver_installed": drv_installed,
+        "driver_mode": drv_mode or ("WDDM" if (os.name == "nt" and drv_installed) else kernel),
         "gpu_driver_degraded": _NVSMI_DEGRADED,
         "gpu_inventory_complete": complete,
         "nvidia_kernel_flavor": kernel,
         "is_apple_silicon": is_apple,
         "unified_memory": is_apple,
-        "has_volta_gpu": any(
-            g.get("volta_revive_supported") or detect_volta_gpu(str(g.get("name") or ""), str(g.get("device_hex") or ""))
-            for g in bare_gpus
-        ),
+        "has_volta_gpu": has_volta,
         "volta_driver_ok": complete and bool(gpus) and not any(g.get("volta_revive_supported") for g in unavailable)
-        and kernel != "open" and 580 <= parse_driver_num(gpus[0].get("driver_version")) < 581,
+        and kernel != "open" and (
+            (525 <= parse_driver_num(gpus[0].get("driver_version")) <= 580.99)
+            if os.name == "nt"
+            else (580 <= parse_driver_num(gpus[0].get("driver_version")) < 581)
+        ),
         "hyper_core_target": next((t for t in ("rtx5090", "dgx_spark", "v100") if t in targets), None),
         "gpus": gpus,
         "bare_gpus": bare_gpus,
@@ -808,7 +1322,7 @@ def evaluate_model_fit(size_bytes: int, is_moe: bool, name: str, hw: dict[str, A
                 "fit": "unknown",
                 "badge": "查看文件规格",
                 "recommended_mode": "max_speed",
-                "recommended_engine": "Cosmic 苹果极速引擎",
+                "recommended_engine": "极速档（超快）",
             }
         # Apple Silicon shares one unified memory pool (vram_gib ≈ 75–82% Metal GPU ceiling)
         if vram_gib > 0 and size_gib <= max(2.0, vram_gib - 1.2):
@@ -816,20 +1330,20 @@ def evaluate_model_fit(size_bytes: int, is_moe: bool, name: str, hw: dict[str, A
                 "fit": "full_vram",
                 "badge": f"统一内存满血直出 ({size_gib:.1f} GiB)",
                 "recommended_mode": "max_speed",
-                "recommended_engine": "Cosmic 苹果极速引擎",
+                "recommended_engine": "极速档（超快）",
             }
         if ram_gib > 0 and size_gib <= max(vram_gib, ram_gib - 2.0):
             return {
                 "fit": "hybrid_ok",
                 "badge": f"统一内存省内存运行 ({size_gib:.1f} GiB)",
-                "recommended_mode": "max_speed",
-                "recommended_engine": "Cosmic 苹果极速引擎",
+                "recommended_mode": "balanced",
+                "recommended_engine": "均衡档（超快与压缩）",
             }
         return {
             "fit": "overflow",
             "badge": f"需 {size_gib:.0f} GiB+ 统一内存" + (" (支持 SSD 流式)" if is_moe else ""),
             "recommended_mode": "memory_tier",
-            "recommended_engine": "Cosmic 超级压缩引擎",
+            "recommended_engine": "巨模档（超级压缩）",
         }
 
     if size_gib <= 0:
@@ -837,15 +1351,15 @@ def evaluate_model_fit(size_bytes: int, is_moe: bool, name: str, hw: dict[str, A
             "fit": "unknown",
             "badge": "查看文件规格",
             "recommended_mode": "balanced",
-            "recommended_engine": "Cosmic 极速狂飙模式" if is_moe else "Cosmic 通用引擎",
+            "recommended_engine": "极速档（超快）" if is_moe else "均衡档（超快与压缩）",
         }
 
     if vram_gib > 0 and size_gib <= (vram_gib - 1.8):
         return {
             "fit": "full_vram",
             "badge": f"显存可全装 ({size_gib:.1f} GiB)",
-            "recommended_mode": "max_speed" if is_moe else "balanced",
-            "recommended_engine": "Cosmic 极速狂飙模式" if is_moe else ("Cosmic 高并发引擎" if low.endswith("safetensors") else "Cosmic 通用引擎"),
+            "recommended_mode": "max_speed",
+            "recommended_engine": "原装 vLLM" if low.endswith("safetensors") else "极速档（超快）",
         }
 
     usable_pool = vram_gib + max(ram_gib - 8.0, 0.0)
@@ -854,12 +1368,12 @@ def evaluate_model_fit(size_bytes: int, is_moe: bool, name: str, hw: dict[str, A
             "fit": "hybrid_ok",
             "badge": f"显存+内存可运行 ({size_gib:.1f} GiB)",
             "recommended_mode": "balanced" if is_moe else "memory_tier",
-            "recommended_engine": "Cosmic 超级压缩模式" if is_moe else "Cosmic 通用引擎",
+            "recommended_engine": "均衡档（超快与压缩）" if is_moe else "巨模档（超级压缩）",
         }
 
     return {
         "fit": "overflow",
         "badge": f"需 {size_gib:.0f} GiB+ 显存/内存",
         "recommended_mode": "memory_tier",
-        "recommended_engine": "Cosmic 超级压缩模式" if is_moe else "Cosmic 通用引擎",
+        "recommended_engine": "巨模档（超级压缩）",
     }

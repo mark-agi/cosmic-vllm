@@ -35,6 +35,7 @@ from .calculator import estimate_hardware_performance
 from .config import ConfigStore
 from .downloads import DownloadManager, open_url_resilient
 from .engines.adapters import (
+    GPU_REQUIRED_ERROR,
     detect_all_engines,
     engine_display_name,
     estimate_mode_speeds,
@@ -44,7 +45,7 @@ from .engines.adapters import (
 )
 from .finetune import AppleMlxFinetuneManager, LlamaFactoryManager, recommend_finetune_preset
 from .hardware import get_hardware_snapshot
-from .parallel import launch_cards, selected_hardware
+from .parallel import launch_cards, selected_hardware, test_multi_gpu_configuration
 from .hub import (
     get_featured_models,
     list_github_files,
@@ -55,11 +56,37 @@ from .hub import (
     search_huggingface,
     search_modelscope,
 )
-from .library import SHARD_RE, scan_library
+from .library import (
+    SHARD_RE,
+    add_library_path,
+    default_library_index_path,
+    remove_library_path,
+    scan_library,
+    scan_library_with_index,
+    scan_machine_models,
+)
 from .media_studio import MediaStudioManager
-from .plugins import ADDON_TASKS, calc_turboquant_vram, check_nvidia_driver, get_addons, get_all_plugins, get_doctor_report, install_addon
-from .runtimes import get_install_states, install_engine_async
+from .plugins import (
+    ADDON_TASKS,
+    calc_turboquant_vram,
+    check_nvidia_driver,
+    execute_env_action,
+    get_addons,
+    get_all_plugins,
+    get_doctor_report,
+    install_addon,
+    install_companion_tool,
+)
+from .runtimes import get_install_states, install_engine_async, probe_cosmic_hyper_status
 from .supervisor import RuntimeSupervisor
+from .system_ops import (
+    clear_vram_processes,
+    list_gpu_and_ai_processes,
+    list_installed_runtimes,
+    uninstall_runtime,
+)
+
+_DEFAULT_SCAN_LIBRARY = scan_library
 from .tunnel import (
     COSMIC_API_SITES,
     CosmicTunnelManager,
@@ -89,6 +116,40 @@ class LoadRequest(BaseModel):
     engine_config: dict[str, Any] | None = None
     keep_existing: bool = False
     gpu_ids: str | None = None
+    allow_cpu_fallback: bool = False
+
+
+class MultiGpuTestRequest(BaseModel):
+    gpu_ids: str | None = None
+    engine: str = "standard"
+
+
+class LibraryScanMachineRequest(BaseModel):
+    extra_roots: list[str] | None = None
+    max_seconds: float = 12.0
+
+
+class LibraryAddPathRequest(BaseModel):
+    path: str
+
+
+class ClearVramRequest(BaseModel):
+    pids: list[int] | None = None
+
+
+class UninstallRuntimeRequest(BaseModel):
+    target: str = "all"
+    kill_processes: bool = True
+
+
+class EnvActionRequest(BaseModel):
+    target: str
+    action: str
+    version: str = ""
+    cuda_path: str = ""
+    driver_plan: str = ""
+    sudo_password: str = ""
+    edition: str | None = None
 
 
 class EjectRequest(BaseModel):
@@ -597,8 +658,22 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
         except Exception:
             pass
 
+    def _on_download_complete() -> None:
+        """Immediately refresh and persist var/library_index.json whenever any model finishes downloading."""
+        try:
+            hw_now = get_hardware_snapshot(extra_paths=store.config.model_dirs + [store.config.download_dir])
+            scan_library_with_index(
+                store.config.model_dirs,
+                hw_now,
+                downloads.list_tasks(),
+                index_path=default_library_index_path(store.data_dir),
+            )
+            _auto_sync_cloud_channel()
+        except Exception:
+            pass
+
     supervisor = RuntimeSupervisor(lambda: store.config, on_state_change=_auto_sync_cloud_channel)
-    downloads = DownloadManager(store.data_dir)
+    downloads = DownloadManager(store.data_dir, on_complete=_on_download_complete)
     tunnel = CosmicTunnelManager(lambda: store.config, store.update, on_registered=_auto_sync_cloud_channel, gateway_host=gateway_host)
     finetune = LlamaFactoryManager(store.data_dir, download_dir_getter=lambda: store.config.download_dir)
     apple_finetune = AppleMlxFinetuneManager(store.data_dir, download_dir_getter=lambda: store.config.download_dir)
@@ -934,6 +1009,21 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
 
     def _hw(force: bool = False) -> dict[str, Any]:
         return get_hardware_snapshot(extra_paths=store.config.model_dirs + [store.config.download_dir], force=force)
+
+    library_index_path = default_library_index_path(store.data_dir)
+
+    def _scan_models(hw: dict[str, Any], *, include_standard_caches: bool | None = None) -> tuple[list[dict[str, Any]], list[str]]:
+        if scan_library is not _DEFAULT_SCAN_LIBRARY:
+            return scan_library(store.config.model_dirs, hw, downloads.list_tasks()), list(store.config.model_dirs)
+        use_std = (data_dir is None) if include_standard_caches is None else bool(include_standard_caches)
+        res = scan_library_with_index(
+            store.config.model_dirs,
+            hw,
+            downloads.list_tasks(),
+            index_path=library_index_path,
+            include_standard_caches=use_std,
+        )
+        return res["models"], res["model_dirs"]
 
     def _require_api_key(request: Request) -> None:
         if not _is_remote_request(request) or _is_remote_unlocked(request):
@@ -1346,6 +1436,79 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
             sudo_password=req.sudo_password,
             is_remote=_is_remote_request(request),
         )
+
+    @app.post("/api/system/env-action")
+    def api_system_env_action(req: EnvActionRequest, request: Request):
+        try:
+            return execute_env_action(
+                target=req.target,
+                action=req.action,
+                cfg=store.config,
+                hw=_hw(force=True),
+                config_store=store,
+                edition=req.edition,
+                version=req.version,
+                cuda_path=req.cuda_path,
+                sudo_password=req.sudo_password,
+                driver_plan=req.driver_plan,
+                is_remote=_is_remote_request(request),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/plugins/companion-install")
+    def api_install_companion_tool(req: AddonInstallRequest, request: Request):
+        try:
+            return install_companion_tool(
+                req.addon_id,
+                store.config,
+                edition=req.edition,
+                sudo_password=req.sudo_password,
+                is_remote=_is_remote_request(request),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/plugins/hyper-core/verify")
+    def api_verify_hyper_core():
+        return probe_cosmic_hyper_status(store.config, _hw(force=True), force=True)
+
+    @app.post("/api/hardware/test-multi-gpu")
+    def api_test_multi_gpu(req: MultiGpuTestRequest | None = None):
+        hw = _hw(force=True)
+        return test_multi_gpu_configuration(
+            hw,
+            gpu_ids=req.gpu_ids if req else None,
+            engine=req.engine if req else "standard",
+        )
+
+    @app.get("/api/system/processes")
+    def api_system_processes():
+        data = list_gpu_and_ai_processes()
+        data["runtimes"] = list_installed_runtimes(store.config)
+        return data
+
+    @app.post("/api/system/clear-vram")
+    def api_system_clear_vram(req: ClearVramRequest | None = None):
+        return clear_vram_processes(
+            pids=req.pids if req else None,
+            supervisor=supervisor,
+        )
+
+    @app.post("/api/system/uninstall-runtime")
+    def api_system_uninstall_runtime(req: UninstallRuntimeRequest | None = None):
+        target = req.target if req else "all"
+        kill_procs = req.kill_processes if req else True
+        try:
+            return uninstall_runtime(
+                target=target,
+                cfg=store.config,
+                supervisor=supervisor,
+                config_store=store,
+                also_kill_processes=kill_procs,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     # ---------------- Unified Fine-Tune & RL Studio (Win/Linux Cosmic Studio + Apple Silicon Metal RL/VLM) ----------------
 
@@ -2130,14 +2293,53 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
     @app.get("/api/library")
     def api_library():
         hw = _hw()
-        items = scan_library(store.config.model_dirs, hw, downloads.list_tasks())
-        clean_dirs = [d for d in store.config.model_dirs if "freetoken" not in d.lower() and "strata" not in d.lower()]
-        return {"models": items, "model_dirs": clean_dirs or [store.config.download_dir], "count": len(items)}
+        items, effective_dirs = _scan_models(hw)
+        clean_dirs = [d for d in effective_dirs if "freetoken" not in d.lower() and "strata" not in d.lower()]
+        return {
+            "models": items,
+            "model_dirs": clean_dirs or [store.config.download_dir],
+            "count": len(items),
+            "index_path": str(library_index_path),
+        }
+
+    @app.post("/api/library/scan-machine")
+    def api_library_scan_machine(req: LibraryScanMachineRequest | None = None):
+        hw = _hw()
+        res = scan_machine_models(
+            store.config.model_dirs,
+            hw,
+            downloads.list_tasks(),
+            index_path=library_index_path,
+            extra_roots=req.extra_roots if req else None,
+            max_seconds=min(30.0, max(2.0, float(req.max_seconds if req else 12.0))),
+        )
+        # Also keep newly discovered dirs synced in config.model_dirs for seamless restart persistence
+        merged_cfg_dirs = list(store.config.model_dirs)
+        changed = False
+        for d in res.get("discovered_dirs") or []:
+            if d and os.path.isdir(d) and d not in merged_cfg_dirs:
+                merged_cfg_dirs.append(d)
+                changed = True
+        if changed:
+            store.update({"model_dirs": merged_cfg_dirs[:120]})
+        return res
+
+    @app.post("/api/library/add-path")
+    def api_library_add_path(req: LibraryAddPathRequest):
+        try:
+            added = add_library_path(req.path, index_path=library_index_path)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if added["is_dir"] and added["path"] not in store.config.model_dirs:
+            store.update({"model_dirs": [*store.config.model_dirs, added["path"]]})
+        hw = _hw()
+        items, effective_dirs = _scan_models(hw)
+        return {"ok": True, "added": added, "models": items, "model_dirs": effective_dirs, "count": len(items)}
 
     @app.delete("/api/library/{model_id}")
     def api_delete_model(model_id: str):
         hw = _hw()
-        items = scan_library(store.config.model_dirs, hw, downloads.list_tasks())
+        items, _ = _scan_models(hw)
         target = next((m for m in items if m["id"] == model_id), None)
         if not target:
             raise HTTPException(status_code=404, detail="Model not found")
@@ -2163,6 +2365,7 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
             shutil.rmtree(p)
         elif os.path.isfile(p):
             os.remove(p)
+        remove_library_path(p, index_path=library_index_path)
         return {"deleted": True, "id": model_id}
 
     # ---------------- Runtime Load / Plan / Eject / Logs ----------------
@@ -2196,7 +2399,7 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
     @app.post("/api/runtime/plan")
     def api_runtime_plan(req: PlanPreviewRequest):
         hw = _selected_hw(_hw(), req.gpu_ids)
-        items = scan_library(store.config.model_dirs, hw, downloads.list_tasks())
+        items, _ = _scan_models(hw)
         target = _match_library_model(items, req.model_id)
         if not target:
             raise HTTPException(status_code=404, detail=f"Model {req.model_id} not found in library")
@@ -2217,15 +2420,23 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
         from .parallel import gpu_bindings
 
         hw = _selected_hw(_hw(force=True), req.gpu_ids)
-        items = scan_library(store.config.model_dirs, hw, downloads.list_tasks())
+        gpus = hw.get("gpus") or []
+        is_apple = bool(hw.get("is_apple_silicon")) or resolve_edition() == "macos"
+        has_gpu = bool(is_apple or len(gpus) > 0 or float(hw.get("total_vram_gib") or 0.0) > 0.5)
+        allow_cpu = bool(req.allow_cpu_fallback or (req.engine_config or {}).get("allow_cpu_fallback"))
+        if not has_gpu and not allow_cpu:
+            raise HTTPException(status_code=400, detail=GPU_REQUIRED_ERROR)
+
+        items, _ = _scan_models(hw)
         target = _match_library_model(items, req.model_id)
         if not target:
             raise HTTPException(status_code=404, detail=f"Model {req.model_id} not found in library")
         target = dict(target)
-        gpus = hw.get("gpus") or []
         ram = hw.get("ram") or {}
         target["host_cards"] = launch_cards(hw)
         target["explicit_gpu_ids"] = bool(req.gpu_ids)
+        target["host_gpu_available"] = has_gpu
+        target["is_apple_silicon"] = is_apple
         target["host_vram_gib"] = hw.get("total_vram_gib") or 0.0
         target["host_free_vram_gib"] = round(sum(float(g.get("vram_free_mib") or 0.0) for g in gpus) / 1024.0, 2)
         target["host_free_ram_gib"] = float(ram.get("available_gib") or 0.0)
@@ -2245,6 +2456,7 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
                 engine_config=req.engine_config,
                 keep_existing=req.keep_existing,
                 gpu_ids=req.gpu_ids,
+                **({"allow_cpu_fallback": True} if allow_cpu else {}),
             )
             store.update({
                 "last_loaded_model": {
@@ -2549,12 +2761,23 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
             raise HTTPException(status_code=400, detail="repo_id is required")
         try:
             hw = _hw()
-            if src == "modelscope":
-                listed = list_modelscope_files(repo, hw)
-            elif src == "github":
-                listed = list_github_files(repo, hw)
-            else:
-                listed = list_huggingface_files(repo, hw, mirror=store.config.hf_mirror)
+            try:
+                if src == "modelscope":
+                    listed = list_modelscope_files(repo, hw)
+                elif src == "github":
+                    listed = list_github_files(repo, hw)
+                else:
+                    listed = list_huggingface_files(repo, hw, mirror=store.config.hf_mirror)
+            except Exception as primary_err:
+                # Automatic cross-hub fallback (ModelScope <-> HF Mirror) so transient hub blocks never stall downloads
+                if src == "modelscope":
+                    listed = list_huggingface_files(repo, hw, mirror=store.config.hf_mirror)
+                    src = "huggingface"
+                elif src == "huggingface":
+                    listed = list_modelscope_files(repo, hw)
+                    src = "modelscope"
+                else:
+                    raise primary_err
             files = listed.get("files") or []
             chosen = pick_recommended_file(files, hw, req.preferred_file)
             if not chosen:
@@ -4017,7 +4240,7 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
                     reason = exc.detail if isinstance(exc, HTTPException) else str(exc)
                     logging.getLogger(__name__).warning("已跳过模型自动恢复。%s 请重新选择显卡并加载模型。", reason)
                     return
-                items = scan_library(store.config.model_dirs, hw, downloads.list_tasks())
+                items, _ = _scan_models(hw)
                 target = _match_library_model(items, model_id)
                 if not target:
                     return

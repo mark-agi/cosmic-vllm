@@ -163,10 +163,11 @@ class CosmicVLLMV2Tests(unittest.TestCase):
         # v2.4.0+: cosmic_universe & cosmic_hyper are shown transparently on Windows as Linux-exclusive
         self.assertEqual(win_ids, {"cosmic_turbo", "cosmic_compress", "cosmic_hyper", "cosmic_universe", "vllm", "standard"})
         win_uni = next(e for e in win["engines"] if e["id"] == "cosmic_universe")
-        self.assertFalse(win_uni["available"])
-        self.assertFalse(win_uni["available_on_edition"])
-        self.assertTrue(win_uni["linux_exclusive"])
+        self.assertEqual(win_uni["group"], "tier")
+        self.assertTrue(win_uni["available_on_edition"])
+        self.assertFalse(win_uni["linux_exclusive"])
         win_hyp = next(e for e in win["engines"] if e["id"] == "cosmic_hyper")
+        self.assertEqual(win_hyp["group"], "hardware_plugin")
         self.assertFalse(win_hyp["available"])
         self.assertTrue(win_hyp["linux_exclusive"])
 
@@ -1201,13 +1202,13 @@ class CosmicVLLMV2Tests(unittest.TestCase):
         from cosmicvllm.library import scan_library
         from cosmicvllm.usage import default_hardware_cost_cny
 
-        # 1. macOS edition engines & plugins: simplified 2-mode Apple architecture + zero leak
+        # 1. macOS edition engines & plugins: 3 clean tiers + baseline llama.cpp + zero internal leak
         mac_eng = self.client.get("/api/engines?edition=macos").json()
         self.assertEqual(mac_eng["edition"], "macos")
         mac_ids = [e["id"] for e in mac_eng["engines"]]
-        self.assertEqual(mac_ids, ["cosmic_turbo", "standard"])
+        self.assertEqual(mac_ids, ["cosmic_turbo", "cosmic_compress", "cosmic_universe", "standard", "vllm"])
         turbo = next(e for e in mac_eng["engines"] if e["id"] == "cosmic_turbo")
-        self.assertIn("苹果极速", turbo["name"])
+        self.assertIn("超极速模式", turbo["name"])
         self.assertTrue(turbo["supports_anthropic"])
 
         mac_plg = self.client.get("/api/plugins?edition=macos").json()
@@ -1218,7 +1219,7 @@ class CosmicVLLMV2Tests(unittest.TestCase):
 
         for payload in (mac_eng, mac_plg):
             blob = json.dumps(payload, ensure_ascii=False).lower()
-            for forbidden in ("rapid-mlx", "vllm-mlx", "omlx", "mlx-lm", "llama.cpp", "llama-factory", "multi-turboquant", "strata", "freetoken", "ktransformers"):
+            for forbidden in ("rapid-mlx", "vllm-mlx", "omlx", "mlx-lm", "llama-factory", "multi-turboquant", "strata", "freetoken", "ktransformers"):
                 self.assertNotIn(forbidden, blob, f"Brand leak found: {forbidden}")
 
         # 2. Apple Silicon MLX directory discovery & launch spec flags
@@ -1289,8 +1290,9 @@ class CosmicVLLMV2Tests(unittest.TestCase):
         self.assertGreater(m8_turbo["decode_tps"], m8_std["decode_tps"] * 1.15)
         self.assertLessEqual(m8_turbo["decode_tps"], 26.0)
         calc_blob = json.dumps(r_m4, ensure_ascii=False).lower()
-        self.assertNotIn("llama.cpp", calc_blob)
-        self.assertNotIn("turboquant", calc_blob)
+        self.assertIn("llama.cpp 官方推理", calc_blob)
+        for internal_term in ("turboquant", "strata", "freetoken", "ktransformers", "rapid-mlx", "omlx"):
+            self.assertNotIn(internal_term, calc_blob)
 
         # 3b. Verify low-expert MoE (e.g. 2/2 experts = 100% active) is NEVER capped at 22%!
         from cosmicvllm.engines.adapters import estimate_plan_speed, plan_auto_offload
@@ -1603,7 +1605,7 @@ class CosmicVLLMV2Tests(unittest.TestCase):
         from cosmicvllm.runtimes import _scrub_runtime_log
 
         forbidden = (
-            "strata", "freetoken", "ktransformers", "llama.cpp", "llama-server",
+            "strata", "freetoken", "ktransformers", "llama-server",
             "flashattention", "pagedattention", "radix", "numa", "rapid-mlx", "vllm-mlx",
             "omlx", "mlx-lm", "nunchaku", "svdquant", "sageattention", "teacache",
             "para-attn", "dflash", "llama-factory", "llamafactory", "diffusers", "comfyui",
@@ -1633,7 +1635,7 @@ class CosmicVLLMV2Tests(unittest.TestCase):
         from cosmicvllm.api import _estimate_messages_prompt_tokens, _parse_semver
 
         # 1. Current version and semver comparison
-        self.assertEqual(__version__, "4.0.1")
+        self.assertEqual(__version__, "4.1.0")
         self.assertGreater(_parse_semver("4.1.0"), _parse_semver("4.0.0"))
         self.assertEqual(_parse_semver("v4.0.0"), (4, 0, 0))
 
@@ -1692,12 +1694,12 @@ class CosmicVLLMV2Tests(unittest.TestCase):
 
         # 5. In-app update check compares semver and selects edition asset cleanly
         fake_manifest = json.dumps({
-            "version": "4.1.0",
-            "published_at": "2026-12-10",
+            "version": "4.9.0",
+            "published_at": "2026-12-16",
             "release_notes": "- 优化系统托盘与开机自启\n- 支持更多多模态模型",
             "assets": {
-                "macos": {"url": "https://cosmicagi.cn/downloads/CosmicVLLM-4.1.0-arm64.dmg", "filename": "CosmicVLLM-4.1.0-arm64.dmg", "sha256": "a" * 64},
-                "windows": {"url": "https://cosmicagi.cn/downloads/CosmicVLLM-4.1.0-Setup.exe", "filename": "CosmicVLLM-4.1.0-Setup.exe", "sha256": "b" * 64},
+                "macos": {"url": "https://cosmicagi.cn/downloads/CosmicVLLM-4.9.0-arm64.dmg", "filename": "CosmicVLLM-4.9.0-arm64.dmg", "sha256": "a" * 64},
+                "windows": {"url": "https://cosmicagi.cn/downloads/CosmicVLLM-4.9.0-Setup.exe", "filename": "CosmicVLLM-4.9.0-Setup.exe", "sha256": "b" * 64},
             },
         }).encode("utf-8")
 
@@ -1714,7 +1716,7 @@ class CosmicVLLMV2Tests(unittest.TestCase):
             self.assertEqual(r_upd.status_code, 200)
             uj = r_upd.json()
             self.assertTrue(uj["has_update"])
-            self.assertEqual(uj["latest_version"], "4.1.0")
+            self.assertEqual(uj["latest_version"], "4.9.0")
             self.assertTrue(uj["download_url"].endswith(".dmg"))
             self.assertEqual(uj["sha256"], "a" * 64)
 
@@ -2066,11 +2068,11 @@ class CosmicVLLMV2Tests(unittest.TestCase):
                 self.assertTrue(spec_hyper.supports_anthropic_native)
                 self.assertIn("--spec", spec_hyper.command)
 
-                # Linux engines list includes cosmic_hyper; macOS strictly keeps ONLY 2 engines
+                # Linux engines list includes cosmic_hyper; macOS exposes 3 tiers + 2 baselines (no cosmic_hyper)
                 lin_engs = [e["id"] for e in detect_all_engines(cfg, edition="linux")]
                 self.assertIn("cosmic_hyper", lin_engs)
                 mac_engs = [e["id"] for e in detect_all_engines(cfg, edition="macos")]
-                self.assertEqual(mac_engs, ["cosmic_turbo", "standard"])
+                self.assertEqual(mac_engs, ["cosmic_turbo", "cosmic_compress", "cosmic_universe", "standard", "vllm"])
 
         # 5. White-label log scrubber strips volta-forever / nbald / ninfer / geoffwatts / Neroued
         scrubbed = _scrub_runtime_log("Installing nbald/volta-forever and geoffwatts/ninfer-v100 from Neroued/ninfer")

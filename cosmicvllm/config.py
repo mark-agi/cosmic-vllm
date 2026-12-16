@@ -354,6 +354,9 @@ class CosmicConfig:
     speculative_method: str = "auto"
     gpu_unlock_linux_enabled: bool = False
     volta_revive_enabled: bool = True
+    v100_enforce_eager: bool = True
+    preferred_cuda_path: str = ""
+    preferred_cuda_version: str = ""
     tailscale_expose: bool = True
     context_length: int = 32768
     gpu_memory_utilization: float = 0.88

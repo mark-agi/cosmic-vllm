@@ -10,6 +10,7 @@ import socket
 import subprocess
 import threading
 import time
+import urllib.error
 import urllib.request
 import uuid
 from typing import Any
@@ -110,10 +111,47 @@ def _sample_proc_rss_gib(pid: int) -> float:
     return 0.0
 
 
+def _descendant_pids(root_pid: int) -> set[int]:
+    """Collect root_pid plus all child/descendant PIDs (crucial for vLLM multi-GPU TP worker VRAM)."""
+    pids: set[int] = {int(root_pid)} if root_pid > 0 else set()
+    if not pids:
+        return pids
+    try:
+        children_map: dict[int, list[int]] = {}
+        if os.name == "nt":
+            out = subprocess.check_output(
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command",
+                 "Get-CimInstance Win32_Process | ForEach-Object { \"$($_.ProcessId) $($_.ParentProcessId)\" }"],
+                encoding="utf-8", errors="replace", timeout=2.5,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            for ln in out.splitlines():
+                parts = ln.split()
+                if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+                    children_map.setdefault(int(parts[1]), []).append(int(parts[0]))
+        else:
+            out = subprocess.check_output(["ps", "-eo", "pid=,ppid="], encoding="utf-8", errors="replace", timeout=1.5)
+            for ln in out.splitlines():
+                parts = ln.split()
+                if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+                    children_map.setdefault(int(parts[1]), []).append(int(parts[0]))
+        queue = [int(root_pid)]
+        while queue:
+            cur = queue.pop()
+            for child in children_map.get(cur, []):
+                if child not in pids:
+                    pids.add(child)
+                    queue.append(child)
+    except Exception:
+        pass
+    return pids
+
+
 def _sample_proc_vram_gib(pid: int) -> float:
     if pid <= 0:
         return 0.0
     try:
+        tree_pids = _descendant_pids(pid)
         out = subprocess.check_output(
             ["nvidia-smi", "--query-compute-apps=pid,used_gpu_memory", "--format=csv,noheader,nounits"],
             encoding="utf-8",
@@ -124,7 +162,7 @@ def _sample_proc_vram_gib(pid: int) -> float:
         total_mib = 0.0
         for line in out.strip().splitlines():
             parts = [p.strip() for p in line.split(",")]
-            if len(parts) >= 2 and parts[0].isdigit() and int(parts[0]) == pid:
+            if len(parts) >= 2 and parts[0].isdigit() and int(parts[0]) in tree_pids:
                 try:
                     total_mib += float(parts[1])
                 except ValueError:
@@ -132,6 +170,113 @@ def _sample_proc_vram_gib(pid: int) -> float:
         return round(total_mib / 1024.0, 2)
     except Exception:
         return 0.0
+
+
+def diagnose_load_failure(
+    logs: list[str],
+    returncode: int | None = None,
+    engine_label: str = "推理引擎",
+) -> tuple[str, list[str]]:
+    """Inspect captured stderr/stdout tail and return (human_readable_advice, last_error_lines)."""
+    non_empty = [ln.strip() for ln in logs if ln and ln.strip()]
+    tail = non_empty[-10:]
+    blob = "\n".join(non_empty[-45:]).lower()
+
+    advice = ""
+    if any(k in blob for k in (
+        "out of memory", "cuda error: out of memory", "cublas_status_alloc_failed",
+        "failed to allocate", "no available memory for the cache blocks", "kv cache memory",
+        "cudaerrormemoryallocation", "torch.outofmemoryerror",
+    )):
+        advice = (
+            "显存不足 (OOM)：模型或 KV 缓存超出选中显卡可用显存。"
+            "建议：勾选更多显卡、调小上下文、切换「均衡档 / 巨模档」，或点击「一键清空显存」清理残留进程。"
+        )
+    elif any(k in blob for k in (
+        "bfloat16 is only supported", "compute capability of at least 8.0", "sm_70",
+        "flash_attn", "flashattention", "marlin", "fp8 is not supported",
+    )):
+        advice = (
+            "Volta / V100 (sm_70) 算子或精度不兼容：V100 不支持 BF16 / FlashAttention-2 / Marlin。"
+            "请确认精度设为 float16 并开启 eager / XFORMERS 稳定模式。"
+        )
+    elif any(k in blob for k in (
+        "no kernel image is available", "sm_100", "sm_120", "unsupported gpu architecture",
+        "cuda driver version is insufficient", "ptxas fatal", "blackwell",
+    )):
+        advice = (
+            "CUDA / GPU 架构不匹配（如双 B100 / Blackwell 需 CUDA 12.8+ 与新版驱动/PyTorch）："
+            "请升级 NVIDIA 显卡驱动与 CUDA 计算环境，或切换兼容引擎版本。"
+        )
+    elif any(k in blob for k in (
+        "nccl", "peer access", "invalid device ordinal", "allreduce",
+        "process group", "tensor_parallel", "raylet", "gloo",
+    )):
+        advice = (
+            "多卡并行通信异常（NCCL / P2P）：双卡或多卡互联初始化失败。"
+            "异构混搭请优先使用 GGUF 比例分层；双 V100/B100 可尝试开启 NCCL_P2P_DISABLE=1。"
+        )
+    elif any(k in blob for k in (
+        "no cuda-capable device", "libcuda.so", "libcudart", "cudart64",
+        "cuda initialization", "nvml", "driver shutting down",
+    )):
+        advice = (
+            "未检测到可用 GPU/CUDA 运行库：请前往「引擎与硬件」分别检查 NVIDIA 显卡驱动与 CUDA 计算环境。"
+        )
+    elif any(k in blob for k in (
+        "unknown model architecture", "failed to load model", "invalid gguf",
+        "corrupt", "no such file or directory", "cannot open file", "incomplete",
+    )):
+        advice = (
+            "模型权重读取失败（文件损坏、分片缺失或当前引擎不支持该架构）："
+            "请核对模型文件完整性，或切换原装 llama.cpp / vLLM。"
+        )
+    else:
+        rc_txt = f" (code {returncode})" if returncode is not None else ""
+        advice = f"{engine_label} 启动失败并退出{rc_txt}，模型未真正加载成功。"
+
+    last_err = ""
+    for ln in reversed(tail):
+        low = ln.lower()
+        if any(tok in low for tok in ("error", "exception", "fatal", "fail", "oom", "traceback", "cuda", "nccl", "killed", "abort")):
+            last_err = ln
+            break
+    if not last_err and tail:
+        last_err = tail[-1]
+    full_msg = f"{advice} | 最后日志：{last_err[:220]}" if last_err else advice
+    return full_msg, tail
+
+
+def _probe_http_health(base_url: str) -> str:
+    """Return 'ok' (200 or 404/405 unsupported), 'loading' (503), or 'unreachable'."""
+    try:
+        with urllib.request.urlopen(f"{base_url}/health", timeout=2.0) as r:
+            if r.status == 200:
+                return "ok"
+            if r.status == 503:
+                return "loading"
+            return "unreachable"
+    except urllib.error.HTTPError as he:
+        if he.code == 503:
+            return "loading"
+        if he.code in (404, 405):
+            # Engine doesn't expose /health; fall through to /v1/models check
+            return "ok"
+        return "unreachable"
+    except Exception:
+        return "unreachable"
+
+
+def _has_fatal_log_error(logs: list[str]) -> bool:
+    blob = "\n".join(logs[-25:]).lower()
+    return any(sig in blob for sig in (
+        "cuda error: out of memory",
+        "torch.outofmemoryerror",
+        "enginecore failed to start",
+        "runtimeerror: engine core initialization failed",
+        "cuda error: no kernel image is available",
+        "failed to load model",
+    ))
 
 
 def parse_load_progress_line(line: str) -> tuple[int | None, str | None]:
@@ -182,8 +327,12 @@ class ModelSlot:
         self.gpu_ids = gpu_ids
         self.gen = gen
         self.proc: subprocess.Popen | None = None
+        self.pump_thread: threading.Thread | None = None
         self.status: str = "loading"  # loading | ready | error
         self.error: str = ""
+        self.error_tail: list[str] = []
+        self.verified_ready: bool = False
+        self.vram_allocated_gib: float = 0.0
         self.started_at: float = time.time()
         self.ready_at: float | None = None
         self.served_model_id: str | None = None
@@ -199,7 +348,10 @@ class ModelSlot:
             rc = self.proc.poll()
             if rc is not None and self.status in ("loading", "ready"):
                 self.status = "error"
-                self.error = f"运行核心异常退出 (code {rc})"
+                self.verified_ready = False
+                msg, tail = diagnose_load_failure(list(self.logs), rc, engine_display_name(self.spec.engine_id))
+                self.error = msg
+                self.error_tail = tail
                 self.load_stage = "推理核心异常退出"
 
     def to_dict(self, is_primary: bool = False) -> dict[str, Any]:
@@ -218,6 +370,9 @@ class ModelSlot:
             "is_primary": is_primary,
             "status": self.status,
             "error": self.error,
+            "error_tail": list(self.error_tail),
+            "verified_ready": self.verified_ready,
+            "vram_allocated_gib": self.vram_allocated_gib,
             "engine_id": eng_id,
             "engine_label": engine_display_name(eng_id),
             "mode": self.mode,
@@ -232,7 +387,7 @@ class ModelSlot:
             "plan_summary": str(opts.get("plan_summary") or ""),
             "plan_warning": str(opts.get("plan_warning") or ""),
             "load_progress_pct": 100 if self.status == "ready" else self.load_progress_pct,
-            "load_stage": "模型已就绪，可随时对话与调用" if self.status == "ready" else self.load_stage,
+            "load_stage": "模型已真实加载并校验就绪" if self.status == "ready" else self.load_stage,
             "loaded_gib": self.loaded_gib,
             "target_gib": self.target_gib,
             "load_elapsed_s": elapsed,
@@ -474,6 +629,7 @@ class RuntimeSupervisor:
         engine_config: dict[str, Any] | None = None,
         keep_existing: bool = False,
         gpu_ids: str | None = None,
+        allow_cpu_fallback: bool = False,
     ) -> dict[str, Any]:
         clean_gpu_ids = ",".join(map(str, parse_selection(gpu_ids)))
         if keep_existing:
@@ -513,6 +669,7 @@ class RuntimeSupervisor:
             kv_cache=kv_cache,
             speculative=speculative,
             engine_config=engine_config,
+            **({"allow_cpu_fallback": True} if allow_cpu_fallback else {}),
         )
         auto_cuda = (ordered is not None and spec.internal_driver in ("native_cuda_core", "turbo_core", "vllm_core")
                      and spec.resolved_options.get("distributed_executor") != "ray"
@@ -569,12 +726,14 @@ class RuntimeSupervisor:
             popen_kwargs["start_new_session"] = True
 
         proc = subprocess.Popen(spec.command, **popen_kwargs)
+        pump_t = threading.Thread(target=self._pump_logs, args=(slot, proc), daemon=True)
         with self._lock:
             slot.proc = proc
+            slot.pump_thread = pump_t
             slot.load_progress_pct = 10
             slot.load_stage = "推理进程已拉起，正在读取模型结构与分配显存…"
 
-        threading.Thread(target=self._pump_logs, args=(slot, proc), daemon=True).start()
+        pump_t.start()
         threading.Thread(target=self._wait_ready, args=(slot, proc), daemon=True).start()
         return self.status()
 
@@ -599,6 +758,23 @@ class RuntimeSupervisor:
         except Exception:
             pass
 
+    def _fail_slot(self, slot: ModelSlot, returncode: int | None, override_msg: str = "") -> None:
+        if slot.pump_thread is not None and slot.pump_thread.is_alive():
+            try:
+                slot.pump_thread.join(timeout=0.6)
+            except Exception:
+                pass
+        with self._lock:
+            if self._slots.get(slot.slot_id) is not slot:
+                return
+            logs_copy = list(slot.logs)
+            msg, tail = diagnose_load_failure(logs_copy, returncode, engine_display_name(slot.spec.engine_id))
+            slot.status = "error"
+            slot.verified_ready = False
+            slot.error = override_msg or msg
+            slot.error_tail = tail
+            slot.load_stage = "模型加载失败，请查看诊断建议与日志"
+
     def _wait_ready(self, slot: ModelSlot, proc: subprocess.Popen) -> None:
         spec = slot.spec
         deadline = time.time() + (720 if spec.internal_driver == "compress_core" else 480)
@@ -611,25 +787,23 @@ class RuntimeSupervisor:
                 raw_ready = slot.raw_ready_seen
                 target_gib = slot.target_gib or 1.0
                 cur_pct = slot.load_progress_pct
+                recent_logs = list(slot.logs)
+
+            # 1. Process crash check (NEVER claim ready if subprocess died)
             if not spec.stop_command and proc.poll() is not None:
-                with self._lock:
-                    if self._slots.get(slot.slot_id) is slot:
-                        slot.status = "error"
-                        slot.error = f"{engine_display_name(spec.engine_id)} 启动退出 (code {proc.returncode})"
-                        slot.load_stage = "启动异常退出，请查看下方日志"
+                self._fail_slot(slot, proc.returncode)
                 return
             if spec.stop_command and proc.poll() is not None and proc.returncode != 0:
-                with self._lock:
-                    if self._slots.get(slot.slot_id) is slot:
-                        slot.status = "error"
-                        slot.error = f"{engine_display_name(spec.engine_id)} 启动失败 (code {proc.returncode})"
-                        slot.load_stage = "启动失败，请查看下方日志"
+                self._fail_slot(slot, proc.returncode)
+                return
+            if _has_fatal_log_error(recent_logs) and proc.poll() is not None:
+                self._fail_slot(slot, proc.returncode)
                 return
 
             now = time.time()
+            is_apple_core = spec.internal_driver in ("cosmic_apple_mlx", "apple_mlx_core", "native_metal_core")
             if now - last_mem_poll >= 1.0 and cur_pct < 86:
                 last_mem_poll = now
-                is_apple_core = spec.internal_driver in ("cosmic_apple_mlx", "apple_mlx_core", "native_metal_core")
                 vram_g = 0.0 if is_apple_core else _sample_proc_vram_gib(proc.pid)
                 rss_g = _sample_proc_rss_gib(proc.pid)
                 loaded_g = round(min(target_gib, vram_g + max(0.0, rss_g - 0.25)), 2)
@@ -637,6 +811,7 @@ class RuntimeSupervisor:
                     mem_pct = min(84, max(14, 12 + int(72.0 * (loaded_g / max(0.5, target_gib)))))
                     with self._lock:
                         if self._slots.get(slot.slot_id) is slot and slot.status == "loading":
+                            slot.vram_allocated_gib = max(slot.vram_allocated_gib, vram_g)
                             slot.loaded_gib = max(slot.loaded_gib, loaded_g)
                             if mem_pct > slot.load_progress_pct:
                                 slot.load_progress_pct = mem_pct
@@ -652,29 +827,51 @@ class RuntimeSupervisor:
                                 detail_txt = f"（{' + '.join(detail_parts)}）" if detail_parts else ""
                                 slot.load_stage = f"正在载入权重 {slot.loaded_gib:.1f} / {target_gib:.1f} GB {detail_txt}…"
 
+            # 2. Real readiness verification: /health must NOT be 503 Loading, AND /v1/models must return target model
             try:
-                if not served_id:
+                health_state = _probe_http_health(spec.base_url)
+                if health_state == "loading":
+                    with self._lock:
+                        if self._slots.get(slot.slot_id) is slot and slot.status == "loading":
+                            slot.load_progress_pct = max(slot.load_progress_pct, 85)
+                            slot.load_stage = "模型权重加载中，等待引擎完成初始化 (/health 503)…"
+                    time.sleep(0.75)
+                    continue
+
+                if health_state == "ok":
                     with urllib.request.urlopen(f"{spec.base_url}/v1/models", timeout=2.5) as r:
                         if r.status == 200:
                             d = json.loads(r.read().decode("utf-8", "replace"))
-                            if d.get("data"):
-                                served_id = d["data"][0]["id"]
+                            data_list = d.get("data") if isinstance(d, dict) else None
+                            if isinstance(data_list, list) and data_list:
+                                cand_id = str(data_list[0].get("id") or "").strip()
+                                if cand_id:
+                                    served_id = cand_id
+
                 if served_id:
                     if spec.internal_driver == "turbo_core" and not raw_ready:
-                        time.sleep(1.5)
+                        time.sleep(1.0)
                         continue
+                    # 3. Post-probe stability check: confirm process is still alive (not crashed on OOM/sm_70 right after bind)
+                    if not spec.stop_command and proc.poll() is not None:
+                        self._fail_slot(slot, proc.returncode)
+                        return
+                    vram_final = 0.0 if is_apple_core else _sample_proc_vram_gib(proc.pid)
                     with self._lock:
                         if self._slots.get(slot.slot_id) is slot:
                             clean_id = served_id
                             if slot.model.get("name") and ("\\" in served_id or "/" in served_id or served_id.lower().endswith(".gguf")):
                                 clean_id = str(slot.model["name"])
                             slot.served_model_id = clean_id
+                            slot.vram_allocated_gib = max(slot.vram_allocated_gib, vram_final)
+                            slot.verified_ready = True
                             slot.status = "ready"
                             slot.ready_at = time.time()
                             slot.load_progress_pct = 100
-                            slot.load_stage = "模型就绪"
+                            slot.load_stage = "模型已真实加载并校验就绪"
                             slot.loaded_gib = target_gib
-                    self._append_slot_log(slot, f"就绪！模型 {slot.served_model_id} 已挂载至 {engine_display_name(spec.engine_id)} (端口 {spec.port})")
+                    vram_note = f" · 显存 {vram_final:.1f}G" if vram_final > 0.05 else ""
+                    self._append_slot_log(slot, f"真实校验就绪！模型 {slot.served_model_id} 已挂载至 {engine_display_name(spec.engine_id)} (端口 {spec.port}{vram_note})")
                     if self._on_state_change:
                         threading.Thread(target=self._safe_notify, args=("ready",), daemon=True).start()
                     return
@@ -682,8 +879,8 @@ class RuntimeSupervisor:
                 pass
             time.sleep(0.75)
 
-        with self._lock:
-            if self._slots.get(slot.slot_id) is slot and slot.status == "loading":
-                slot.status = "error"
-                slot.error = f"等待 {engine_display_name(spec.engine_id)} 就绪超时。"
-                slot.load_stage = "加载超时"
+        self._fail_slot(
+            slot,
+            proc.poll(),
+            override_msg=f"等待 {engine_display_name(spec.engine_id)} 真实加载就绪超时（未通过 /health 与 /v1/models 校验）。",
+        )

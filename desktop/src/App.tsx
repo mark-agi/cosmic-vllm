@@ -316,6 +316,7 @@ export const App: React.FC = () => {
   };
 
   const primaryGpu = hardware?.gpus?.[0];
+  const cpuPct = Math.max(0, Math.min(100, Math.round(hardware?.cpu_usage_pct ?? 0)));
   const vramPct = hardware && hardware.total_vram_gib > 0
     ? Math.round((hardware.used_vram_gib / hardware.total_vram_gib) * 100)
     : 0;
@@ -358,12 +359,12 @@ export const App: React.FC = () => {
             type="button"
             className="sidebar-brand-btn"
             onClick={() => setTab("chat")}
-            title={`Cosmic vLLM v4.0.1 · ${edition === "macos" ? "macOS" : edition === "linux" ? "Linux" : "Windows"}`}
+            title={`Cosmic vLLM v4.1.0 · ${edition === "macos" ? "macOS" : edition === "linux" ? "Linux" : "Windows"}`}
           >
             <CosmicLogo size={26} />
             <span className="sidebar-wordmark">Cosmic vLLM</span>
           </button>
-          <span className="brand-version">4.0</span>
+          <span className="brand-version">4.1</span>
         </div>
 
         <div className="sidebar-group-label">工作台</div>
@@ -675,6 +676,14 @@ export const App: React.FC = () => {
 
         <footer className="statusbar">
           <div className="status-group">
+            {hardware && (
+              <span className="mini-meter" title="CPU 实时占用">
+                CPU {cpuPct}%
+                <span className="mini-bar">
+                  <div style={{ width: `${cpuPct}%` }} />
+                </span>
+              </span>
+            )}
             {primaryGpu ? (
               hardware?.is_apple_silicon || primaryGpu.unified_memory ? (
                 <>

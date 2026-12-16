@@ -92,8 +92,259 @@ def restore_gpu_ids(hw: dict, last: dict) -> str | None:
 
 def launch_cards(hw: dict) -> list[dict]:
     return [{k:g.get(k) for k in ("index", "gpu_uuid", "vram_free_mib", "vram_total_mib", "name",
-                                  "volta_revive_supported", "utilization_pct", "pcie_gen", "pcie_width")}
+                                  "device_hex", "pci_bus_id", "volta_revive_supported",
+                                  "utilization_pct", "pcie_gen", "pcie_width")}
             for g in hw.get("gpus", []) if not g.get("unified_memory")]
+
+
+def is_heterogeneous_gpus(cards: list[dict]) -> bool:
+    """Return True when 2+ selected GPUs have different models, architectures, or VRAM sizes."""
+    if len(cards) < 2:
+        return False
+    names = {re.sub(r"\s+", " ", str(g.get("name") or "")).strip().lower() for g in cards if g.get("name")}
+    if len(names) > 1:
+        return True
+    devs = {str(g.get("device_hex") or "").upper() for g in cards if g.get("device_hex")}
+    if len(devs) > 1:
+        return True
+    vrams = [float(g.get("vram_total_mib") or 0.0) for g in cards if float(g.get("vram_total_mib") or 0.0) > 0]
+    if len(vrams) >= 2 and (max(vrams) - min(vrams)) > 512.0:
+        return True
+    return False
+
+
+def compute_heterogeneous_split(cards: list[dict], *, reserve_mib: int = 768) -> dict[str, Any]:
+    """Compute proportional VRAM tensor-split, CUDA_VISIBLE_DEVICES & max_memory for same or mixed GPUs."""
+    if not cards:
+        return {
+            "gpu_count": 0,
+            "heterogeneous": False,
+            "has_volta": False,
+            "cuda_visible_devices": "",
+            "tensor_split_mib": [],
+            "tensor_split_arg": "",
+            "tensor_split_ratios": [],
+            "max_memory": {},
+            "total_vram_gib": 0.0,
+            "free_vram_gib": 0.0,
+            "warnings": ["未选中可用显卡"],
+        }
+    hetero = is_heterogeneous_gpus(cards)
+    has_volta = any(
+        bool(g.get("volta_revive_supported"))
+        or any(k in str(g.get("name") or "").lower() for k in ("v100", "gv100", "titan v"))
+        for g in cards
+    )
+    has_blackwell = any(
+        any(k in str(g.get("name") or "").lower() for k in ("b100", "b200", "gb200", "5090", "5080", "5070", "5060"))
+        for g in cards
+    )
+    uuids = [str(g.get("gpu_uuid") or "").strip() for g in cards]
+    if uuids and all(u.lower().startswith("gpu-") for u in uuids) and len(set(uuids)) == len(cards):
+        cuda_vis = ",".join(uuids)
+    else:
+        cuda_vis = ",".join(str(g.get("index", i)) for i, g in enumerate(cards))
+
+    usable_mibs: list[int] = []
+    max_memory: dict[str, str] = {}
+    for local_idx, g in enumerate(cards):
+        free_m = float(g.get("vram_free_mib") or 0.0)
+        tot_m = float(g.get("vram_total_mib") or 0.0)
+        base_m = free_m if free_m > 0 else max(0.0, tot_m - reserve_mib)
+        w = max(256, int(base_m - reserve_mib)) if base_m > reserve_mib else max(0, int(base_m * 0.85))
+        usable_mibs.append(w)
+        max_gib = max(1, int(w // 1024)) if w >= 1024 else round(max(0.5, w / 1024.0), 1)
+        max_memory[str(local_idx)] = f"{max_gib}GiB"
+
+    total_w = max(1, sum(usable_mibs))
+    ratios = [round(w / total_w, 3) for w in usable_mibs]
+    warnings: list[str] = []
+    if hetero:
+        vram_vals = [float(g.get("vram_total_mib") or 0.0) for g in cards]
+        if vram_vals and max(vram_vals) - min(vram_vals) > 512.0:
+            warnings.append(
+                f"检测到异构混搭显存（{ ' + '.join(f'{round(v/1024, 1)}G' for v in vram_vals) }），"
+                f"GGUF 分层将按比例 {', '.join(f'{int(r*100)}%' for r in ratios)} 自动分配；"
+                "原装 vLLM 张量并行要求各卡对称切分，有效每卡容量将受限于最小显存卡。"
+            )
+        if has_volta:
+            warnings.append("混搭中包含 Tesla V100 (Volta sm_70)，已自动统一降级为 FP16 并禁用 BF16/FA2 防止内核崩溃。")
+        if has_volta and has_blackwell:
+            warnings.append("Volta (sm_70) 与 Blackwell (sm_100/sm_120) 架构跨度极大，建议使用 GGUF 比例分层而非 vLLM TP。")
+
+    return {
+        "gpu_count": len(cards),
+        "heterogeneous": hetero,
+        "has_volta": has_volta,
+        "has_blackwell": has_blackwell,
+        "cuda_visible_devices": cuda_vis,
+        "tensor_split_mib": usable_mibs,
+        "tensor_split_arg": ",".join(str(x) for x in usable_mibs) if len(cards) > 1 and min(usable_mibs) > 0 else "",
+        "tensor_split_ratios": ratios,
+        "max_memory": max_memory,
+        "total_vram_gib": round(sum(float(g.get("vram_total_mib") or 0.0) for g in cards) / 1024.0, 2),
+        "free_vram_gib": round(sum(float(g.get("vram_free_mib") or 0.0) for g in cards) / 1024.0, 2),
+        "warnings": warnings,
+    }
+
+
+def test_multi_gpu_configuration(
+    hw: dict[str, Any],
+    gpu_ids: str | None = None,
+    engine: str = "standard",
+) -> dict[str, Any]:
+    """Verify multi-GPU & mixed/heterogeneous GPU readiness, proportional split, and live device health."""
+    if hw.get("is_apple_silicon"):
+        return {
+            "ok": True,
+            "heterogeneous": False,
+            "gpu_count": 1,
+            "total_vram_gib": float(hw.get("total_vram_gib") or 0.0),
+            "free_vram_gib": float(hw.get("free_vram_gib") or 0.0),
+            "selected_gpus": hw.get("gpus") or [],
+            "cuda_visible_devices": "",
+            "tensor_split": "",
+            "max_memory": {},
+            "recommended_strategy": "Apple Metal 统一内存直连",
+            "checks": [{"name": "Apple Silicon Metal", "ok": True, "detail": "统一内存原生加速已就绪"}],
+            "warnings": [],
+            "summary": "Apple Silicon 统一内存已就绪。",
+        }
+
+    all_gpus = hw.get("gpus") or []
+    if not all_gpus or hw.get("gpu_driver_degraded"):
+        return {
+            "ok": False,
+            "heterogeneous": False,
+            "gpu_count": 0,
+            "total_vram_gib": 0.0,
+            "free_vram_gib": 0.0,
+            "selected_gpus": [],
+            "cuda_visible_devices": "",
+            "tensor_split": "",
+            "max_memory": {},
+            "recommended_strategy": "已阻止回退 CPU",
+            "checks": [{"name": "GPU 可用性", "ok": False, "detail": "未检测到可用 GPU 加速环境，已阻止回退至 CPU，请先检查显卡驱动/CUDA"}],
+            "warnings": ["未检测到可用 GPU 加速环境，已阻止回退至 CPU，请先检查显卡驱动/CUDA"],
+            "summary": "未检测到可用 GPU 加速环境，已阻止回退至 CPU，请先检查显卡驱动/CUDA",
+        }
+
+    try:
+        sub_hw = selected_hardware(hw, gpu_ids)
+    except ValueError as exc:
+        return {
+            "ok": False,
+            "heterogeneous": False,
+            "gpu_count": 0,
+            "total_vram_gib": 0.0,
+            "free_vram_gib": 0.0,
+            "selected_gpus": [],
+            "cuda_visible_devices": "",
+            "tensor_split": "",
+            "max_memory": {},
+            "recommended_strategy": "",
+            "checks": [{"name": "显卡编号校验", "ok": False, "detail": str(exc)}],
+            "warnings": [str(exc)],
+            "summary": str(exc),
+        }
+
+    cards = launch_cards(sub_hw)
+    split = compute_heterogeneous_split(cards)
+    checks: list[dict[str, Any]] = []
+    warnings = list(split["warnings"])
+
+    checks.append({
+        "name": "显存总量与空闲",
+        "ok": split["free_vram_gib"] >= 0.8,
+        "detail": f"共 {len(cards)} 张卡 · 空闲 {split['free_vram_gib']:.1f} / 总计 {split['total_vram_gib']:.1f} GiB",
+    })
+    if len(cards) > 1:
+        low_cards = [f"GPU {c['index']} ({round(float(c.get('vram_free_mib') or 0)/1024, 1)}G)" for c in cards if float(c.get("vram_free_mib") or 0) <= 768]
+        checks.append({
+            "name": "按显存比例自动分层",
+            "ok": not low_cards,
+            "detail": (
+                f"部分显卡空闲显存过低：{', '.join(low_cards)}，请先一键清空显存"
+                if low_cards
+                else f"--tensor-split {split['tensor_split_arg']}（比例 {' : '.join(str(int(round(r*100))) + '%' for r in split['tensor_split_ratios'])}）"
+            ),
+        })
+        if low_cards:
+            warnings.append(f"以下显卡空闲显存不足 0.8 GiB：{', '.join(low_cards)}")
+
+    # Optional fast live nvidia-smi reachability check on selected indices
+    nvsmi_bin = None
+    try:
+        from .hardware import _resolve_nvidia_smi
+        nvsmi_bin = _resolve_nvidia_smi()
+    except Exception:
+        nvsmi_bin = None
+    if nvsmi_bin and cards:
+        idx_csv = ",".join(str(c["index"]) for c in cards)
+        try:
+            r = subprocess.run(
+                [nvsmi_bin, "-i", idx_csv, "--query-gpu=index,name,memory.free,temperature.gpu", "--format=csv,noheader,nounits"],
+                capture_output=True, text=True, errors="replace", timeout=4,
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+            )
+            if r.returncode == 0 and r.stdout.strip():
+                checks.append({
+                    "name": "NVML 实时设备握手",
+                    "ok": True,
+                    "detail": f"已实时验证 {len(r.stdout.strip().splitlines())} 张目标显卡在线响应",
+                })
+        except Exception:
+            pass
+
+    if split["has_volta"]:
+        checks.append({
+            "name": "V100 (Volta sm_70) 兼容保护",
+            "ok": True,
+            "detail": "已自动锁定 FP16 / 禁用 BF16 与 FA2",
+        })
+
+    all_ok = all(c["ok"] for c in checks) and len(cards) >= 1
+    if len(cards) == 1:
+        strat = f"单卡独占（GPU {cards[0]['index']} · {cards[0]['name']}）"
+    elif split["heterogeneous"]:
+        strat = f"异构多卡比例分层（GGUF --tensor-split {split['tensor_split_arg']} + max_memory）"
+    elif engine == "vllm":
+        strat = f"对称多卡张量并行（TP={len(cards)} · CUDA_VISIBLE_DEVICES={split['cuda_visible_devices']}）"
+    else:
+        strat = f"多卡显存比例分层（{len(cards)} 卡 · --tensor-split {split['tensor_split_arg']}）"
+
+    summary = (
+        f"验证通过：{len(cards)} 张{'异构混搭' if split['heterogeneous'] else '同构'}显卡就绪 · {strat}"
+        if all_ok
+        else f"验证发现异常：{warnings[0] if warnings else '请检查选中显卡状态'}"
+    )
+    return {
+        "ok": all_ok,
+        "heterogeneous": split["heterogeneous"],
+        "has_volta": split["has_volta"],
+        "gpu_count": len(cards),
+        "total_vram_gib": split["total_vram_gib"],
+        "free_vram_gib": split["free_vram_gib"],
+        "selected_gpus": [
+            {
+                "index": c["index"],
+                "name": c["name"],
+                "vram_total_gib": round(float(c.get("vram_total_mib") or 0) / 1024.0, 1),
+                "vram_free_gib": round(float(c.get("vram_free_mib") or 0) / 1024.0, 1),
+                "gpu_uuid": c.get("gpu_uuid") or "",
+                "volta": bool(c.get("volta_revive_supported")),
+            }
+            for c in cards
+        ],
+        "cuda_visible_devices": split["cuda_visible_devices"],
+        "tensor_split": split["tensor_split_arg"],
+        "tensor_split_ratios": split["tensor_split_ratios"],
+        "max_memory": split["max_memory"],
+        "recommended_strategy": strat,
+        "checks": checks,
+        "warnings": warnings,
+        "summary": summary,
+    }
 
 
 _PLACEMENT_ARG = re.compile(r"(?:^|\s)(?:--(?:split-mode|tensor-split|device|main-gpu)|-sm|-ts|-dev|-mg)(?:=|\s|$)")
@@ -140,7 +391,7 @@ def layer_args(cards: list[dict], caps: set[str], extra: str, explicit: bool) ->
             return []
     if not {"--split-mode", "--tensor-split"} <= caps:
         if explicit:
-            raise ValueError("当前引擎没有报告多卡分层能力，请升级通用引擎或选择单卡。")
+            raise ValueError("当前引擎没有报告多卡分层能力，请升级原装 llama.cpp 或选择单卡。")
         return []
     # Leave space on each card for CUDA state, compute buffers, and the desktop.
     weights = [int(g.get("vram_free_mib") or 0) - 768 for g in cards]

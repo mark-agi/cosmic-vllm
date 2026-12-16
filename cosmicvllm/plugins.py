@@ -14,11 +14,18 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from .config import IS_WINDOWS, CosmicConfig, default_data_dir, has_multi_turboquant
+from .config import IS_WINDOWS, CosmicConfig, default_data_dir, default_runtimes_dir, has_multi_turboquant
 from .drivers import driver_ready, open_module_blocked, plan_driver
 from .engines.adapters import resolve_edition
-from .hardware import detect_volta_gpu, get_hardware_snapshot, parse_driver_num
-from .runtimes import _scrub_runtime_log
+from .hardware import (
+    _CUDA_ENV_CACHE,
+    check_v100_driver_compatibility,
+    detect_cuda_environment,
+    detect_volta_gpu,
+    get_hardware_snapshot,
+    parse_driver_num,
+)
+from .runtimes import _restore_linux_sonames, _scrub_runtime_log, clear_runtime_caches, install_engine_async, probe_cosmic_hyper_status
 
 TODESK_LINUX_DEB_URL = "https://dl.todesk.com/linux/todesk-v4.7.2.0-amd64.deb"
 TODESK_WINDOWS_URL = "https://dl.todesk.com/windows/ToDesk_Setup.exe"
@@ -514,39 +521,47 @@ def get_doctor_report(cfg: CosmicConfig, hw: dict[str, Any], edition: str | None
             })
 
         if hw.get("gpu_inventory_complete") is False:
-            checks.append({"id":"driver", "title":"NVIDIA 驱动", "status":"warn",
-                           "value":"设备枚举不完整，请重新检测。", "action":"check_hardware"})
+            checks.append({"id": "nvidia_driver", "title": "NVIDIA 显卡驱动", "status": "warn",
+                           "value": "设备枚举不完整，请重新检测。", "action": "check_hardware"})
         elif hw.get("unavailable_gpus"):
-            checks.append({"id":"driver", "title":"NVIDIA 官方驱动 & CUDA", "status":"warn",
-                "value":" · ".join(f"{g['name']} {g.get('reason', '驱动未就绪')}" for g in hw["unavailable_gpus"]),
-                "action":"install_driver"})
+            checks.append({"id": "nvidia_driver", "title": "NVIDIA 显卡驱动", "status": "warn",
+                "value": " · ".join(f"{g['name']} {g.get('reason', '驱动未就绪')}" for g in hw["unavailable_gpus"]),
+                "action": "install_driver"})
         elif driver_ready(hw, ed):
-            note = ""
-            if ed == "linux" and drv_num < 550.0:
-                note = "（可选升级 550+）"
+            mode_tag = f" · {hw.get('driver_mode')}" if hw.get("driver_mode") else ""
             checks.append({
-                "id": "driver",
-                "title": "NVIDIA 官方驱动 & CUDA",
+                "id": "nvidia_driver",
+                "title": "NVIDIA 显卡驱动",
                 "status": "ok",
-                "value": f"Driver {drv_str} (CUDA {hw.get('cuda_version') or '12/13'}) · 已就绪{note}",
+                "value": f"Driver {drv_str}{mode_tag} · 已就绪",
                 "action": None,
             })
         elif drv_num > 0:
+            v100_c = check_v100_driver_compatibility(hw, ed)
             checks.append({
-                "id": "driver",
-                "title": "NVIDIA 驱动需要核对",
+                "id": "nvidia_driver",
+                "title": "NVIDIA 显卡驱动",
                 "status": "warn",
-                "value": f"当前 {drv_str}，请检查全部显卡与驱动的兼容性。",
+                "value": v100_c["warning"] if (v100_c.get("has_volta") and v100_c.get("warning")) else f"当前 Driver {drv_str}，建议升级至 R550+ 驱动",
                 "action": "upgrade_driver",
             })
         else:
             checks.append({
-                "id": "driver",
-                "title": "NVIDIA 驱动未检测到",
+                "id": "nvidia_driver",
+                "title": "NVIDIA 显卡驱动",
                 "status": "warn",
-                "value": "请先检测所有显卡，再确认驱动方案。",
-                "action": "upgrade_driver",
+                "value": "未检测到 NVIDIA 显卡驱动，请先安装官方驱动。",
+                "action": "install_driver",
             })
+
+        cuda_env = detect_cuda_environment(cfg=cfg, hw=hw, edition=ed)
+        checks.append({
+            "id": "cuda_toolkit",
+            "title": "CUDA 计算环境",
+            "status": "ok" if cuda_env.get("ready") or cuda_env.get("status") == "idle" else "warn",
+            "value": str(cuda_env.get("status_label") or cuda_env.get("message") or "未检测到 CUDA"),
+            "action": None if cuda_env.get("ready") else "install_cuda",
+        })
 
         ram_tot = ram.get("total_gib", 0)
         ram_status = "ok" if ram_tot >= 32 else "warn"
@@ -684,11 +699,12 @@ def get_addons(cfg: CosmicConfig, hw: dict[str, Any], edition: str | None = None
 
     core_ready = bool(bins.get("freetoken") or bins.get("strata") or bins.get("llamacpp"))
     tq_ready = bool(tq_installed or core_ready)
+    cuda_env = detect_cuda_environment(cfg=cfg, hw=hw, edition=ed)
     addons: list[dict[str, Any]] = [
         {
             "id": component["id"],
             "name": component["name"],
-            "category": "Linux 可选组件",
+            "category": "硬件插件",
             "installed": component["installed"] if ed == "linux" else False,
             "active": component["active"] if ed == "linux" else False,
             "required": False,
@@ -706,19 +722,36 @@ def get_addons(cfg: CosmicConfig, hw: dict[str, Any], edition: str | None = None
     addons += [
         {
             "id": "nvidia_driver",
-            "name": "NVIDIA CUDA 显卡驱动套件",
-            "category": "官方底层驱动",
-            "installed": drv_ok,
+            "name": "NVIDIA 显卡驱动",
+            "category": "独立底层环境",
+            "installed": drv_ok or bool(hw.get("driver_installed")),
             "available_on_edition": True,
             "linux_only": False,
             "requires_sudo": ed == "linux",
             "summary": (
-                f"已识别全部显卡，当前驱动 {hw.get('driver_version')}。"
-                if drv_ok else "将核对所有显卡，包括已接入但驱动尚不可用的设备。"
+                f"已安装 Driver {hw.get('driver_version')}，全部显卡正常。"
+                if drv_ok else (
+                    f"已检测到 Driver {hw.get('driver_version')}，请检查与当前显卡的兼容性。"
+                    if hw.get("driver_installed")
+                    else "未检测到 NVIDIA 显卡驱动。"
+                )
             ),
-            "action_label": "重新检查驱动" if drv_ok else "检查驱动兼容性",
+            "action_label": "切换 / 修复驱动" if (drv_ok or hw.get("driver_installed")) else "安装 NVIDIA 驱动",
             "command": "",
             "download_url": "https://www.nvidia.cn/drivers/unix/" if ed == "linux" else "https://www.nvidia.cn/drivers/lookup/",
+        },
+        {
+            "id": "cuda_toolkit",
+            "name": "CUDA 计算环境",
+            "category": "独立底层环境",
+            "installed": bool(cuda_env.get("ready") or cuda_env.get("runtime_ready")),
+            "available_on_edition": True,
+            "linux_only": False,
+            "requires_sudo": False,
+            "summary": str(cuda_env.get("message") or ""),
+            "action_label": "切换 / 修复 CUDA" if cuda_env.get("runtime_ready") else "一键安装 CUDA 环境",
+            "command": "",
+            "download_url": "https://developer.nvidia.com/cuda-downloads",
         },
         {
             "id": "todesk_addon",
@@ -986,6 +1019,347 @@ def install_addon(
     }
 
 
+def execute_env_action(
+    target: str,
+    action: str,
+    cfg: CosmicConfig,
+    hw: dict[str, Any],
+    *,
+    config_store: Any = None,
+    edition: str | None = None,
+    version: str = "",
+    cuda_path: str = "",
+    sudo_password: str = "",
+    driver_plan: str = "",
+    is_remote: bool = False,
+) -> dict[str, Any]:
+    """Independent 1-click install / switch / repair / uninstall handler for NVIDIA Driver vs CUDA Toolkit."""
+    ed = resolve_edition(edition)
+    real_os = platform.system().lower()
+    tgt = (target or "").strip().lower()
+    act = (action or "").strip().lower()
+
+    if tgt == "nvidia_driver":
+        if act == "repair":
+            fresh_hw = get_hardware_snapshot(force=True)
+            rep = check_nvidia_driver(fresh_hw, edition=ed)
+            return {
+                "ok": bool(rep.get("ok") or rep.get("driver_installed")),
+                "target": tgt,
+                "action": act,
+                "driver_report": rep,
+                "message": rep.get("message") or "已完成 NVIDIA 显卡驱动刷新与复检。",
+            }
+        if act in ("install", "switch"):
+            if ed == "linux" and real_os == "linux" and driver_plan:
+                return install_addon(
+                    "nvidia_driver", cfg, edition=ed, sudo_password=sudo_password,
+                    is_remote=is_remote, driver_plan=driver_plan,
+                )
+            fresh_hw = get_hardware_snapshot(force=True)
+            rep = check_nvidia_driver(fresh_hw, edition=ed)
+            if ed == "windows":
+                v100_c = check_v100_driver_compatibility(fresh_hw, "windows")
+                hint = (
+                    f"检测到 V100，推荐安装 {v100_c['recommended_series']}。"
+                    if v100_c.get("has_volta")
+                    else "已打开 NVIDIA Windows 官方驱动下载页（推荐 R550 / R566 / R572+）。"
+                )
+                return {
+                    "ok": True,
+                    "target": tgt,
+                    "action": act,
+                    "open_url": "https://www.nvidia.cn/drivers/lookup/",
+                    "driver_report": rep,
+                    "message": hint,
+                }
+            return {
+                "ok": bool(rep.get("can_install") or rep.get("ok")),
+                "target": tgt,
+                "action": act,
+                "driver_report": rep,
+                "message": rep.get("message") or "请先确认匹配的 Linux 驱动版本方案。",
+            }
+        if act == "uninstall":
+            if ed == "windows":
+                return {
+                    "ok": True,
+                    "target": tgt,
+                    "action": act,
+                    "manual_required": True,
+                    "command": "appwiz.cpl",
+                    "message": "Windows 卸载显卡驱动需在「控制面板 → 卸载程序」或 DDU 安全模式执行，避免黑屏失联。",
+                }
+            return {
+                "ok": True,
+                "target": tgt,
+                "action": act,
+                "manual_required": True,
+                "command": "sudo apt-get purge -y 'nvidia-driver-*' 'libnvidia-*' && sudo apt-get autoremove -y",
+                "message": "为防止远程失联，Linux 卸载显卡驱动请在本机终端确认执行上述命令后重启。",
+            }
+        raise ValueError(f"不支持的驱动操作: {action}")
+
+    if tgt == "cuda_toolkit":
+        if act == "switch":
+            chosen_path = (cuda_path or "").strip()
+            chosen_ver = (version or "").strip()
+            if chosen_path and not os.path.isdir(chosen_path):
+                raise ValueError(f"指定的 CUDA 目录不存在：{chosen_path}")
+            if config_store is not None:
+                config_store.update({
+                    "preferred_cuda_path": chosen_path,
+                    "preferred_cuda_version": chosen_ver,
+                })
+                cfg = config_store.config
+            _CUDA_ENV_CACHE.update(ts=0.0, key="", data=None)
+            clear_runtime_caches()
+            cuda_env = detect_cuda_environment(cfg=cfg, hw=hw, edition=ed, force=True)
+            return {
+                "ok": True,
+                "target": tgt,
+                "action": act,
+                "cuda_env": cuda_env,
+                "message": (
+                    f"已切换 CUDA 环境至 {chosen_path or chosen_ver or '系统默认'}。"
+                ),
+            }
+        if act == "repair":
+            _CUDA_ENV_CACHE.update(ts=0.0, key="", data=None)
+            clear_runtime_caches()
+            if real_os == "linux":
+                std_dir = default_runtimes_dir() / "standard"
+                if std_dir.is_dir():
+                    _restore_linux_sonames(std_dir)
+            cuda_env = detect_cuda_environment(cfg=cfg, hw=hw, edition=ed, force=True)
+            return {
+                "ok": bool(cuda_env.get("runtime_ready")),
+                "target": tgt,
+                "action": act,
+                "cuda_env": cuda_env,
+                "message": (
+                    f"CUDA 环境修复并复检完成：{cuda_env.get('status_label')}"
+                    if cuda_env.get("runtime_ready")
+                    else "复检仍未检测到 CUDA 运行库，请点击「安装 CUDA」部署运行环境。"
+                ),
+            }
+        if act == "install":
+            # Deploy Cosmic bundled CUDA runtime via standard runtime OR open official Toolkit download
+            bins = cfg.resolved_binaries()
+            if not bins.get("llamacpp"):
+                res = install_engine_async("standard", cfg)
+                _CUDA_ENV_CACHE.update(ts=0.0, key="", data=None)
+                return {
+                    "ok": bool(res.get("ok")),
+                    "target": tgt,
+                    "action": act,
+                    "message": "已开始自动部署内置 CUDA 推理运行库（无需手动配置环境变量）。",
+                    "open_url": "https://developer.nvidia.com/cuda-downloads",
+                }
+            return {
+                "ok": True,
+                "target": tgt,
+                "action": act,
+                "open_url": "https://developer.nvidia.com/cuda-downloads",
+                "message": "内置 CUDA 推理运行库已就绪；如需完整 nvcc 编译器，已为你打开官方 CUDA Toolkit 下载页。",
+            }
+        if act == "uninstall":
+            removed = False
+            cuda_managed = default_runtimes_dir() / "cuda"
+            if cuda_managed.is_dir():
+                shutil.rmtree(cuda_managed, ignore_errors=True)
+                removed = True
+            if config_store is not None:
+                config_store.update({"preferred_cuda_path": "", "preferred_cuda_version": ""})
+                cfg = config_store.config
+            _CUDA_ENV_CACHE.update(ts=0.0, key="", data=None)
+            clear_runtime_caches()
+            cuda_env = detect_cuda_environment(cfg=cfg, hw=hw, edition=ed, force=True)
+            return {
+                "ok": True,
+                "target": tgt,
+                "action": act,
+                "cuda_env": cuda_env,
+                "message": (
+                    "已卸载托管 CUDA 运行库并重置自定义 CUDA 路径。"
+                    if removed
+                    else "已重置自定义 CUDA 路径配置（系统全局 CUDA Toolkit 如需彻底移除请在系统包管理器卸载）。"
+                ),
+            }
+        raise ValueError(f"不支持的 CUDA 操作: {action}")
+
+    raise ValueError(f"未知环境目标: {target}")
+
+
+def get_companion_tools(cfg: CosmicConfig, edition: str | None = None) -> list[dict[str, Any]]:
+    """Detect & expose one-click AI ecosystem companion tools (Cosmic Bots, CC Switch, ChatGPT/Codex, ToDesk, Tailscale)."""
+    ed = resolve_edition(edition)
+    td = _detect_todesk(ed)
+    ts = get_tailscale_status(cfg)
+
+    # 1. Cosmic Bots
+    cb_candidates = (
+        ["/Applications/Cosmic Bots.app", os.path.expanduser("~/Applications/Cosmic Bots.app")]
+        if ed == "macos"
+        else (
+            [
+                os.path.expandvars(r"%LOCALAPPDATA%\Programs\Cosmic Bots\Cosmic Bots.exe"),
+                r"C:\Program Files\Cosmic Bots\Cosmic Bots.exe",
+            ]
+            if ed == "windows"
+            else ["/opt/Cosmic Bots/cosmic-bots", "/usr/bin/cosmic-bots", os.path.expanduser("~/Applications/CosmicBots.AppImage")]
+        )
+    )
+    cb_found = next((p for p in cb_candidates if p and os.path.exists(p)), None) or shutil.which("cosmic-bots")
+
+    # 2. CC Switch (AI Coding Tool Config Switcher)
+    cc_candidates = (
+        ["/Applications/CC Switch.app", os.path.expanduser("~/Applications/CC Switch.app")]
+        if ed == "macos"
+        else (
+            [
+                os.path.expandvars(r"%LOCALAPPDATA%\Programs\cc-switch\CC Switch.exe"),
+                r"C:\Program Files\CC Switch\CC Switch.exe",
+            ]
+            if ed == "windows"
+            else ["/usr/bin/cc-switch", "/usr/local/bin/cc-switch"]
+        )
+    )
+    cc_found = next((p for p in cc_candidates if p and os.path.exists(p)), None) or shutil.which("cc-switch") or shutil.which("ccswitch")
+
+    # 3. ChatGPT Desktop / OpenAI Codex CLI
+    gpt_candidates = (
+        ["/Applications/ChatGPT.app", os.path.expanduser("~/Applications/ChatGPT.app")]
+        if ed == "macos"
+        else (
+            [os.path.expandvars(r"%LOCALAPPDATA%\Programs\ChatGPT\ChatGPT.exe")]
+            if ed == "windows"
+            else []
+        )
+    )
+    codex_bin = shutil.which("codex")
+    gpt_found = next((p for p in gpt_candidates if p and os.path.exists(p)), None) or codex_bin
+
+    return [
+        {
+            "id": "cosmic_bots",
+            "name": "Cosmic Bots",
+            "category": "ai_app",
+            "installed": bool(cb_found),
+            "binary": cb_found,
+            "summary": "全端个人 AI 工作台，无缝直连本机 Cosmic vLLM 算力节点。",
+            "action_label": "已安装" if cb_found else "一键下载安装",
+            "download_url": "https://cosmicagi.cn/software#cosmic-story",
+            "can_auto_install": False,
+        },
+        {
+            "id": "cc_switch",
+            "name": "CC Switch",
+            "category": "ai_app",
+            "installed": bool(cc_found),
+            "binary": cc_found,
+            "summary": "一键切换 Claude Code / Codex / OpenCode / 本地 Cosmic vLLM API 配置。",
+            "action_label": "已安装" if cc_found else "一键安装 / 下载",
+            "download_url": "https://github.com/farion1231/cc-switch/releases/latest",
+            "can_auto_install": ed == "macos" and bool(shutil.which("brew")),
+        },
+        {
+            "id": "chatgpt_codex",
+            "name": "ChatGPT / Codex CLI",
+            "category": "ai_app",
+            "installed": bool(gpt_found),
+            "binary": gpt_found,
+            "summary": "ChatGPT 桌面端与 OpenAI Codex CLI 编程助手，支持一键接入本地 API。",
+            "action_label": "已安装" if gpt_found else ("一键装 Codex CLI" if shutil.which("npm") else "官方下载"),
+            "download_url": "https://chatgpt.com/download",
+            "can_auto_install": bool(shutil.which("npm")),
+        },
+        {
+            "id": "todesk",
+            "name": "ToDesk 远控",
+            "category": "ops_tool",
+            "installed": bool(td.get("installed")),
+            "binary": td.get("binary"),
+            "summary": str(td.get("note") or "远程桌面控制工具，方便随时维护算力机。"),
+            "action_label": "已安装" if td.get("installed") else "一键安装",
+            "download_url": TODESK_WINDOWS_URL if ed == "windows" else (TODESK_LINUX_DEB_URL if ed == "linux" else "https://www.todesk.com/download.html"),
+            "can_auto_install": ed in ("windows", "linux"),
+        },
+        {
+            "id": "tailscale",
+            "name": "Tailscale 组网",
+            "category": "ops_tool",
+            "installed": bool(ts.get("installed")),
+            "binary": ts.get("ip"),
+            "summary": str(ts.get("note") or "安全点对点私有组网，多机直连调用本地大模型。"),
+            "action_label": "已连接" if ts.get("connected") else ("已安装" if ts.get("installed") else "一键下载"),
+            "download_url": "https://tailscale.com/download",
+            "can_auto_install": False,
+        },
+    ]
+
+
+def install_companion_tool(tool_id: str, cfg: CosmicConfig, edition: str | None = None, sudo_password: str = "", is_remote: bool = False) -> dict[str, Any]:
+    """Install or launch download for a companion tool in the AI Toolbox."""
+    ed = resolve_edition(edition)
+    tid = (tool_id or "").strip().lower()
+    if tid == "todesk":
+        return install_addon("todesk", cfg, edition=ed, sudo_password=sudo_password, is_remote=is_remote)
+
+    tools = {t["id"]: t for t in get_companion_tools(cfg, ed)}
+    item = tools.get(tid)
+    if not item:
+        raise ValueError(f"未知工具: {tool_id}")
+
+    if tid == "chatgpt_codex" and shutil.which("npm"):
+        task = ADDON_TASKS.create("chatgpt_codex", "安装 OpenAI Codex CLI")
+        task_id = task["id"]
+
+        def _worker() -> None:
+            try:
+                ADDON_TASKS.update(task_id, progress=30, message="正在通过 npm 安装 @openai/codex …")
+                r = subprocess.run(
+                    [shutil.which("npm") or "npm", "install", "-g", "@openai/codex"],
+                    capture_output=True, text=True, errors="replace", timeout=240,
+                    creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+                )
+                if r.returncode != 0:
+                    raise RuntimeError((r.stderr or r.stdout or "npm install 失败")[-240:])
+                ADDON_TASKS.update(task_id, status="completed", progress=100, message="Codex CLI 安装完成！", append_log="codex CLI installed")
+            except Exception as e:
+                ADDON_TASKS.update(task_id, status="failed", progress=0, message=f"安装失败: {e}", append_log=str(e))
+
+        threading.Thread(target=_worker, daemon=True).start()
+        return {"ok": True, "task": task, "open_url": item["download_url"], "message": "已启动 Codex CLI 一键安装，同时提供 ChatGPT 桌面端官网链接。"}
+
+    if tid == "cc_switch" and ed == "macos" and shutil.which("brew"):
+        task = ADDON_TASKS.create("cc_switch", "安装 CC Switch")
+        task_id = task["id"]
+
+        def _brew_worker() -> None:
+            try:
+                ADDON_TASKS.update(task_id, progress=30, message="正在尝试安装 CC Switch …")
+                r = subprocess.run(
+                    [shutil.which("brew") or "brew", "install", "--cask", "cc-switch"],
+                    capture_output=True, text=True, errors="replace", timeout=240,
+                )
+                if r.returncode != 0:
+                    raise RuntimeError((r.stderr or r.stdout or "请使用官方 Release 安装包")[-220:])
+                ADDON_TASKS.update(task_id, status="completed", progress=100, message="CC Switch 安装完成！", append_log="cc-switch installed")
+            except Exception as e:
+                ADDON_TASKS.update(task_id, status="failed", progress=0, message=f"自动安装未命中，已提供官方下载页: {e}", append_log=str(e))
+
+        threading.Thread(target=_brew_worker, daemon=True).start()
+        return {"ok": True, "task": task, "open_url": item["download_url"], "message": "已尝试安装 CC Switch，如未安装完成可直接通过打开的官方发布页下载。"}
+
+    return {
+        "ok": True,
+        "tool_id": tid,
+        "open_url": item["download_url"],
+        "message": f"已为你打开 {item['name']} 官方最新下载页面。",
+    }
+
+
 def get_all_plugins(cfg: CosmicConfig, hw: dict[str, Any], edition: str | None = None) -> dict[str, Any]:
     ed = resolve_edition(edition)
     bins = cfg.resolved_binaries()
@@ -997,45 +1371,82 @@ def get_all_plugins(cfg: CosmicConfig, hw: dict[str, Any], edition: str | None =
     vr = get_volta_revive_status(hw, cfg=cfg, edition=ed)
     td = _detect_todesk(ed)
     addons = get_addons(cfg, hw, edition=ed)
+    cuda_env = detect_cuda_environment(cfg=cfg, hw=hw, edition=ed)
+    v100_compat = check_v100_driver_compatibility(hw, edition=ed)
+    hyper_probe = probe_cosmic_hyper_status(cfg, hw, force=False)
+    drv_ok = driver_ready(hw, ed)
+    drv_installed = bool(hw.get("driver_installed") or hw.get("driver_version"))
 
-    # Count essential missing items for the left-rail red notification badge
+    # Independent NVIDIA Driver status object (decoupled from CUDA Toolkit!)
+    nvidia_driver_status = {
+        "id": "nvidia_driver",
+        "applicable": ed != "macos" and not bool(hw.get("is_apple_silicon")),
+        "installed": drv_installed,
+        "ready": drv_ok,
+        "driver_version": hw.get("driver_version"),
+        "driver_mode": hw.get("driver_mode") or hw.get("nvidia_kernel_flavor"),
+        "gpu_count": int(hw.get("gpu_count") or len(hw.get("bare_gpus") or hw.get("gpus") or [])),
+        "compute_gpu_count": int(hw.get("compute_gpu_count") or len(hw.get("gpus") or [])),
+        "v100_compat": v100_compat,
+        "status": "ok" if drv_ok else ("warn" if drv_installed or hw.get("bare_gpus") else "idle"),
+        "status_label": (
+            f"Driver {hw.get('driver_version')} · 已就绪"
+            if drv_ok
+            else (
+                f"Driver {hw.get('driver_version')} · 需核对兼容"
+                if drv_installed
+                else ("未安装驱动" if hw.get("bare_gpus") else "无 NVIDIA GPU")
+            )
+        ),
+        "download_url": "https://www.nvidia.cn/drivers/unix/" if ed == "linux" else "https://www.nvidia.cn/drivers/lookup/",
+    }
+
+    # Count ONLY genuinely missing essential items (NEVER falsely flag already-installed NVIDIA driver or optional ToDesk!)
     pending_items: list[dict[str, str]] = []
     if ed == "macos":
-        if not bins.get("cosmic_mlx"):
+        if not core_ready:
             pending_items.append({
                 "id": "cosmic_turbo",
-                "name": "Cosmic 苹果极速引擎",
-                "reason": "一键安装 Apple Silicon 苹果生态极速推理核心（更省内存更快）",
+                "name": "推理核心",
+                "reason": "一键部署极速档推理核心",
             })
     else:
-        if not core_ready or not (bins.get("freetoken") and bins.get("strata")):
+        if not core_ready:
             pending_items.append({
                 "id": "cosmic_core",
-                "name": "Cosmic 专属加速引擎（极速狂飙 / 超级压缩）",
-                "reason": "一键自动安装专属引擎，释放满血出字速度与显存压缩",
+                "name": "基础推理核心",
+                "reason": "一键部署推理引擎即可加载本地模型",
             })
-        drv_check = next((c for c in doctor.get("checks", []) if c.get("id") == "driver"), None)
-        if drv_check and drv_check.get("status") != "ok":
+        has_nvidia_hw = bool(hw.get("bare_gpus") or hw.get("gpus"))
+        # Only flag driver missing when NVIDIA GPU exists AND driver is genuinely NOT installed or card unavailable
+        if has_nvidia_hw and (not drv_installed or bool(hw.get("unavailable_gpus")) or (v100_compat.get("has_volta") and not v100_compat.get("compatible"))):
             pending_items.append({
                 "id": "nvidia_driver",
-                "name": "NVIDIA CUDA 显卡驱动",
-                "reason": str(drv_check.get("value") or "建议升级至推荐驱动"),
-            })
-        if not td.get("installed"):
-            pending_items.append({
-                "id": "todesk_addon",
-                "name": "ToDesk 远程控制",
-                "reason": "推荐安装以便远程桌面维护",
+                "name": "NVIDIA 显卡驱动",
+                "reason": v100_compat.get("warning") or "检测到 NVIDIA 显卡但驱动未就绪",
             })
 
     return {
         "edition": ed,
         "doctor": doctor,
+        "nvidia_driver": nvidia_driver_status,
+        "cuda_toolkit": cuda_env,
+        "v100_optimizer": {
+            "has_volta": v100_compat["has_volta"],
+            "compatible": v100_compat["compatible"],
+            "status": v100_compat["status"],
+            "recommended_series": v100_compat["recommended_series"],
+            "warning": v100_compat["warning"],
+            "enforce_eager": bool(getattr(cfg, "v100_enforce_eager", True)),
+            "optimizations": v100_compat["optimizations"],
+        },
+        "cosmic_hyper_probe": hyper_probe,
         "tailscale": get_tailscale_status(cfg),
         "gpu_unlock": gu,
         "volta_revive": vr,
         "todesk": td,
         "addons": addons,
+        "companion_tools": get_companion_tools(cfg, edition=ed),
         "pending_required_count": len(pending_items),
         "pending_required_items": pending_items,
         "tasks": ADDON_TASKS.list_recent(),
