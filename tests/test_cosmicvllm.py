@@ -1635,8 +1635,8 @@ class CosmicVLLMV2Tests(unittest.TestCase):
         from cosmicvllm.api import _estimate_messages_prompt_tokens, _parse_semver
 
         # 1. Current version and semver comparison
-        self.assertEqual(__version__, "4.1.0")
-        self.assertGreater(_parse_semver("4.1.0"), _parse_semver("4.0.0"))
+        self.assertEqual(__version__, "4.1.1")
+        self.assertGreater(_parse_semver("4.1.1"), _parse_semver("4.1.0"))
         self.assertEqual(_parse_semver("v4.0.0"), (4, 0, 0))
 
         # 2. Desktop tray / auto-start / auto-restore config defaults & PATCH persistence

@@ -34,9 +34,9 @@ GPU_PROFILES: dict[str, dict[str, Any]] = {
     "tesla_p100_16g": {"name": "Tesla P100 16G", "group": "数据中心 / 企业级", "vram_gib": 16, "bw_gbs": 732, "tflops": 21, "gpu_unlock": False, "note": "Pascal 架构不支持 BF16，推荐 FP16"},
     "tesla_p40_24g": {"name": "Tesla P40 24G", "group": "数据中心 / 企业级", "vram_gib": 24, "bw_gbs": 346, "tflops": 47, "gpu_unlock": False, "note": "Pascal 架构老卡，仅适合轻量低并发推理"},
     "v100_16g": {"name": "Tesla V100 16G (PCIe)", "group": "数据中心 / 企业级", "vram_gib": 16, "bw_gbs": 900, "tflops": 112, "gpu_unlock": False, "volta_revive": True, "note": "Volta HBM2 900 GB/s · Linux 开启 Volta 复活必装插件可跑 CUDA 13 与 BF16/FP8/NVFP4"},
-    "v100_32g": {"name": "Tesla V100 32G (PCIe)", "group": "数据中心 / 企业级", "vram_gib": 32, "bw_gbs": 900, "tflops": 112, "gpu_unlock": False, "volta_revive": True, "hyper_core": True, "note": "Volta HBM2 900 GB/s · Linux 开启 Volta 复活 + 单卡极限专核，35B MoE 破 100 tok/s，27B NVFP4 达 130–200 tok/s"},
-    "v100_sxm2_16g": {"name": "Tesla V100 SXM2 16G (NVLink)", "group": "数据中心 / 企业级", "vram_gib": 16, "bw_gbs": 900, "tflops": 125, "gpu_unlock": False, "volta_revive": True, "note": "Volta NVLink 900 GB/s · Linux 开启 Volta 复活必装插件全面兼容最新框架与新精度"},
-    "v100_sxm2_32g": {"name": "Tesla V100 SXM2 32G (NVLink)", "group": "数据中心 / 企业级", "vram_gib": 32, "bw_gbs": 900, "tflops": 125, "gpu_unlock": False, "volta_revive": True, "hyper_core": True, "note": "Volta SXM2 满血版 · Linux 开启 Volta 复活 + 单卡极限专核，35B MoE 108–145 tok/s，27B NVFP4 最高 200+ tok/s"},
+    "v100_32g": {"name": "Tesla V100 32G (PCIe)", "group": "数据中心 / 企业级", "vram_gib": 32, "bw_gbs": 900, "tflops": 112, "gpu_unlock": False, "volta_revive": True, "hyper_core": True, "note": "Volta HBM2 900 GB/s · Linux 开启 V100 专属优化，35B MoE 纯显存实估 110–125 tok/s（单卡极限工具 27B 约 70–100 tok/s）"},
+    "v100_sxm2_16g": {"name": "Tesla V100 SXM2 16G (NVLink)", "group": "数据中心 / 企业级", "vram_gib": 16, "bw_gbs": 900, "tflops": 125, "gpu_unlock": False, "volta_revive": True, "note": "Volta NVLink 900 GB/s · 单卡实测 35B MoE 均速 61 / 峰值 70.3 tok/s（较主流快 2.4–2.8×）"},
+    "v100_sxm2_32g": {"name": "Tesla V100 SXM2 32G (NVLink)", "group": "数据中心 / 企业级", "vram_gib": 32, "bw_gbs": 900, "tflops": 125, "gpu_unlock": False, "volta_revive": True, "hyper_core": True, "note": "Volta SXM2 满血版 · Linux 开启 V100 专属优化，35B MoE 纯显存实估 115–130 tok/s（单卡极限工具 27B 约 70–100 tok/s）"},
     "a10_24g": {"name": "NVIDIA A10 24G", "group": "数据中心 / 企业级", "vram_gib": 24, "bw_gbs": 600, "tflops": 125, "gpu_unlock": False},
     "l4_24g": {"name": "NVIDIA L4 24G", "group": "数据中心 / 企业级", "vram_gib": 24, "bw_gbs": 300, "tflops": 121, "gpu_unlock": False},
     "l20_48g": {"name": "NVIDIA L20 48G", "group": "数据中心 / 企业级", "vram_gib": 48, "bw_gbs": 864, "tflops": 119, "gpu_unlock": False},
@@ -375,8 +375,8 @@ def estimate_hardware_performance(
                     mode_label = "适中模式"
                 elif mode_req == "cosmic_hyper":
                     if gpu.get("hyper_core") and not is_unified:
-                        # Calibrated against real V100-32G (Qwen3.8-27B NVFP4 ~130-200 tok/s, Qwen3.6-35B-A3B ~139 tok/s) & RTX 5090
-                        hyper_gain = 1.95 if (not is_moe and q_key in ("q2", "q4") and params_b <= 36) else (1.36 if is_moe else 1.25)
+                        # Calibrated against community V100-32G ninfer-v100 single-stream measurements (~65-100 tok/s on 27B NVFP4)
+                        hyper_gain = 1.78 if (not is_moe and q_key in ("q2", "q4") and params_b <= 36) else (1.18 if is_moe else 1.15)
                         single_tps *= hyper_gain
                         mode_label = "单卡极限工具"
                     else:
@@ -432,12 +432,16 @@ def estimate_hardware_performance(
             if mode_req == "auto":
                 if edition == "linux" and params_b >= 500 and ram_int >= 256:
                     eff_mode_moe = "cosmic_universe"
-                elif cov >= 0.65 and not is_unified:
+                elif cov >= 0.65 and not is_unified and not gpu.get("volta_revive"):
                     eff_mode_moe = "cosmic_turbo"
                 elif not is_unified:
                     eff_mode_moe = "cosmic_compress"
                 else:
                     eff_mode_moe = "cosmic_turbo"
+            elif mode_req in ("cosmic_turbo", "cosmic_hyper") and not is_unified and (gpu.get("volta_revive") or cov < 0.60):
+                # Physical calibration: Volta sm_70 & low-coverage (<60% VRAM) out-of-VRAM MoE route through
+                # dynamic hot-expert LRU compression (real measured: V100 16G 35B=61-70, 4070 12G 35B=43-53 tok/s)
+                eff_mode_moe = "cosmic_compress"
 
             GIB_TO_GB = 1.073741824
             lru_factor = min(1.0, max(0.0, (cov - 0.04) / 0.12)) if (not is_unified and usable_vram >= 8.0) else 0.0
@@ -459,20 +463,20 @@ def estimate_hardware_performance(
                 static_hit = min(0.95, 0.08 + 0.85 * (cov ** 0.72))
                 # High active-param giant MoE (e.g. 235B-A22B, 671B-A37B) touches more distinct experts per token -> slightly lower LRU locality
                 locality_scale = 0.86 if active_b >= 15.0 else 1.0
-                strata_hit = min(0.94, (0.66 + 0.28 * (cov ** 0.46)) * locality_scale)
+                strata_hit = min(0.93, (0.66 + 0.27 * (cov ** 0.46)) * locality_scale)
                 hit = static_hit + lru_factor * max(0.0, strata_hit - static_hit)
                 vram_hit_pct = round(hit * 100.0, 1)
                 gpu_bytes = active_gib * hit * GIB_TO_GB
                 miss_bytes = active_gib * (1.0 - hit) * GIB_TO_GB
-                t_gpu = gpu_bytes / max(vram_bw * 0.65, 10.0)
-                t_miss = miss_bytes / max(ram_eff * 1.18, 6.0)
+                t_gpu = gpu_bytes / max(vram_bw * 0.64, 10.0)
+                t_miss = miss_bytes / max(ram_eff * 1.14, 6.0)
                 t_pcie = (active_gib * 0.08 * (1.0 - hit) * GIB_TO_GB + 0.022) / pcie_eff
                 kv_bw = (vram_bw * 0.50) if vram_kv_alloc >= kv_per_stream_gib else ram_eff
                 t_kv = (kv_read_gib * 0.70 * GIB_TO_GB) / max(kv_bw, 6.0) + attn_pen
-                raw_tps = 1.0 / max(t_gpu + t_miss + t_pcie + t_kv + 0.0064, 0.0022)
-                draft_bonus = {"q2": 0.68, "q4": 0.18, "q8": 0.14, "fp16": 0.06}.get(q_key, 0.18)
+                raw_tps = 1.0 / max(t_gpu + t_miss + t_pcie + t_kv + 0.0068, 0.0023)
+                draft_bonus = {"q2": 0.68, "q4": 0.16, "q8": 0.13, "fp16": 0.06}.get(q_key, 0.16)
                 single_tps = raw_tps * (1.0 + lru_factor * draft_bonus)
-                mode_label = "适中模式 (动态热专家缓存)"
+                mode_label = "超极速模式 (热专家动态缓存)" if mode_req == "cosmic_turbo" else "适中模式 (动态热专家缓存)"
             elif eff_mode_moe == "cosmic_universe":
                 static_hit = min(0.95, 0.10 + 0.84 * (cov ** 0.68))
                 hit = static_hit
@@ -488,17 +492,17 @@ def estimate_hardware_performance(
                 single_tps = raw_tps * (1.26 if edition == "linux" else 1.0)
                 mode_label = "超级压缩模式"
             else:
-                hit = min(0.97, 0.16 + 0.84 * (cov ** 0.46))
+                hit = min(0.96, 0.16 + 0.82 * (cov ** 0.48))
                 vram_hit_pct = round(hit * 100.0, 1)
                 gpu_bytes = active_gib * hit * GIB_TO_GB
                 miss_bytes = active_gib * (1.0 - hit) * GIB_TO_GB
-                t_gpu = gpu_bytes / max(vram_bw * 0.72, 10.0)
-                t_miss = miss_bytes / max(ram_eff * 1.15, 6.0)
-                t_pcie = (active_gib * 0.05 * (1.0 - hit) * GIB_TO_GB + 0.018) / pcie_eff
-                kv_bw = (vram_bw * 0.55) if vram_kv_alloc >= kv_per_stream_gib else ram_eff
-                t_kv = (kv_read_gib * 0.65 * GIB_TO_GB) / max(kv_bw, 6.0) + attn_pen
-                raw_tps = 1.0 / max(t_gpu + t_miss + t_pcie + t_kv + 0.0032, 0.0022)
-                eff_spec = 1.0 + (spec["spec_mult"] - 1.0) * (0.48 + 0.80 * (hit ** 1.05))
+                t_gpu = gpu_bytes / max(vram_bw * 0.70, 10.0)
+                t_miss = miss_bytes / max(ram_eff * 1.08, 6.0)
+                t_pcie = (active_gib * 0.06 * (1.0 - hit) * GIB_TO_GB + 0.020) / pcie_eff
+                kv_bw = (vram_bw * 0.52) if vram_kv_alloc >= kv_per_stream_gib else ram_eff
+                t_kv = (kv_read_gib * 0.68 * GIB_TO_GB) / max(kv_bw, 6.0) + attn_pen
+                raw_tps = 1.0 / max(t_gpu + t_miss + t_pcie + t_kv + 0.0033, 0.0022)
+                eff_spec = 1.0 + (spec["spec_mult"] - 1.0) * (0.44 + 0.72 * (hit ** 1.05))
                 single_tps = raw_tps * eff_spec
                 mode_label = "超极速模式"
 

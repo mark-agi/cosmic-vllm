@@ -5,7 +5,7 @@
 **High-Speed Local, Cross-OS & Heterogeneous Multi-GPU AI Inference Runtime**  
 **面向个人工作站、二手算力显卡与异构多卡的高速本地 AI 推理运行时**
 
-[![Version](https://img.shields.io/badge/version-4.1.0-6366F1.svg)](https://github.com/mark-agi/cosmic-vllm)
+[![Version](https://img.shields.io/badge/version-4.1.1-6366F1.svg)](https://github.com/mark-agi/cosmic-vllm)
 [![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-06B6D4.svg)](#platform-support)
 [![Benchmarks](https://img.shields.io/badge/5--GPU%20Benchmark-14.87x%20Decode%20%7C%20120.6x%20Prefill-8B5CF6.svg)](docs/BENCHMARK_REPORT_EN.md)
 [![Tests](https://img.shields.io/badge/tests-265%20passing-10B981.svg)](#testing)
@@ -30,8 +30,8 @@ Mainstream local inference tools (`llama.cpp` / Ollama / LM Studio) collapse to 
   - **Windows V100 Native Support (v4.0.1)**：Automatically detects Windows + `sm_70`, routes MoE/12B+ models to native CUDA 12 `sm_70` Super Compress Core, and configures `vLLM` with `float16` + `XFORMERS` without needing Linux `LD_PRELOAD` layers.
 - **Heterogeneous Multi-GPU（跨代异构混搭）**：Pair **Tesla V100 16G (`sm_70`) + RTX 4070 12G (`sm_89`)** into **28 GB unified mixed VRAM** — turning single-card OOM on 27B Dense into **31.10 tok/s (32K Q4 KV)** and pushing 35B MoE to **105.80 tok/s & 4,092 tok/s prefill (`46.3×` vs single card)** where official `vLLM TP=2` refuses to run.
 - **Linux GPU Unlock**：Built-in power/clock unlocking (`RTX 4070 12G` sustained `216W`).
-- **v4.6 Silicon-Calibrated Calculator (v4.1.0)**：Calibrated against all 5 physical GPU rigs (`38.5% -> 7.85%` MAPE across 21 core points), with accurate homogeneous multi-GPU layer-split physics (fixing multi-card bandwidth overestimation on dual V100/RTX rigs) and heterogeneous multi-GPU (`extra_gpus`) prediction.
-- **Real-Time Dark Telemetry HUD & System Ops (v4.1.0)**：Live CPU/RAM/per-GPU VRAM/temperature/power monitoring, active GPU process inspector with **One-Click Clear All VRAM** and **One-Click Uninstall Background Programs**, whole-machine model scanning with restart persistence, independent NVIDIA Driver vs CUDA Toolkit checks, and a unified **Toolbox & AI Companion Library** (GPU Unlock, V100 Optimizer, Cosmic Bots, CC Switch, Codex CLI, Video/Multimodal Studio).
+- **v4.6 Silicon-Calibrated MoE-First Calculator (v4.1.1)**：Calibrated against all 5 physical GPU rigs (`38.5% -> 7.85%` MAPE across 21 core points), defaulting to sparse MoE models with accurate homogeneous multi-GPU & out-of-VRAM MoE hot-expert physics (e.g. single V100 16G 35B MoE `~61.5 tok/s`, Dual V100 32G 35B MoE `124.6 tok/s`, RTX 3080 20G 125B MoE `~90 tok/s`).
+- **Geek Telemetry History Table & Live Logs Console (v4.1.1)**：Theme-native (light/dark adaptive, zero forced dark box) real-time monitoring workstation with mini inline SVG sparklines, rolling timestamped hardware history table, structured live engine & API gateway logs, active GPU process table with **One-Click Clear All VRAM** and **One-Click Uninstall Background Programs**, whole-machine model scan with restart persistence, independent NVIDIA Driver vs CUDA checks, and unified **Toolbox & AI Companion Library**.
 
 ---
 

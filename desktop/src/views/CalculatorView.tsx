@@ -84,13 +84,13 @@ export const CalculatorView: React.FC<Props> = ({ hardware, edition, onRefreshDo
   const [concurrencyStr, setConcurrencyStr] = useState("1");
   const [contextTier, setContextTier] = useState<"min" | "mid" | "max">("mid");
   const [quantLevel, setQuantLevel] = useState<"q4" | "q8" | "fp16">("q4");
-  const [archFilter, setArchFilter] = useState<"all" | "dense" | "moe">("all");
+  const [archFilter, setArchFilter] = useState<"all" | "dense" | "moe">("moe");
   const [inferenceMode, setInferenceMode] = useState<
     "auto" | "cosmic_turbo" | "cosmic_compress" | "cosmic_hyper" | "cosmic_universe" | "standard" | "vllm"
   >("auto");
-  const [customParamsStr, setCustomParamsStr] = useState("27");
-  const [customIsMoe, setCustomIsMoe] = useState(false);
-  const [customActiveStr, setCustomActiveStr] = useState("");
+  const [customParamsStr, setCustomParamsStr] = useState("35");
+  const [customIsMoe, setCustomIsMoe] = useState(true);
+  const [customActiveStr, setCustomActiveStr] = useState("3");
   const [gpuUnlock, setGpuUnlock] = useState<boolean>(edition === "linux");
   const [onlyRunnable, setOnlyRunnable] = useState<boolean>(false);
 
@@ -496,9 +496,9 @@ export const CalculatorView: React.FC<Props> = ({ hardware, edition, onRefreshDo
             <div className="seg-pills" style={{ width: "100%" }}>
               {(
                 [
-                  { id: "all", label: "全部对比 (Dense + MoE)" },
+                  { id: "moe", label: "稀疏 MoE（推荐默认）" },
+                  { id: "all", label: "全部对比 (MoE + 稠密)" },
                   { id: "dense", label: "仅看稠密 Dense" },
-                  { id: "moe", label: "仅看稀疏 MoE" },
                 ] as const
               ).map((a) => (
                 <button
@@ -617,12 +617,12 @@ export const CalculatorView: React.FC<Props> = ({ hardware, edition, onRefreshDo
                 ? { color: "var(--warn)", border: "rgba(154, 85, 52, 0.28)", bg: "var(--warn-soft)", tag: "warn" }
                 : { color: "var(--danger)", border: "rgba(192, 57, 43, 0.28)", bg: "var(--danger-soft)", tag: "danger" };
         const quickSizes: { label: string; b: string; moe: boolean; active?: string }[] = [
-          { label: "5B 稠密", b: "5", moe: false },
-          { label: "12B 稠密", b: "12", moe: false },
+          { label: "35B MoE", b: "35", moe: true, active: "3" },
+          { label: "80B MoE", b: "80", moe: true, active: "6" },
+          { label: "125B MoE", b: "125", moe: true, active: "10" },
+          { label: "235B MoE", b: "235", moe: true, active: "22" },
+          { label: "671B MoE", b: "671", moe: true, active: "37" },
           { label: "27B 稠密", b: "27", moe: false },
-          { label: "42B 稠密", b: "42", moe: false },
-          { label: "110B MoE", b: "110", moe: true, active: "14" },
-          { label: "500B 大模", b: "500", moe: true, active: "36" },
         ];
         return (
           <section className="glass-card" style={{ padding: "18px 20px", display: "flex", flexDirection: "column", gap: 14 }}>
