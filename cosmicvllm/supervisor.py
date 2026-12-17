@@ -180,10 +180,25 @@ def diagnose_load_failure(
     """Inspect captured stderr/stdout tail and return (human_readable_advice, last_error_lines)."""
     non_empty = [ln.strip() for ln in logs if ln and ln.strip()]
     tail = non_empty[-10:]
-    blob = "\n".join(non_empty[-45:]).lower()
-
-    advice = ""
+    relevant = [line for line in non_empty[-45:] if not any(
+        marker in line for marker in ("运行参数:", "自动显存/内存规划:", "正在以 [")
+    )]
+    diagnostics = [line.lower() for line in relevant]
+    failures = [line for line in diagnostics if re.search(
+        r"error|failed|not supported|unsupported|only supported|cannot|minimum capability|requires|fatal|exception|incompatible|not found|invalid|unknown|out of memory", line
+    )]
+    blob = "\n".join(failures or diagnostics)
     if any(k in blob for k in (
+        "invalid argument:", "unrecognized argument", "unknown argument", "no such option",
+        "unknown option", "unrecognized option", "unexpected argument", "invalid choice:",
+    )):
+        advice = f"{engine_label} 不支持当前启动参数。请检查自定义参数或升级对应引擎。"
+    elif any(k in blob for k in (
+        "error while loading shared libraries", "cannot open shared object file",
+        "no module named", "modulenotfounderror", "undefined symbol", "dll load failed", "glibc_",
+    )):
+        advice = f"{engine_label} 运行依赖缺失或版本不匹配，请检查系统运行库并重新安装对应引擎。"
+    elif any(k in blob for k in (
         "out of memory", "cuda error: out of memory", "cublas_status_alloc_failed",
         "failed to allocate", "no available memory for the cache blocks", "kv cache memory",
         "cudaerrormemoryallocation", "torch.outofmemoryerror",
@@ -193,28 +208,24 @@ def diagnose_load_failure(
             "建议：勾选更多显卡、调小上下文、切换「均衡档 / 巨模档」，或点击「一键清空显存」清理残留进程。"
         )
     elif any(k in blob for k in (
-        "bfloat16 is only supported", "compute capability of at least 8.0", "sm_70",
-        "flash_attn", "flashattention", "marlin", "fp8 is not supported",
+        "no kernel image is available", "unsupported gpu architecture",
+        "cuda driver version is insufficient", "ptxas fatal", "minimum capability",
+        "not compatible with the current pytorch installation", "invalid device function",
     )):
-        advice = (
-            "Volta / V100 (sm_70) 算子或精度不兼容：V100 不支持 BF16 / FlashAttention-2 / Marlin。"
-            "请确认精度设为 float16 并开启 eager / XFORMERS 稳定模式。"
-        )
+        advice = "CUDA 核心与显卡算力或驱动不匹配。请安装支持所选 GPU 架构的引擎和驱动。"
+    elif any(re.search(r"bfloat16|bf16|flash[_ -]?att(?:ention|n)|marlin|fp8", line)
+             and re.search(r"not support|unsupported|only support|requires|not available|at least|incompatible|cannot use", line)
+             for line in failures):
+        volta = any(re.search(r"\bv100\b|\bsm_70\b|compute capability (?:is )?7\.0", line) for line in diagnostics)
+        label = "V100 (sm_70)" if volta else "当前显卡"
+        advice = f"{label} 与所选精度或注意力算子不兼容。请使用 float16 和兼容的注意力后端。"
     elif any(k in blob for k in (
-        "no kernel image is available", "sm_100", "sm_120", "unsupported gpu architecture",
-        "cuda driver version is insufficient", "ptxas fatal", "blackwell",
-    )):
-        advice = (
-            "CUDA / GPU 架构不匹配（如双 B100 / Blackwell 需 CUDA 12.8+ 与新版驱动/PyTorch）："
-            "请升级 NVIDIA 显卡驱动与 CUDA 计算环境，或切换兼容引擎版本。"
-        )
-    elif any(k in blob for k in (
-        "nccl", "peer access", "invalid device ordinal", "allreduce",
-        "process group", "tensor_parallel", "raylet", "gloo",
+        "nccl error", "distbackenderror", "peer access", "invalid device ordinal", "allreduce failed",
+        "process group failed", "tensor_parallel_size must", "raylet failed", "gloo error",
     )):
         advice = (
             "多卡并行通信异常（NCCL / P2P）：双卡或多卡互联初始化失败。"
-            "异构混搭请优先使用 GGUF 比例分层；双 V100/B100 可尝试开启 NCCL_P2P_DISABLE=1。"
+            "请核对所选显卡和并行数量。异构显卡可优先使用 GGUF 分层。"
         )
     elif any(k in blob for k in (
         "no cuda-capable device", "libcuda.so", "libcudart", "cudart64",
@@ -236,13 +247,13 @@ def diagnose_load_failure(
         advice = f"{engine_label} 启动失败并退出{rc_txt}，模型未真正加载成功。"
 
     last_err = ""
-    for ln in reversed(tail):
+    for ln in reversed(relevant[-10:]):
         low = ln.lower()
         if any(tok in low for tok in ("error", "exception", "fatal", "fail", "oom", "traceback", "cuda", "nccl", "killed", "abort")):
             last_err = ln
             break
-    if not last_err and tail:
-        last_err = tail[-1]
+    if not last_err and relevant:
+        last_err = relevant[-1]
     full_msg = f"{advice} | 最后日志：{last_err[:220]}" if last_err else advice
     return full_msg, tail
 
@@ -725,7 +736,12 @@ class RuntimeSupervisor:
         else:
             popen_kwargs["start_new_session"] = True
 
-        proc = subprocess.Popen(spec.command, **popen_kwargs)
+        try:
+            proc = subprocess.Popen(spec.command, **popen_kwargs)
+        except (ValueError, OSError) as exc:
+            detail = f"{engine_display_name(spec.engine_id)} 进程无法启动，请检查安装与执行权限。{exc}"
+            self._fail_slot(slot, None, override_msg=detail)
+            raise RuntimeError(detail) from exc
         pump_t = threading.Thread(target=self._pump_logs, args=(slot, proc), daemon=True)
         with self._lock:
             slot.proc = proc
@@ -778,7 +794,6 @@ class RuntimeSupervisor:
     def _wait_ready(self, slot: ModelSlot, proc: subprocess.Popen) -> None:
         spec = slot.spec
         deadline = time.time() + (720 if spec.internal_driver == "compress_core" else 480)
-        served_id: str | None = None
         last_mem_poll = 0.0
         while time.time() < deadline:
             with self._lock:
@@ -829,6 +844,7 @@ class RuntimeSupervisor:
 
             # 2. Real readiness verification: /health must NOT be 503 Loading, AND /v1/models must return target model
             try:
+                served_id: str | None = None
                 health_state = _probe_http_health(spec.base_url)
                 if health_state == "loading":
                     with self._lock:
@@ -853,7 +869,7 @@ class RuntimeSupervisor:
                         time.sleep(1.0)
                         continue
                     # 3. Post-probe stability check: confirm process is still alive (not crashed on OOM/sm_70 right after bind)
-                    if not spec.stop_command and proc.poll() is not None:
+                    if proc.poll() is not None and (not spec.stop_command or proc.returncode != 0):
                         self._fail_slot(slot, proc.returncode)
                         return
                     vram_final = 0.0 if is_apple_core else _sample_proc_vram_gib(proc.pid)

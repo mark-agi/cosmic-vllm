@@ -395,12 +395,11 @@ class CosmicVLLMV2Tests(unittest.TestCase):
                     td = next(a for a in addons if a["id"] == "todesk_addon")
                     self.assertTrue(td["available_on_edition"])
 
-                    # With native CUDA core discovered, all 4 GGUF engines are usable immediately!
                     engs = detect_all_engines(cfg, edition="linux")
                     for eid in ("cosmic_turbo", "cosmic_compress", "cosmic_universe", "standard"):
                         e = next(x for x in engs if x["id"] == eid)
-                        self.assertTrue(e["available"], f"{eid} should be available via native_builtin")
-                        self.assertEqual(e["runtime_tier"], "native_builtin")
+                        self.assertEqual(e["available"], eid == "standard")
+                        self.assertEqual(e["runtime_tier"], "native_builtin" if eid == "standard" else "not_installed")
                     vllm_eng = next(x for x in engs if x["id"] == "vllm")
                     self.assertFalse(vllm_eng["available"])
                     self.assertEqual(vllm_eng["runtime_tier"], "not_installed")
@@ -416,7 +415,10 @@ class CosmicVLLMV2Tests(unittest.TestCase):
 
             if os.name != "nt":
                 with mock.patch("cosmicvllm.engines.adapters.platform.system", return_value="Linux"):
-                    for eid in ("cosmic_turbo", "cosmic_compress", "cosmic_universe", "standard"):
+                    for eid in ("cosmic_turbo", "cosmic_compress", "cosmic_universe"):
+                        with self.assertRaisesRegex(RuntimeError, "未就绪"):
+                            resolve_launch_spec(model={"format":"gguf","path":"/tmp/demo.gguf"}, cfg=cfg, port=18089, engine_override=eid)
+                    for eid in ("standard",):
                         spec = resolve_launch_spec(
                             model={"name": "Qwen3.6-27B-Q4_K_M", "path": "/tmp/demo.gguf", "format": "gguf", "is_moe": False, "size_gib": 15.4},
                             cfg=cfg,
@@ -743,13 +745,12 @@ class CosmicVLLMV2Tests(unittest.TestCase):
                 self.assertEqual(spec_moe.stop_command[:3], [str(fake_py), str(fake_strata_py), "launch"])
                 self.assertEqual(spec_moe.env.get("PYTHONNOUSERSITE"), "1")
 
-                # Non-Strata dense model cleanly falls back to native llama.cpp core instead of crashing Strata
-                spec_dense = resolve_launch_spec(
-                    model={"name": "gemma-4-E2B_q4_0-it", "path": str(root / "gemma.gguf"), "format": "gguf", "shards": 1, "is_moe": False},
-                    cfg=cfg,
-                    port=18089,
-                    engine_override="cosmic_compress",
-                )
+                dense = {"name": "gemma-4-E2B_q4_0-it", "path": str(root / "gemma.gguf"),
+                         "format": "gguf", "shards": 1, "is_moe": False}
+                with self.assertRaisesRegex(ValueError, "不支持"):
+                    resolve_launch_spec(model=dense, cfg=cfg, port=18089, engine_override="cosmic_compress")
+                spec_dense = resolve_launch_spec(model=dense, cfg=cfg, port=18089, engine_override="auto")
+                self.assertEqual(spec_dense.engine_id, "standard")
                 self.assertEqual(spec_dense.internal_driver, "native_cuda_core")
                 self.assertEqual(spec_dense.command[0], str(fake_llama))
 
@@ -1497,16 +1498,17 @@ class CosmicVLLMV2Tests(unittest.TestCase):
         from cosmicvllm.config import CosmicConfig
         from cosmicvllm.engines.adapters import _match_strata_model, resolve_launch_spec
 
-        # Broad Strata model coverage: Qwen3, Qwen3.6, Qwen3.8, Coder, DeepSeek R1/V3/V4, GLM/Swift, Unsloth MoE
+        # The current CUDA 12 release supports specific GGUF architectures and quants.
         cases = [
-            ({"name": "Qwen3.8-27B-UD-Q4_K_XL", "path": "/m/Qwen3.8-27B-UD-Q4_K_XL.gguf", "params": "27B", "is_moe": False, "size_gib": 16.2}, "qwen"),
-            ({"name": "unsloth/Qwen3.8-Flash-Next-UD-Q4_K_XL", "path": "/m/fn.gguf", "params": "125B", "is_moe": True, "size_gib": 62.0}, "unsloth"),
-            ({"name": "Qwen3-Coder-480B-A35B-IQ2_XS", "path": "/m/coder.gguf", "params": "480B", "is_moe": True, "size_gib": 140.0}, "coder"),
-            ({"name": "DeepSeek-R1-0528-Q4_K_M", "path": "/m/dsr1.gguf", "params": "671B", "is_moe": True, "size_gib": 376.0}, "dsv41"),
-            ({"name": "GLM-5-MoE-IQ3_S", "path": "/m/glm5.gguf", "params": "106B", "is_moe": True, "size_gib": 42.0}, "swift"),
-            ({"name": "Qwen3.6-35B-A3B-UD-Q6_K_XL", "path": "/m/q36.gguf", "params": "35B", "is_moe": True, "size_gib": 28.0}, "qwen36"),
-            ({"name": "Custom-70B-Q4_K_M", "path": "/m/c70b.gguf", "params": "70B", "is_moe": False, "size_gib": 40.0}, "qwen"),
+            ({"name": "Qwen3.8-Flash-Next-GSQ-RCO-Q2_0", "architecture": "qwen4exp"}, "qwen"),
+            ({"name": "unsloth/Qwen3.8-Flash-Next-UD-Q4_K_XL"}, "unsloth"),
+            ({"name": "Qwen3.8-Flash-Next-Coder-IQ1_M"}, "coder"),
+            ({"name": "Swift-Qwen3.8-Flash-Next-IQ3_S"}, "swift"),
+            ({"name": "Qwen3.6-35B-A3B-UD-Q6_K_XL", "architecture": "qwen35moe"}, "qwen36"),
         ]
+        for name in ("Qwen3.8-27B-UD-Q4_K_XL", "Qwen3-Coder-480B-A35B-IQ2_XS",
+                     "DeepSeek-R1-0528-Q4_K_M", "GLM-5-MoE-IQ3_S", "Custom-70B-Q4_K_M"):
+            self.assertIsNone(_match_strata_model({"name": name, "is_moe": True, "size_gib": 62.0}))
         for mdl, expected_fam in cases:
             matched = _match_strata_model(mdl)
             self.assertIsNotNone(matched, f"Expected Strata match for {mdl['name']}")
@@ -1635,7 +1637,7 @@ class CosmicVLLMV2Tests(unittest.TestCase):
         from cosmicvllm.api import _estimate_messages_prompt_tokens, _parse_semver
 
         # 1. Current version and semver comparison
-        self.assertEqual(__version__, "4.1.1")
+        self.assertEqual(__version__, "4.1.2")
         self.assertGreater(_parse_semver("4.1.1"), _parse_semver("4.1.0"))
         self.assertEqual(_parse_semver("v4.0.0"), (4, 0, 0))
 

@@ -94,7 +94,7 @@ export const LoadModelModal: React.FC<Props> = ({
   const bodyRef = useRef<HTMLDivElement | null>(null);
 
   const [modelId, setModelId] = useState<string>("");
-  const [selectedEngine, setSelectedEngine] = useState<string>("cosmic_turbo");
+  const [selectedEngine, setSelectedEngine] = useState<string>("");
   const [contextLength, setContextLength] = useState<number>(32768);
   const [speculative, setSpeculative] = useState<boolean>(true);
   const [appendMode, setAppendMode] = useState<boolean>(false);
@@ -196,6 +196,30 @@ export const LoadModelModal: React.FC<Props> = ({
     return order.map((id) => byId.get(id)).filter((e): e is EngineInfo => Boolean(e));
   }, [engines, edition]);
 
+  const disabledReason = (e: EngineInfo, format: string | undefined = selectedModel?.format) => {
+    if (e.install_state?.status === "installing") return "安装中";
+    if (!e.available) return e.install_state?.status === "failed" ? "安装失败" : e.status_label || "未安装";
+    if (format && e.formats?.length && !e.formats.includes(format)) return "格式不支持";
+    return "";
+  };
+  const eligible = [...tierEngines, ...baselineEngines].filter((e) => !disabledReason(e));
+  const canLoadEngine = eligible.some((e) => e.id === selectedEngine);
+  const [planError, setPlanError] = useState("");
+  const launchError = !canLoadEngine ? "没有可用的兼容引擎，请去「引擎与硬件」检查安装状态。"
+    : planError || plan?.launch_error || (plan?.available === false ? "所选配置暂不可用" : "");
+  const defaultEngine = (format: string) => {
+    const options = [...tierEngines, ...baselineEngines].filter((e) => !disabledReason(e, format));
+    const volta = detectedGpus.some((g) => /v100|titan v|gv100/i.test(g.name));
+    if (volta && format === "gguf") {
+      const primary = options.find((e) => e.id === "standard");
+      if (primary) return primary.id;
+    }
+    return options[0]?.id || "";
+  };
+  useLayoutEffect(() => {
+    if (open && selectedModel && !canLoadEngine) setSelectedEngine(defaultEngine(selectedModel.format));
+  }, [open, selectedModel?.id, canLoadEngine, engines]);
+
   const fmtCtx = (tokens: number): string => {
     if (tokens >= 1_000_000) {
       const m = tokens / 1_048_576;
@@ -255,13 +279,11 @@ export const LoadModelModal: React.FC<Props> = ({
     const target = models.find((m) => m.id === initialModelId) || runtime?.model || models[0];
     if (target) {
       setModelId(target.id);
-      const allVisible = [...tierEngines, ...baselineEngines];
-      const fallback = allVisible.find((e) => e.available);
-      setSelectedEngine(fallback?.id || "cosmic_turbo");
+      setSelectedEngine(defaultEngine(target.format));
       const maxC = target.max_context || 65536;
       setContextLength(target.is_hybrid_ssm && maxC >= 65536 ? 65536 : Math.min(32768, maxC));
     }
-  }, [open, initialModelId, models, runtime?.model?.id, inventoryKey, isApple]);
+  }, [open, initialModelId, models.map((m) => m.id).join("|"), runtime?.model?.id, inventoryKey, isApple]);
 
   const toggleGpu = (id: string) => {
     setGpuTestResult(null);
@@ -325,7 +347,10 @@ export const LoadModelModal: React.FC<Props> = ({
   };
 
   useEffect(() => {
-    if (!open || !selectedModel || isLocked || isLoading || isErrorState) return;
+    setPlanError("");
+    setPlan(null);
+    setPlanLoading(false);
+    if (!open || !selectedModel || !canLoadEngine || isLocked || isLoading || isErrorState) return;
     if (!isApple && detectedGpus.length > 0 && selectedGpuIds.length === 0) {
       setPlan(null);
       return;
@@ -346,8 +371,8 @@ export const LoadModelModal: React.FC<Props> = ({
       .then((res) => {
         if (!cancelled) setPlan(res);
       })
-      .catch(() => {
-        if (!cancelled) setPlan(null);
+      .catch((error) => {
+        if (!cancelled) setPlanError(error instanceof Error ? error.message : "引擎检查失败，请稍后重试");
       })
       .finally(() => {
         if (!cancelled) setPlanLoading(false);
@@ -355,7 +380,7 @@ export const LoadModelModal: React.FC<Props> = ({
     return () => {
       cancelled = true;
     };
-  }, [open, selectedModel?.id, selectedEngine, contextLength, stdNgl, stdNcmoe, stdKv, stdParallel, stdBatch, stdUbatch, gpuPin, vllmTp, vllmPp, inventoryKey, isLocked, isLoading, isErrorState]);
+  }, [open, selectedModel?.id, canLoadEngine, selectedEngine, contextLength, stdExtra, vllmExtra, vllmDtype, vllmKvDtype, vllmEager, stdNgl, stdNcmoe, stdKv, stdParallel, stdBatch, stdUbatch, gpuPin, vllmTp, vllmPp, inventoryKey, isLocked, isLoading, isErrorState]);
 
   useEffect(() => {
     if (!open || !isLoading) return;
@@ -381,7 +406,7 @@ export const LoadModelModal: React.FC<Props> = ({
   };
 
   const handleSubmit = async () => {
-    if (!selectedModel) return;
+    if (!selectedModel || !plan || planLoading || launchError) return;
     if (noGpuBlocked) {
       setErr(GPU_BLOCKED_MSG);
       return;
@@ -444,7 +469,8 @@ export const LoadModelModal: React.FC<Props> = ({
   const renderEngineButton = (eng: EngineInfo) => {
     const active = selectedEngine === eng.id;
     const meta = ENGINE_META[eng.id] || { label: eng.name, badge: "", desc: eng.role, mode: "balanced" as PerformanceModeId };
-    const disabled = !eng.available;
+    const reason = disabledReason(eng);
+    const disabled = Boolean(reason);
     const est = plan?.mode_estimates?.[eng.id];
     return (
       <button
@@ -466,11 +492,11 @@ export const LoadModelModal: React.FC<Props> = ({
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
           <span style={{ fontWeight: 700, fontSize: 13, color: "var(--ink)" }}>{meta.label}</span>
           <span className={`tag ${disabled ? "warn" : active ? "cyan" : COSMIC_TIER_ENGINES.has(eng.id) ? "ok" : ""}`} style={{ height: 19, fontSize: 10 }}>
-            {disabled ? "未装" : meta.badge}
+            {reason || meta.badge}
           </span>
         </div>
         <div style={{ fontSize: 11.5, color: "var(--ink-secondary)", marginTop: 4 }}>{meta.desc}</div>
-        {est && (
+        {!disabled && est && (
           <div style={{ marginTop: 6, fontSize: 11.5, fontFamily: "var(--font-mono)", fontWeight: 700, color: COSMIC_TIER_ENGINES.has(eng.id) ? "var(--ok)" : "var(--ink-secondary)" }}>
             {est.estimated_tps_range}
           </div>
@@ -869,9 +895,9 @@ export const LoadModelModal: React.FC<Props> = ({
                     </span>
                     {planLoading && <span style={{ color: "var(--ink-muted)" }}>计算中…</span>}
                   </div>
-                  {plan && (
+                  {plan && !launchError && (
                     <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                      {plan.estimated_tps_range && <span className="tag ok" style={{ fontFamily: "var(--font-mono)" }}>{plan.estimated_tps_range}</span>}
+                      {plan.estimated_tps_range && <span className="tag ok" style={{ fontFamily: "var(--font-mono)" }}>预计 {plan.estimated_tps_range}</span>}
                       <span className="tag cyan">显存 {plan.vram_est_gib.toFixed(1)}/{plan.total_vram_gib.toFixed(0)}G</span>
                       {!isApple && <span className="tag">内存 {plan.ram_est_gib.toFixed(1)}G</span>}
                       <span className="tag">KV {plan.kv_type.toUpperCase()}</span>
@@ -1003,9 +1029,9 @@ export const LoadModelModal: React.FC<Props> = ({
                 </div>
               )}
 
-              {err && (
+              {(launchError || err) && (
                 <div style={{ padding: "9px 12px", borderRadius: 10, background: "var(--danger-soft)", border: "1px solid rgba(220,38,38,0.28)", color: "var(--danger)", fontSize: 12.5 }}>
-                  {err}
+                  {launchError || err}
                 </div>
               )}
             </div>
@@ -1040,7 +1066,7 @@ export const LoadModelModal: React.FC<Props> = ({
               <button
                 type="button"
                 className="btn btn-primary"
-                disabled={busy || !selectedModel || noGpuBlocked || (!isApple && detectedGpus.length > 0 && selectedGpuIds.length === 0)}
+                disabled={busy || !selectedModel || !plan || planLoading || Boolean(launchError) || noGpuBlocked || (!isApple && detectedGpus.length > 0 && selectedGpuIds.length === 0)}
                 onClick={handleSubmit}
               >
                 <IconBolt size={14} />

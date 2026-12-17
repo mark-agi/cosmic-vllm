@@ -527,7 +527,7 @@ export const PluginsView: React.FC<Props> = ({
               type="button"
               className="btn btn-primary btn-sm"
               disabled={installingEngineId !== null}
-              onClick={() => handleInstallEngine(edition === "macos" ? "cosmic_turbo" : "cosmic_suite")}
+              onClick={() => handleInstallEngine(edition === "macos" ? "cosmic_turbo" : "standard")}
             >
               <IconDownload size={13} /> 一键部署核心引擎
             </button>
@@ -761,6 +761,11 @@ export const PluginsView: React.FC<Props> = ({
                   {eng.role}
                 </div>
 
+                {inst && (isInstalling || inst.status === "failed") && (
+                  <div role={isInstalling ? "status" : "alert"} style={{ fontSize: 12, overflowWrap: "anywhere", color: isInstalling ? "var(--ink-secondary)" : "var(--danger)" }}>
+                    {inst.message}
+                  </div>
+                )}
                 {isInstalling && (
                   <div className="progress-track">
                     <div className="progress-fill" style={{ width: `${Math.max(8, inst?.progress || 8)}%` }} />
@@ -843,6 +848,11 @@ export const PluginsView: React.FC<Props> = ({
 
                 <div style={{ fontSize: 12, color: "var(--ink-secondary)" }}>{eng.role}</div>
 
+                {inst && (isInstalling || inst.status === "failed") && (
+                  <div role={isInstalling ? "status" : "alert"} style={{ fontSize: 12, overflowWrap: "anywhere", color: isInstalling ? "var(--ink-secondary)" : "var(--danger)" }}>
+                    {inst.message}
+                  </div>
+                )}
                 {isInstalling && (
                   <div className="progress-track">
                     <div className="progress-fill" style={{ width: `${Math.max(8, inst?.progress || 8)}%` }} />

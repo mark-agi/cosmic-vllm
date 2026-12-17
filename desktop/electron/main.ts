@@ -5,7 +5,7 @@ import { chmodSync, closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, o
 import { createServer } from "node:net";
 import { delimiter, dirname, join, resolve } from "node:path";
 
-const APP_VERSION = "4.0.3";
+const APP_VERSION = app.getVersion();
 const IS_DEV = !app.isPackaged;
 const DEFAULT_GATEWAY_PORT = Number(process.env.COSMICVLLM_PORT || "1234");
 const START_HIDDEN = process.argv.includes("--hidden") || (process.platform === "darwin" && app.isPackaged && app.getLoginItemSettings().wasOpenedAtLogin);
@@ -1122,6 +1122,26 @@ function createWindow(port: number): void {
     return { action: "deny" };
   });
 
+  const current = mainWindow;
+  let lastRecovery = 0;
+  current.webContents.on("render-process-gone", (_event, details) => {
+    if (isQuitting || current.isDestroyed() || details.reason === "clean-exit") return;
+    const now = Date.now();
+    if (now - lastRecovery > 60000) {
+      lastRecovery = now;
+      current.webContents.reload();
+      return;
+    }
+    void dialog.showMessageBox(current, {
+      type: "error", title: "Cosmic vLLM", message: "工作台显示进程意外退出",
+      detail: "请检查系统可用内存和显存。重新打开界面不会重复提交加载请求。",
+      buttons: ["重新打开界面", "关闭"], cancelId: 1,
+    }).then(({ response }) => {
+      if (current.isDestroyed()) return;
+      if (response === 0) current.webContents.reload();
+      else current.destroy();
+    });
+  });
   const devUrl = process.env.COSMICVLLM_DEV_SERVER;
   if (devUrl) {
     void mainWindow.loadURL(devUrl);

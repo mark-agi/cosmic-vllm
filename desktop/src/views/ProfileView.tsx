@@ -1,3 +1,4 @@
+import { version as buildVersion } from "../../package.json";
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import gsap from "gsap";
 import { useGSAP } from "@gsap/react";
@@ -987,7 +988,7 @@ export const ProfileView: React.FC<Props> = ({
             </div>
           </div>
           <span className="tag" style={{ fontFamily: "var(--font-mono)" }}>
-            v{updateInfo?.current_version || "4.0.3"} · {edition === "macos" ? "macOS" : edition === "linux" ? "Linux" : "Windows"}
+            v{updateInfo?.current_version || buildVersion} · {edition === "macos" ? "macOS" : edition === "linux" ? "Linux" : "Windows"}
           </span>
         </div>
 
@@ -1081,7 +1082,7 @@ export const ProfileView: React.FC<Props> = ({
               {updateInfo?.has_update ? (
                 <span className="tag cyan">发现新版本 v{updateInfo.latest_version}</span>
               ) : (
-                <span className="tag">当前 v{updateInfo?.current_version || "4.0.3"}</span>
+                <span className="tag">当前 v{updateInfo?.current_version || buildVersion}</span>
               )}
               {updateMsg && (
                 <span style={{ fontSize: 12, color: updateInfo?.has_update ? "var(--accent)" : "var(--ink-secondary)" }}>

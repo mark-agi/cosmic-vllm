@@ -195,6 +195,8 @@ export interface BenchmarkResult {
 }
 
 export interface LoadPlanPreview {
+  available?: boolean;
+  launch_error?: string;
   engine_id: string;
   engine_label?: string;
   supports_custom_config?: boolean;

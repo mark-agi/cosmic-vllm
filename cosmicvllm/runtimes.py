@@ -116,11 +116,7 @@ def _verify_core_archive(stream: BinaryIO, size: int, expected_sha256: str) -> N
     stream.seek(0)
 
 
-COSMIC_COMPRESS_MIRRORS = (
-    "https://xn--api-o99fw79b.com/downloads/runtimes/cosmic-compress-core.zip",
-    "https://cosmicagi.cn/downloads/runtimes/cosmic-compress-core.zip",
-    "https://cosmicagi.online/downloads/runtimes/cosmic-compress-core.zip",
-)
+_COMPRESS_LOCK = threading.Lock()
 COSMIC_HYPER_V100_MIRRORS = (
     "https://xn--api-o99fw79b.com/downloads/runtimes/cosmic-hyper-linux-v100.tar.gz",
     "https://cosmicagi.cn/downloads/runtimes/cosmic-hyper-linux-v100.tar.gz",
@@ -740,23 +736,18 @@ def _install_cosmic_turbo_dedicated(venv_dir: Path, hw: dict[str, Any]) -> str:
     extra_idx = _pick_torch_index(hw)
     _update_state("cosmic_turbo", progress=45, message="正在部署 Cosmic 极速狂飙专核（可能需要数分钟）...", append_log="拉取 Cosmic 极速狂飙加速运行库")
 
-    attempts: list[list[str]] = [
-        ["freetoken[accel]"],
-        ["freetoken"],
-        ["https://github.com/FlashML-org/FreeToken/archive/refs/heads/main.zip"],
-        ["https://ghfast.top/https://github.com/FlashML-org/FreeToken/archive/refs/heads/main.zip"],
-    ]
+    pkgs = ["freetoken==0.2.5"]
     installed = False
     last_err = ""
-    for pkgs in attempts:
+    for index_url in (TSINGHUA_PYPI, "https://pypi.org/simple"):
         if has_uv:
-            cmd = [uv_bin, "pip", "install", "--python", str(py_bin), "--index-url", TSINGHUA_PYPI]
+            cmd = [uv_bin, "pip", "install", "--python", str(py_bin), "--index-url", index_url]
             for ex in extra_idx:
                 if ex != TSINGHUA_PYPI:
                     cmd.extend(["--extra-index-url", ex])
             cmd.extend(pkgs)
         else:
-            cmd = [str(py_bin), "-m", "pip", "install", "--no-cache-dir", "-i", TSINGHUA_PYPI]
+            cmd = [str(py_bin), "-m", "pip", "install", "--no-cache-dir", "-i", index_url]
             for ex in extra_idx:
                 if ex != TSINGHUA_PYPI:
                     cmd.extend(["--extra-index-url", ex])
@@ -784,99 +775,119 @@ def _install_cosmic_turbo_dedicated(venv_dir: Path, hw: dict[str, Any]) -> str:
             os.chmod(wrapper, 0o755)
         ft_exe = wrapper
 
+    if turbo_compiler_missing(str(ft_exe)):
+        raise RuntimeError("极速专核需要 CUDA 工具包中的 nvcc，请安装后再试")
     if not installed or not ft_exe.is_file():
         raise RuntimeError(f"Cosmic 极速狂飙专核部署未完成 ({last_err})，当前已保留通用高速通道可用。")
     return str(ft_exe)
 
 
-def _install_cosmic_compress_dedicated(dest_dir: Path, hw: dict[str, Any]) -> str:
-    """Install Cosmic 超级压缩 dedicated core into isolated runtime directory."""
-    _update_state("cosmic_compress", status="installing", progress=20, message="正在拉取 Cosmic 超级压缩专核组件...", append_log="初始化超级压缩独立运行环境")
-    ctrl_dir = dest_dir / "control"
-    bin_dir = dest_dir / "bin"
-    ctrl_dir.mkdir(parents=True, exist_ok=True)
-    bin_dir.mkdir(parents=True, exist_ok=True)
+_STRATA_RELEASE = "0.1.83"
+_STRATA_ARCHIVES = {'linux': {'control': ('strata-control-0.1.83-linux-x86_64.tar.gz',
+                       96812207,
+                       '128fef84f3cf8ea335133f93b7aaf44882514ae5e1cd0e4db8dc14459ba8c2dd'),
+           'engine': ('strata-engine-0.1.83-linux-x86_64-cuda-cuda12.tar.gz',
+                      854169762,
+                      'fec233116cc1e6bffcd3de520accd5fb09a29bdba86ce06ed779d0b6c2df30e1')},
+ 'windows': {'control': ('strata-control-0.1.83-windows-x86_64.zip',
+                         63808642,
+                         '1fc43802429150967a2bcbe511162e4c9ae7ba058a46c331e453eddb69ba6382'),
+             'engine': ('strata-engine-0.1.83-windows-x86_64-cuda-cuda12.tar.gz',
+                        785608670,
+                        'c2f41293ec2cd3d539fd8441ddf461366704e60406d6c4a387dffd071e77ae32')}}
 
-    arch_path = dest_dir / f".compress-core-{os.getpid()}-{threading.get_ident()}.zip"
-    urls = [
-        *COSMIC_COMPRESS_MIRRORS,
-        "https://github.com/Niko1221/Strata/archive/refs/heads/main.zip",
-    ]
-    fetched = False
-    last_err = ""
-    for u in urls:
+
+def dedicated_ready(path: str | None) -> bool:
+    if not path or not os.path.isfile(path):
+        return False
+    candidate = Path(path)
+    if candidate.name.lower() in ("strata.py", "strata", "strata.cmd") and candidate.parent.parent == _runtime_root() / "compress":
+        root = candidate.parent.parent
+        controller = root / "control"
+        py = controller / "python" / ("python.exe" if IS_WINDOWS else "bin/python3")
+        component = root / "components" / "engine" / _STRATA_RELEASE
+        return all(p.is_file() for p in (
+            controller / "strata.py", py, component / "engine-component.json",
+            component / ("strata.exe" if IS_WINDOWS else "strata"), root / ".verified",
+        ))
+    return True
+
+
+def _install_cosmic_compress_dedicated(dest_dir: Path, hw: dict[str, Any], engine_id: str = "cosmic_compress") -> str:
+    if platform.machine().lower() not in ("amd64", "x86_64") or IS_MACOS:
+        raise RuntimeError("该专核仅支持 Linux 或 Windows x64")
+    dest_dir.parent.mkdir(parents=True, exist_ok=True)
+    if shutil.disk_usage(dest_dir.parent).free < 5 * 1024**3:
+        raise RuntimeError("安装压缩专核至少需要 5 GiB 可用磁盘空间")
+    key = "windows" if IS_WINDOWS else "linux"
+    with _COMPRESS_LOCK, tempfile.TemporaryDirectory(prefix=".compress-", dir=dest_dir.parent) as tmp:
+        if dedicated_ready(str(dest_dir / "control/strata.py")):
+            return str(dest_dir / "control/strata.py")
+        root = Path(tmp) / "next"
+        ctrl = root / "control"
+        engine = root / "components" / "engine" / _STRATA_RELEASE
+        for part, folder, start, width in [("control", ctrl, 8, 13), ("engine", engine, 21, 65)]:
+            name, size, sha = _STRATA_ARCHIVES[key][part]
+            archive = Path(tmp) / name
+            label = "控制器" if part == "control" else "CUDA 12 引擎"
+            for host in _CORE_HOSTS:
+                try:
+                    def progress(n: int, total: int) -> None:
+                        _update_state(engine_id, progress=start + int(width * n / size),
+                                      message=f"{label} · {n/1048576:.1f} / {size/1048576:.1f} MiB")
+                    _update_state(engine_id, progress=start, message=f"正在下载{label}…")
+                    _download_stream(f"https://{host}/downloads/runtimes/{name}", archive,
+                                     timeout_s=75, progress_cb=progress, core_size=size)
+                    with archive.open("rb") as fh:
+                        _verify_core_archive(fh, size, sha)
+                        _update_state(engine_id, message=f"正在解压{label}…")
+                        folder.mkdir(parents=True)
+                        if name.endswith(".zip"):
+                            with zipfile.ZipFile(fh) as z:
+                                z.extractall(folder)
+                        else:
+                            with tarfile.open(fileobj=fh, mode="r:gz") as z:
+                                z.extractall(folder, filter="data")
+                    break
+                except (OSError, RuntimeError, tarfile.TarError, zipfile.BadZipFile) as err:
+                    _update_state(engine_id, append_log=f"{host} {label}安装失败：{_scrub_runtime_log(str(err))[:160]}")
+                    shutil.rmtree(folder, ignore_errors=True)
+                    if host == _CORE_HOSTS[-1]:
+                        raise RuntimeError(f"{label}安装失败，请检查网络和磁盘空间。{str(err)[:140]}") from err
+                finally:
+                    archive.unlink(missing_ok=True)
+        _update_state(engine_id, progress=91, message="正在验证专核与当前系统的兼容性…")
+        py = ctrl / "python" / ("python.exe" if IS_WINDOWS else "bin/python3")
+        exe = engine / ("strata.exe" if IS_WINDOWS else "strata")
+        if not (exe.is_file() and (ctrl / "strata.py").is_file() and py.is_file()):
+            raise RuntimeError("压缩专核组件不完整")
+        env = {k:v for k,v in os.environ.items() if k not in ("PYTHONPATH","PYTHONHOME")}
+        env.update(STRATA_COMPONENTS_DIR=str(root / "components"), STRATA_UPDATE_CHECK="0", PYTHONNOUSERSITE="1")
+        if not IS_WINDOWS:
+            env["LD_LIBRARY_PATH"] = str(engine) + os.pathsep + env.get("LD_LIBRARY_PATH", "")
+        for command in ([str(py), "-B", "-c", "from strata_control.engine_component import resolve;resolve(backend='cuda',full=True)"],
+                        [str(py), "-B", str(ctrl / "strata.py"), "launch", "--help"],
+                        [str(exe), "--version"]):
+            probe = subprocess.run(command, cwd=ctrl, env=env, capture_output=True, text=True, errors="replace",
+                                   timeout=80, creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
+            if probe.returncode != 0 or (command[0] == str(exe) and _STRATA_RELEASE not in probe.stdout + probe.stderr):
+                reason = (probe.stderr or probe.stdout or str(probe.returncode)).strip()[-320:]
+                raise RuntimeError(f"压缩专核自检失败，原有安装已保留。{reason}")
+        (root / ".verified").write_text(_STRATA_RELEASE, encoding="ascii")
+        if dest_dir.is_symlink():
+            raise RuntimeError("请检查专核安装目录")
+        previous = dest_dir.with_name(".compress-backup-" + os.urandom(6).hex())
+        if dest_dir.exists():
+            dest_dir.rename(previous)
         try:
-            _download_with_mirror_fallback(u, arch_path, timeout_s=90)
-            fetched = True
-            break
-        except Exception as e:
-            last_err = _scrub_runtime_log(str(e))
-            arch_path.unlink(missing_ok=True)
-
-    if not fetched:
-        raise RuntimeError(f"Cosmic 超级压缩专核拉取失败 ({last_err})，当前已保留通用高速通道可用。")
-
-    _update_state("cosmic_compress", progress=52, message="正在解压 Cosmic 超级压缩专核...", append_log="解压核心调度组件")
-    tmp_ext = dest_dir / f".extract-comp-{os.getpid()}"
-    shutil.rmtree(tmp_ext, ignore_errors=True)
-    tmp_ext.mkdir(parents=True, exist_ok=True)
-    try:
-        with zipfile.ZipFile(arch_path, "r") as zf:
-            zf.extractall(tmp_ext)
-        strata_src_root: Path | None = None
-        for p in tmp_ext.rglob("strata.py"):
-            strata_src_root = p.parent
-            break
-        if strata_src_root is None:
-            children = [c for c in tmp_ext.iterdir() if c.is_dir()]
-            strata_src_root = children[0] if children else tmp_ext
-        for item in strata_src_root.iterdir():
-            dst_item = ctrl_dir / item.name
-            if item.is_dir():
-                if dst_item.exists():
-                    shutil.rmtree(dst_item, ignore_errors=True)
-                shutil.copytree(item, dst_item)
-            else:
-                shutil.copy2(item, dst_item)
-    finally:
-        arch_path.unlink(missing_ok=True)
-        shutil.rmtree(tmp_ext, ignore_errors=True)
-
-    # Set up isolated Python runtime for the compress core controller
-    _update_state("cosmic_compress", progress=72, message="正在配置 Cosmic 超级压缩隔离环境...", append_log="配置压缩核心运行依赖")
-    py_venv = ctrl_dir / "python"
-    py_exe = py_venv / ("Scripts" if IS_WINDOWS else "bin") / ("python.exe" if IS_WINDOWS else "python3")
-    direct_py = py_venv / ("python.exe" if IS_WINDOWS else "python3")
-    uv_bin = shutil.which("uv") or str(Path.home() / ".local" / "bin" / "uv")
-    cflags = subprocess.CREATE_NO_WINDOW if IS_WINDOWS else 0
-    if not py_exe.is_file() and not direct_py.is_file():
-        if uv_bin and os.path.isfile(uv_bin):
-            subprocess.run([uv_bin, "venv", "--python", sys.executable, str(py_venv)], capture_output=True, text=True, timeout=90, creationflags=cflags)
-        if not py_exe.is_file():
-            try:
-                venv.create(str(py_venv), with_pip=True)
-            except Exception:
-                venv.create(str(py_venv), with_pip=True, symlinks=False)
-
-    actual_py = py_exe if py_exe.is_file() else (direct_py if direct_py.is_file() else Path(sys.executable))
-    req_file = ctrl_dir / "requirements.txt"
-    if req_file.is_file():
-        pip_env = os.environ.copy()
-        pip_env["PYTHONUTF8"] = "1"
-        pip_env["PIP_NO_CACHE_DIR"] = "1"
-        cmd = [str(actual_py), "-m", "pip", "install", "--no-cache-dir", "-i", TSINGHUA_PYPI, "-r", str(req_file)]
-        subprocess.run(cmd, env=pip_env, capture_output=True, text=True, timeout=600, creationflags=cflags)
-
-    strata_py = ctrl_dir / "strata.py"
-    launcher = bin_dir / ("strata.cmd" if IS_WINDOWS else "strata")
-    if strata_py.is_file():
-        if IS_WINDOWS:
-            launcher.write_text(f'@echo off\r\n"{actual_py}" "{strata_py}" %*\r\n', encoding="utf-8")
-        else:
-            launcher.write_text(f'#!/bin/sh\nexec "{actual_py}" "{strata_py}" "$@"\n', encoding="utf-8")
-            os.chmod(launcher, 0o755)
-        return str(strata_py)
-    raise RuntimeError("Cosmic 超级压缩专核校验未通过，当前已保留通用高速通道可用。")
+            root.rename(dest_dir)
+        except BaseException:
+            if previous.exists():
+                previous.rename(dest_dir)
+            raise
+        if previous.exists():
+            _update_state(engine_id, append_log=f"旧版已备份到 {previous.name}")
+    return str(dest_dir / "control/strata.py")
 
 
 def probe_cosmic_hyper_status(cfg: CosmicConfig, hw: dict[str, Any], force: bool = False) -> dict[str, Any]:
@@ -1062,7 +1073,15 @@ def _install_cosmic_hyper_dedicated(target_dir: Path, hw: dict[str, Any]) -> str
     return str(dst)
 
 
+_START_LOCK = threading.RLock()
+
+
 def install_engine_async(engine_id: str, cfg: CosmicConfig) -> dict[str, Any]:
+    with _START_LOCK:
+        return _start_install(engine_id, cfg)
+
+
+def _start_install(engine_id: str, cfg: CosmicConfig) -> dict[str, Any]:
     norm_id = engine_id.strip().lower()
     if norm_id not in ("standard", "cosmic_turbo", "cosmic_compress", "cosmic_universe", "cosmic_hyper", "vllm", "cosmic_suite"):
         return {"ok": False, "message": f"未知引擎标识: {engine_id}"}
@@ -1079,10 +1098,15 @@ def install_engine_async(engine_id: str, cfg: CosmicConfig) -> dict[str, Any]:
             "state": get_install_states().get("cosmic_turbo"),
         }
 
+    if norm_id in ("cosmic_compress", "cosmic_universe"):
+        states = get_install_states()
+        for key in ("cosmic_compress", "cosmic_universe"):
+            if states.get(key, {}).get("status") == "installing":
+                return {"ok": True, "already_running": True, "state": states[key]}
     bins = cfg.resolved_binaries()
 
     # macOS Apple Silicon path: cosmic_turbo / cosmic_compress / vllm deploy the Cosmic Apple Super-Engine
-    if IS_MACOS and norm_id in ("cosmic_turbo", "cosmic_compress", "vllm"):
+    if IS_MACOS and norm_id in ("cosmic_turbo", "cosmic_compress", "cosmic_universe", "vllm"):
         if bins.get("cosmic_mlx") and os.path.isfile(bins["cosmic_mlx"]):
             _update_state(norm_id, status="completed", progress=100, message="Cosmic 苹果极速引擎已就绪，可直接加速运行")
             return {"ok": True, "state": get_install_states().get(norm_id)}
@@ -1090,14 +1114,14 @@ def install_engine_async(engine_id: str, cfg: CosmicConfig) -> dict[str, Any]:
             cur = _INSTALL_STATE.get(norm_id)
             if cur and cur.get("status") == "installing":
                 return {"ok": True, "already_running": True, "state": dict(cur)}
-        for eid in ("cosmic_turbo", "cosmic_compress", "vllm"):
+        for eid in ("cosmic_turbo", "cosmic_compress", "cosmic_universe", "vllm"):
             _update_state(eid, status="installing", progress=5, message="准备部署 Cosmic 苹果极速引擎（苹果生态最佳模式）...", logs=[])
 
         def _mac_mlx_worker() -> None:
             try:
                 root = _runtime_root()
                 _install_apple_mlx_engine(norm_id, root / "cosmic-mlx-venv")
-                for eid in ("cosmic_turbo", "cosmic_compress", "vllm"):
+                for eid in ("cosmic_turbo", "cosmic_compress", "cosmic_universe", "vllm"):
                     _update_state(
                         eid,
                         status="completed",
@@ -1107,7 +1131,7 @@ def install_engine_async(engine_id: str, cfg: CosmicConfig) -> dict[str, Any]:
                     )
             except Exception as e:
                 msg = _scrub_runtime_log(str(e))
-                for eid in ("cosmic_turbo", "cosmic_compress", "vllm"):
+                for eid in ("cosmic_turbo", "cosmic_compress", "cosmic_universe", "vllm"):
                     _update_state(eid, status="failed", progress=0, message=msg, append_log=f"部署中断: {msg}")
 
         threading.Thread(target=_mac_mlx_worker, name="install-cosmic-apple-mlx", daemon=True).start()
@@ -1121,11 +1145,14 @@ def install_engine_async(engine_id: str, cfg: CosmicConfig) -> dict[str, Any]:
         _update_state(norm_id, status="completed", progress=100, message="原装 llama.cpp 已就绪，可直接加载模型")
         return {"ok": True, "state": get_install_states().get(norm_id)}
 
-    if norm_id == "cosmic_turbo" and bins.get("freetoken") and os.path.isfile(bins["freetoken"]):
+    if norm_id == "cosmic_turbo" and dedicated_ready(bins.get("freetoken")) and not turbo_compiler_missing(bins["freetoken"]):
         _update_state(norm_id, status="completed", progress=100, message="极速档（超快）专核已就绪")
         return {"ok": True, "state": get_install_states().get(norm_id)}
 
-    if norm_id == "cosmic_compress" and bins.get("strata") and os.path.isfile(bins["strata"]):
+    if norm_id == "cosmic_turbo" and IS_WINDOWS:
+        return {"ok": False, "message": "当前版本没有可直接安装的 Windows 极速专核，请选用已安装的原生引擎或适中模式。"}
+
+    if norm_id in ("cosmic_compress", "cosmic_universe") and dedicated_ready(bins.get("strata")):
         _update_state(norm_id, status="completed", progress=100, message="均衡档（超快与压缩）专核已就绪")
         return {"ok": True, "state": get_install_states().get(norm_id)}
 
@@ -1152,18 +1179,14 @@ def install_engine_async(engine_id: str, cfg: CosmicConfig) -> dict[str, Any]:
                 _install_cosmic_turbo_dedicated(root / "turbo", hw)
                 _update_state("cosmic_turbo", status="completed", progress=100, message="极速档（超快）部署完成！", append_log="极速档专核校验通过")
             elif norm_id == "cosmic_compress":
-                _ensure_base_core_locked(root, "cosmic_compress", cfg)
                 _install_cosmic_compress_dedicated(root / "compress", hw)
                 _update_state("cosmic_compress", status="completed", progress=100, message="均衡档（超快与压缩）部署完成！", append_log="均衡档专核校验通过")
             elif norm_id == "vllm":
                 _install_python_engine("vllm", root / "vllm", ["vllm"], hw)
                 _update_state("vllm", status="completed", progress=100, message="原装 vLLM 部署完成！", append_log="部署成功")
             elif norm_id == "cosmic_universe":
-                _ensure_base_core_locked(root, "cosmic_universe", cfg)
-                if platform.system().lower() == "linux":
-                    _install_python_engine("cosmic_universe", root / "universe", ["ktransformers"], hw)
-                else:
-                    _install_cosmic_compress_dedicated(root / "compress", hw)
+                if not (sys.platform.startswith("linux") and dedicated_ready(cfg.resolved_binaries().get("kt"))):
+                    _install_cosmic_compress_dedicated(root / "compress", hw, norm_id)
                 _update_state("cosmic_universe", status="completed", progress=100, message="巨模档（超级压缩）部署完成！", append_log="部署成功")
             elif norm_id == "cosmic_hyper":
                 if platform.system().lower() != "linux":

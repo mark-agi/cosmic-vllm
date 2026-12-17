@@ -137,15 +137,16 @@ def test_cache_policy():
 
 def test_turbo_tp_or_unsupported():
     cfg=CosmicConfig()
+    twin=dict(MODEL,host_cards=[RTX,dict(RTX,index=1,gpu_uuid="GPU-c")])
     with mock.patch.object(cfg,"resolved_binaries",return_value={"freetoken":"ft"}), \
          mock.patch.object(adapters,"pick_engine_for_model",return_value="cosmic_turbo"), \
          mock.patch.object(adapters,"supports_parallel_switch",return_value=True) as capable:
-        spec=adapters.resolve_launch_spec(MODEL,cfg,18167)
+        spec=adapters.resolve_launch_spec(twin,cfg,18167)
         assert spec.resolved_options["tensor_parallel_size"]==2
         assert spec.command[spec.command.index("--tensor-parallel-size")+1]=="2"
         capable.return_value=False
         with pytest.raises(ValueError):
-            adapters.resolve_launch_spec(MODEL,cfg,18167)
+            adapters.resolve_launch_spec(twin,cfg,18167)
 
 
 def test_turbo_toolkit_fallback():

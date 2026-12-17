@@ -359,7 +359,7 @@ export const App: React.FC = () => {
             type="button"
             className="sidebar-brand-btn"
             onClick={() => setTab("chat")}
-            title={`Cosmic vLLM v4.1.1 · ${edition === "macos" ? "macOS" : edition === "linux" ? "Linux" : "Windows"}`}
+            title={`Cosmic vLLM v4.1.2 · ${edition === "macos" ? "macOS" : edition === "linux" ? "Linux" : "Windows"}`}
           >
             <CosmicLogo size={26} />
             <span className="sidebar-wordmark">Cosmic vLLM</span>

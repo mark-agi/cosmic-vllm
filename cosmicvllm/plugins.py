@@ -25,7 +25,7 @@ from .hardware import (
     get_hardware_snapshot,
     parse_driver_num,
 )
-from .runtimes import _restore_linux_sonames, _scrub_runtime_log, clear_runtime_caches, install_engine_async, probe_cosmic_hyper_status
+from .runtimes import gguf_core_ready, dedicated_ready, _restore_linux_sonames, _scrub_runtime_log, clear_runtime_caches, install_engine_async, probe_cosmic_hyper_status
 
 TODESK_LINUX_DEB_URL = "https://dl.todesk.com/linux/todesk-v4.7.2.0-amd64.deb"
 TODESK_WINDOWS_URL = "https://dl.todesk.com/windows/ToDesk_Setup.exe"
@@ -1364,7 +1364,7 @@ def get_all_plugins(cfg: CosmicConfig, hw: dict[str, Any], edition: str | None =
     ed = resolve_edition(edition)
     bins = cfg.resolved_binaries()
     vllm_py = bins.get("vllm_python")
-    core_ready = bool(bins.get("cosmic_mlx") or bins.get("freetoken") or bins.get("strata") or bins.get("llamacpp"))
+    core_ready = gguf_core_ready(bins.get("llamacpp")) or any(dedicated_ready(bins.get(key)) for key in ("cosmic_mlx", "freetoken", "strata", "kt"))
     tq_installed = bool(has_multi_turboquant(vllm_py) or core_ready)
     doctor = get_doctor_report(cfg, hw, edition=ed)
     gu = get_gpu_unlock_status(hw, edition=ed)

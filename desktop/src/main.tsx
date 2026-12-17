@@ -3,8 +3,23 @@ import ReactDOM from "react-dom/client";
 import "./styles/theme.css";
 import { App } from "./App";
 
+class WorkspaceBoundary extends React.Component<React.PropsWithChildren, { failed: boolean }> {
+  state = { failed: false };
+  static getDerivedStateFromError() { return { failed: true }; }
+  render() {
+    if (!this.state.failed) return this.props.children;
+    return (
+      <main role="alert" style={{ margin: "12vh auto", maxWidth: 460, padding: 24 }}>
+        <h2>工作台显示异常</h2>
+        <p>重新加载界面后，请在「引擎与硬件」查看安装状态。</p>
+        <button className="btn btn-primary" onClick={() => window.location.reload()}>重新加载界面</button>
+      </main>
+    );
+  }
+}
+
 ReactDOM.createRoot(document.getElementById("root")!).render(
   <React.StrictMode>
-    <App />
+    <WorkspaceBoundary><App /></WorkspaceBoundary>
   </React.StrictMode>,
 );
