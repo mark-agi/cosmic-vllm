@@ -491,7 +491,7 @@ def get_featured_models(hw: dict[str, Any]) -> list[dict[str, Any]]:
             "recommended_file": "Qwen3-8B-Q4_K_M.gguf",
             "size_bytes": 5_027_784_704,
             "is_moe": False,
-            "benchmark_note": "入门级极速本地推理主力 · 单卡 8G 以上显存或 16G Mac 即可满速运行",
+            "benchmark_note": "入门级本地推理 · 建议单卡 8G 以上显存或 16G Mac，速度取决于上下文和推理后端",
             "recommended_engine": "极速档（超快）",
             "tags": ["8B Dense", "GGUF", "极速入门"],
         },

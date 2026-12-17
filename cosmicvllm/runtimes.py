@@ -766,12 +766,14 @@ def _install_cosmic_turbo_dedicated(venv_dir: Path, hw: dict[str, Any]) -> str:
 
     ft_exe = venv_dir / ("Scripts" if IS_WINDOWS else "bin") / ("ft.exe" if IS_WINDOWS else "ft")
     if installed and not ft_exe.is_file():
-        # Create clean launcher wrapper if package exposes module without console script
+        # FreeToken 0.2.5 dispatches subcommands in its console entry point.
+        # Its __main__ starts the server directly and rejects the "serve" argument.
+        launcher = '-c "from freetoken.cli import main; raise SystemExit(main())"'
         wrapper = venv_dir / ("Scripts" if IS_WINDOWS else "bin") / ("ft.cmd" if IS_WINDOWS else "ft")
         if IS_WINDOWS:
-            wrapper.write_text(f'@echo off\r\n"{py_bin}" -m freetoken %*\r\n', encoding="utf-8")
+            wrapper.write_text(f'@echo off\r\n"{py_bin}" {launcher} %*\r\n', encoding="utf-8")
         else:
-            wrapper.write_text(f'#!/bin/sh\nexec "{py_bin}" -m freetoken "$@"\n', encoding="utf-8")
+            wrapper.write_text(f'#!/bin/sh\nexec "{py_bin}" {launcher} "$@"\n', encoding="utf-8")
             os.chmod(wrapper, 0o755)
         ft_exe = wrapper
 

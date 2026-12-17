@@ -1,3 +1,4 @@
+import { factoryName } from "../lib/brand";
 import React, { useEffect, useRef, useState } from "react";
 import gsap from "gsap";
 import { useGSAP } from "@gsap/react";
@@ -128,7 +129,7 @@ export const ChatView: React.FC<Props> = ({ runtime, edition, apiKey, onOpenLoad
   });
   const [activeId, setActiveId] = useState<string>(() => sessions[0]?.id || "");
   const [input, setInput] = useState<string>("");
-  const [systemPrompt, setSystemPrompt] = useState<string>("你是 Cosmic vLLM 本地 AI 助手，回答精准、清晰、高效。");
+  const [systemPrompt, setSystemPrompt] = useState<string>("你是奇点工厂本地 AI 助手，回答精准、清晰、高效。");
   const [temperature, setTemperature] = useState<number>(0.7);
   const [topP, setTopP] = useState<number>(0.9);
   const [maxTokens, setMaxTokens] = useState<number>(2048);
@@ -895,7 +896,7 @@ export const ChatView: React.FC<Props> = ({ runtime, edition, apiKey, onOpenLoad
                     lineHeight: 1.18,
                   }}
                 >
-                  Cosmic vLLM
+                  {factoryName}
                 </h1>
               </div>
 

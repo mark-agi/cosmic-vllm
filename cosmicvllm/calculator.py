@@ -74,7 +74,7 @@ QUANT_MULTIPLIERS: dict[str, dict[str, Any]] = {
 # Inference engine modes exposed to the Calculator UI
 INFERENCE_MODES: dict[str, dict[str, Any]] = {
     "auto": {"label": "智能推荐 (自动匹配)", "short": "智能推荐", "note": "根据模型大小与硬件自动挑选最优推理模式"},
-    "cosmic_turbo": {"label": "超极速模式", "short": "超极速模式", "note": "纯显存极限速度与最低首字延迟"},
+    "cosmic_turbo": {"label": "超极速模式", "short": "超极速模式", "note": "优先持续生成，首字用时需实测"},
     "cosmic_compress": {"label": "适中模式", "short": "适中模式", "note": "有点压缩又很快，兼顾高吞吐与显存节省"},
     "cosmic_universe": {"label": "超级压缩模式", "short": "超级压缩模式", "note": "显存 + 内存/SSD 极限压缩越级跑超大模型"},
     "standard": {"label": "llama.cpp 官方推理", "short": "llama.cpp 官方", "note": "官方原生 GGUF 引擎对照，兼容全部权重"},
@@ -737,7 +737,7 @@ def estimate_hardware_performance(
             else:
                 verdict = (
                     f"可显存+内存联合越级运行（{c_cur['vram_hit_pct']:.0f}% 显存命中），单人独享约 {c_cur['decode_tps']} tok/s；"
-                    f"若想全显存满速运行该模型，建议显存 ≥ {math.ceil(c_size + c_cur['kv_cache_gib'] + 2.0)} GB。"
+                    f"若想将该模型完整装入显存，建议显存 ≥ {math.ceil(c_size + c_cur['kv_cache_gib'] + 2.0)} GB。"
                 )
 
             custom_result = {

@@ -144,7 +144,7 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
   try {
     return await res.json() as T;
   } catch {
-    throw new Error("本机服务没有返回有效数据，请重启 Cosmic vLLM 后重试。");
+    throw new Error("本机服务没有返回有效数据，请重启奇点工厂后重试。");
   }
 }
 
@@ -286,7 +286,7 @@ export const api = {
   tunnelStart: () => req<TunnelStatus>("/api/tunnel/start", { method: "POST" }),
   tunnelStop: () => req<TunnelStatus>("/api/tunnel/stop", { method: "POST" }),
   tunnelRegenerateKey: () => req<{ api_key: string; tunnel: TunnelStatus }>("/api/tunnel/regenerate-key", { method: "POST" }),
-  // One-Click Local Cosmic Bot Import
+  // One-Click Local 奇点智能体 Import
   importCosmicBot: (use_tunnel = false) =>
     req<{
       ok: boolean;

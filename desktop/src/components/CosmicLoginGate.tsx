@@ -1,3 +1,4 @@
+import { isChinese } from "../lib/brand";
 import React, { useEffect, useRef, useState } from "react";
 import { api } from "../lib/api";
 import { loginInBrowser, preferredLoginSite } from "../lib/browserLogin";
@@ -68,7 +69,7 @@ export const CosmicLoginGate: React.FC<Props> = ({ gateInfo, onAuthenticated }) 
       <div className="gate-drag-strip" aria-hidden="true" />
       <form className="signin-form" onSubmit={signIn} aria-busy={busy}>
         <CosmicLogo size={80} />
-        <h1>{locked ? "解锁远程控制台" : "欢迎使用 Cosmic vLLM"}</h1>
+        <h1>{locked ? "解锁远程控制台" : (isChinese ? "欢迎使用奇点工厂" : "Welcome to Cosmic Factory")}</h1>
         {locked && (
           <input type="password" autoComplete="off" inputMode="numeric" minLength={4} maxLength={6}
             required pattern="[0-9]{4,6}" aria-label="主机控制台 PIN" placeholder="主机控制台 PIN"
@@ -76,7 +77,7 @@ export const CosmicLoginGate: React.FC<Props> = ({ gateInfo, onAuthenticated }) 
         )}
         {remote && !locked ? <p>请先在主机上登录。</p> : (
           <button type="submit" disabled={busy && !retryable} aria-live="polite">
-            {locked ? (busy ? "正在解锁…" : "解锁") : (retryable ? "重新打开登录页" : busy ? "等待浏览器授权…" : "登录")}
+            {locked ? (busy ? "正在解锁…" : "解锁") : (retryable ? (isChinese ? "重新打开登录页" : "Reopen login") : busy ? (isChinese ? "等待浏览器授权…" : "Waiting for approval…") : (isChinese ? "登录" : "Sign in"))}
           </button>
         )}
         {error && <p role="alert">{error}</p>}

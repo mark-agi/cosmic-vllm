@@ -263,6 +263,18 @@ def _probe_http_health(base_url: str) -> str:
     try:
         with urllib.request.urlopen(f"{base_url}/health", timeout=2.0) as r:
             if r.status == 200:
+                # FreeToken can expose /v1/models and HTTP 200 while weights
+                # are still loading. Keep the process and ready-log checks too.
+                payload = r.read(8193).strip()
+                if payload.startswith(b"{"):
+                    body = json.loads(payload)
+                    status = str(body.get("status") or "").lower()
+                    if status in {"loading", "initializing", "starting", "warming_up"}:
+                        return "loading"
+                    if body.get("error") or body.get("ready") is False or status in {
+                        "failed", "error", "unhealthy", "unavailable", "not_ready"
+                    }:
+                        return "unreachable"
                 return "ok"
             if r.status == 503:
                 return "loading"
@@ -368,6 +380,15 @@ class ModelSlot:
     def to_dict(self, is_primary: bool = False) -> dict[str, Any]:
         self.refresh_proc_health()
         eng_id = self.spec.engine_id
+        # Report the launched executable, even if the requested mode fell back.
+        backend = {
+            "native_cuda_core": "llama.cpp", "turbo_core": "FreeToken",
+            "compress_core": "Strata", "universe_core": "KTransformers",
+            "vllm_core": "vLLM", "cosmic_apple_mlx": "MLX",
+        }.get(self.spec.internal_driver)
+        label = engine_display_name(eng_id)
+        if backend and backend.lower() not in label.lower():
+            label += " · " + backend
         opts = dict(self.spec.resolved_options)
         ctx_len = int(opts.get("context_length") or 0) or None
         now = time.time()
@@ -385,7 +406,8 @@ class ModelSlot:
             "verified_ready": self.verified_ready,
             "vram_allocated_gib": self.vram_allocated_gib,
             "engine_id": eng_id,
-            "engine_label": engine_display_name(eng_id),
+            "engine_label": label,
+            "backend_name": backend,
             "mode": self.mode,
             "port": self.spec.port,
             "gpu_ids": self.gpu_ids,
@@ -850,7 +872,7 @@ class RuntimeSupervisor:
                     with self._lock:
                         if self._slots.get(slot.slot_id) is slot and slot.status == "loading":
                             slot.load_progress_pct = max(slot.load_progress_pct, 85)
-                            slot.load_stage = "模型权重加载中，等待引擎完成初始化 (/health 503)…"
+                            slot.load_stage = "模型权重加载中，等待引擎完成初始化…"
                     time.sleep(0.75)
                     continue
 

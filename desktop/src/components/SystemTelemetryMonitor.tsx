@@ -194,7 +194,7 @@ export const SystemTelemetryMonitor: React.FC<Props> = ({ hardware, edition, onA
   }, [paused, pushSample]);
 
   const handleClearVram = async (pids?: number[]) => {
-    if (!pids && !window.confirm("确认安全终止所有后台 GPU/AI 计算进程并清空显存？（不会关闭系统桌面或 Cosmic vLLM 界面）")) {
+    if (!pids && !window.confirm("确认安全终止所有后台 GPU/AI 计算进程并清空显存？（不会关闭系统桌面或奇点工厂界面）")) {
       return;
     }
     if (pids?.length) {

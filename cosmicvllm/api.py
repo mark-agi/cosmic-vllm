@@ -619,7 +619,7 @@ def _empty_chat_completion(payload: dict[str, Any]) -> bool:
 
 
 def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None, gateway_host: str = "127.0.0.1") -> FastAPI:
-    app = FastAPI(title="CosmicVLLM", version=__version__)
+    app = FastAPI(title="Cosmic Factory", version=__version__)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],
@@ -767,7 +767,7 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
         if request.headers.get("x-cosmic-request-source") == "tunnel" or request.headers.get("x-cosmic-tunnel-prefix"):
             ua = (request.headers.get("user-agent") or "").lower()
             if "node" in ua or "undici" in ua or "cosmic" in ua or "openai" in ua:
-                return "公网穿透 · Cosmic Bot"
+                return "公网穿透 · 奇点智能体"
             return "公网穿透 API"
         host = request.client.host if request.client else ""
         if host in ("127.0.0.1", "::1"):
@@ -993,7 +993,7 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
                         status_code=401,
                         content={
                             "detail": "COSMIC_AUTH_REQUIRED",
-                            "message": "请先在主机端登录并绑定 Cosmic 账号后再进入 CosmicVLLM 工作台。",
+                            "message": "请先在主机端登录并绑定 Cosmic 账号后再进入奇点工厂工作台。",
                         },
                     )
                 if (is_api or is_ft_ui) and _is_remote_request(request) and not _is_remote_unlocked(request):
@@ -2015,8 +2015,8 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
         return {"status": _authorization.get("status", "expired")}
 
     def _login_page(ok: bool) -> HTMLResponse:
-        title = "已登录 Cosmic vLLM" if ok else "登录未完成"
-        caption = "可以关闭此页面，返回应用。" if ok else "请返回 Cosmic vLLM 重新登录。"
+        title = "已登录奇点工厂" if ok else "登录未完成"
+        caption = "可以关闭此页面，返回应用。" if ok else "请返回奇点工厂重新登录。"
         return HTMLResponse(
             f"""<!doctype html><html lang="zh-CN"><meta charset="utf-8">
             <meta name="viewport" content="width=device-width,initial-scale=1"><title>{title}</title>
@@ -2403,14 +2403,13 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
         target = _match_library_model(items, req.model_id)
         if not target:
             raise HTTPException(status_code=404, detail=f"Model {req.model_id} not found in library")
-        effective_ctx = None if (req.context_length is not None and req.context_length <= 0) else req.context_length
         return preview_load_plan(
             model=target,
             cfg=store.config,
             hw=hw,
             mode=req.mode,
             engine_override=req.engine,
-            context_length=effective_ctx,
+            context_length=req.context_length,
             kv_cache=req.kv_cache,
             engine_config=req.engine_config,
         )
@@ -2444,13 +2443,12 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
         target["host_gpu_name"] = str(gpus[0].get("name") or "") if gpus else ""
         target["host_has_volta_gpu"] = bool(hw.get("has_volta_gpu"))
         target["host_cpu_threads"] = int(hw.get("cpu_threads") or os.cpu_count() or 8)
-        effective_ctx = int(target.get("max_context") or 131072) if (req.context_length is not None and req.context_length <= 0) else req.context_length
         try:
             res = supervisor.load(
                 model=target,
                 mode=req.mode,
                 engine_override=req.engine,
-                context_length=effective_ctx,
+                context_length=req.context_length,
                 kv_cache=req.kv_cache,
                 speculative=req.speculative,
                 engine_config=req.engine_config,
@@ -2465,7 +2463,7 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
                     "path": target.get("path") or "",
                     "mode": req.mode,
                     "engine": req.engine or "",
-                    "context_length": effective_ctx,
+                    "context_length": req.context_length,
                     "kv_cache": req.kv_cache,
                     "speculative": req.speculative,
                     "engine_config": req.engine_config,
@@ -2997,7 +2995,7 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
         requested_model = str(body.get("model") or "")
         st = supervisor.resolve_slot(requested_model) or supervisor.status()
         if st["status"] != "ready" or not st.get("backend_url"):
-            raise HTTPException(status_code=503, detail=f"No model ready (status={st['status']}). Load a model in CosmicVLLM first.")
+            raise HTTPException(status_code=503, detail=f"No model ready (status={st['status']}). Load a model in Cosmic Factory first.")
 
         body["model"] = st["served_model_id"]
         stream = bool(body.get("stream"))
@@ -3261,7 +3259,7 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
         requested_model = str(body.get("model") or "")
         st = supervisor.resolve_slot(requested_model) or supervisor.status()
         if st["status"] != "ready" or not st.get("backend_url"):
-            raise HTTPException(status_code=503, detail="No model ready in CosmicVLLM.")
+            raise HTTPException(status_code=503, detail="No model ready in Cosmic Factory.")
         eng_label = engine_display_name(st["engine_id"])
         source_label = _detect_call_source(request)
         task_id = uuid.uuid4().hex[:8]

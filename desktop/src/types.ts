@@ -133,6 +133,7 @@ export interface LocalModel {
 }
 
 export interface EngineCustomConfig {
+  single_user?: boolean;
   // Cosmic standard engine
   n_gpu_layers?: number;
   n_cpu_moe?: number | string;
@@ -195,6 +196,7 @@ export interface BenchmarkResult {
 }
 
 export interface LoadPlanPreview {
+  manual_layer_limit?: boolean;
   available?: boolean;
   launch_error?: string;
   engine_id: string;

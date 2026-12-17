@@ -1,7 +1,7 @@
 {
   "name": "cosmicvllm-desktop",
   "version": "4.1.2",
-  "description": "Cosmic vLLM - Minimalist Local LLM Inference Workstation",
+  "description": "Cosmic Factory - Minimalist Local LLM Inference Workstation",
   "main": "dist/electron/main.js",
   "scripts": {
     "dev:renderer": "vite",
@@ -157,7 +157,7 @@
     },
     "dmg": {
       "sign": true,
-      "title": "Cosmic vLLM ${version} (Apple Silicon)",
+      "title": "Cosmic Factory ${version} (Apple Silicon)",
       "icon": "build/icon.icns",
       "contents": [
         {
@@ -177,7 +177,7 @@
       }
     },
     "linux": {
-      "synopsis": "Cosmic vLLM Multi-Engine Local LLM Inference Workstation (Linux Edition)",
+      "synopsis": "Cosmic Factory Multi-Engine Local LLM Inference Workstation (Linux Edition)",
       "artifactName": "CosmicVLLM-Linux-${version}-${arch}.${ext}",
       "icon": "build/icons",
       "maintainer": "CosmicAGI <support@cosmicagi.cn>",

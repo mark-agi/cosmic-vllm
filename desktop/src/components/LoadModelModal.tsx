@@ -1,7 +1,7 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import gsap from "gsap";
 import { api, formatEngineLabel } from "../lib/api";
-import { gpuInventoryKey } from "../lib/gpuInventory";
+import { gpuInventoryKey, singleCardCandidate } from "../lib/gpuInventory";
 import type {
   AppEdition,
   EngineCustomConfig,
@@ -47,20 +47,20 @@ const GPU_BLOCKED_MSG = "未检测到可用 GPU 加速环境，已阻止回退�
 const ENGINE_META: Record<string, { label: string; badge: string; desc: string; mode: PerformanceModeId }> = {
   cosmic_turbo: {
     label: "超极速模式",
-    badge: "纯显存极限速度",
-    desc: "纯显存满速出字，最低首字延迟",
+    badge: "持续生成优先",
+    desc: "适合长文生成，短问答请对比首字用时",
     mode: "max_speed",
   },
   cosmic_compress: {
     label: "适中模式",
     badge: "压缩 + 高速",
-    desc: "有点压缩又很快，兼顾速度与显存节省",
+    desc: "按需缓存常用专家，在显存与主存间分配权重",
     mode: "balanced",
   },
   cosmic_universe: {
     label: "超级压缩模式",
     badge: "极限越级压缩",
-    desc: "显存 + 内存/SSD 极限压缩，跑本机最大模型",
+    desc: "适用于显存装不下的模型，速度取决于内存与传输带宽",
     mode: "memory_tier",
   },
   standard: {
@@ -97,9 +97,11 @@ export const LoadModelModal: React.FC<Props> = ({
   const [selectedEngine, setSelectedEngine] = useState<string>("");
   const [contextLength, setContextLength] = useState<number>(32768);
   const [speculative, setSpeculative] = useState<boolean>(true);
+  const [singleUser, setSingleUser] = useState(false);
   const [appendMode, setAppendMode] = useState<boolean>(false);
   const [dismissErrorPanel, setDismissErrorPanel] = useState<boolean>(false);
   const [selectedGpuIds, setSelectedGpuIds] = useState<string[]>([]);
+  const [manualGpus, setManualGpus] = useState(false);
   const [gpuTestBusy, setGpuTestBusy] = useState(false);
   const [gpuTestResult, setGpuTestResult] = useState<MultiGpuTestResult | null>(null);
   const [busy, setBusy] = useState(false);
@@ -231,6 +233,8 @@ export const LoadModelModal: React.FC<Props> = ({
   const contextPresets = useMemo(() => {
     const maxNative = selectedModel?.max_context || 65536;
     const candidates = [
+      { value: 4096, label: "4K" },
+      { value: 8192, label: "8K" },
       { value: 16384, label: "16K" },
       { value: 32768, label: "32K" },
       { value: 65536, label: "64K" },
@@ -258,15 +262,17 @@ export const LoadModelModal: React.FC<Props> = ({
     }
   }, [open]);
 
-  // Default explicit GPU selection whenever modal opens or hardware inventory changes (NO ambiguous Auto!)
+  // Start with the current inventory. A validated preview can narrow the initial selection.
   useLayoutEffect(() => {
     if (!open) {
       setAppendMode(false);
+      setSingleUser(false);
       setDismissErrorPanel(false);
       setGpuTestResult(null);
       return;
     }
     setErr("");
+    setManualGpus(false);
     setDismissErrorPanel(false);
     if (!isApple && detectedGpus.length > 0) {
       const allIds = detectedGpus.map((g) => String(g.index));
@@ -286,6 +292,7 @@ export const LoadModelModal: React.FC<Props> = ({
   }, [open, initialModelId, models.map((m) => m.id).join("|"), runtime?.model?.id, inventoryKey, isApple]);
 
   const toggleGpu = (id: string) => {
+    setManualGpus(true);
     setGpuTestResult(null);
     setSelectedGpuIds((prev) => {
       const exists = prev.includes(id);
@@ -296,6 +303,7 @@ export const LoadModelModal: React.FC<Props> = ({
   };
 
   const selectAllGpus = () => {
+    setManualGpus(true);
     const allIds = detectedGpus.map((g) => String(g.index));
     setSelectedGpuIds(allIds);
     setVllmTp(String(Math.max(1, allIds.length)));
@@ -315,7 +323,13 @@ export const LoadModelModal: React.FC<Props> = ({
     }
   };
 
+  const allowSingleUser = edition === "linux" && selectedEngine === "cosmic_turbo" &&
+    selectedModel?.format === "gguf" && selectedModel.is_moe === false && !selectedModel.expert_count &&
+    !(speculative && selectedModel.has_mtp) && contextLength === 4096 && selectedGpuIds.length === 1 &&
+    detectedGpus.some(g => String(g.index) === gpuPin && !/v100|titan v|gv100/i.test(g.name));
+
   const buildCustomConfig = (): EngineCustomConfig | undefined => {
+    if (singleUser && allowSingleUser) return { single_user: true };
     if (selectedEngine === "standard") {
       const cfg: EngineCustomConfig = {
         ctx_size: contextLength,
@@ -358,18 +372,41 @@ export const LoadModelModal: React.FC<Props> = ({
     let cancelled = false;
     setPlanLoading(true);
     const meta = ENGINE_META[selectedEngine] || ENGINE_META.cosmic_turbo;
-    api
-      .runtimePlan({
-        gpu_ids: gpuPin || undefined,
+    const allIds = detectedGpus.map(g => String(g.index));
+    const automatic = !manualGpus && !isApple && allIds.length > 1;
+    const request = {
+        gpu_ids: automatic ? allIds.join(",") : gpuPin || undefined,
         model_id: selectedModel.id,
         mode: meta.mode,
         engine: selectedEngine,
         context_length: contextLength,
         kv_cache: isTierEngine ? "auto" : stdKv,
         engine_config: buildCustomConfig(),
-      })
-      .then((res) => {
-        if (!cancelled) setPlan(res);
+    };
+    api.runtimePlan(request)
+      .then(async (res) => {
+        if (cancelled) return;
+        let ids = allIds;
+        let preview = res;
+        if (automatic && selectedEngine === "standard" && !stdExtra.trim() &&
+            !stdNcmoe.trim() && Number(stdNgl) === 99 && Number(stdParallel) === 1) {
+          const card = singleCardCandidate(detectedGpus, res);
+          if (card) {
+            const single = await api.runtimePlan({ ...request, gpu_ids: String(card.index) });
+            if (cancelled) return;
+            if (single.available && single.engine_id === res.engine_id &&
+                single.offload_mode === "full_gpu" && single.vram_est_gib + 1.5 <= card.vram_free_mib / 1024) {
+              ids = [String(card.index)];
+              preview = { ...single, summary: "单卡可容纳完整模型，避免跨卡传输 · " + single.summary };
+            }
+          }
+        }
+        if (automatic && ids.join(",") !== gpuPin) {
+          setSelectedGpuIds(ids);
+          setVllmTp(String(ids.length));
+          setGpuTestResult(null);
+        }
+        setPlan(preview);
       })
       .catch((error) => {
         if (!cancelled) setPlanError(error instanceof Error ? error.message : "引擎检查失败，请稍后重试");
@@ -380,7 +417,7 @@ export const LoadModelModal: React.FC<Props> = ({
     return () => {
       cancelled = true;
     };
-  }, [open, selectedModel?.id, canLoadEngine, selectedEngine, contextLength, stdExtra, vllmExtra, vllmDtype, vllmKvDtype, vllmEager, stdNgl, stdNcmoe, stdKv, stdParallel, stdBatch, stdUbatch, gpuPin, vllmTp, vllmPp, inventoryKey, isLocked, isLoading, isErrorState]);
+  }, [open, selectedModel?.id, canLoadEngine, selectedEngine, contextLength, stdExtra, vllmExtra, vllmDtype, vllmKvDtype, vllmEager, stdNgl, stdNcmoe, stdKv, stdParallel, stdBatch, stdUbatch, stdThreads, singleUser, allowSingleUser, manualGpus, gpuPin, vllmTp, vllmPp, inventoryKey, isLocked, isLoading, isErrorState]);
 
   useEffect(() => {
     if (!open || !isLoading) return;
@@ -729,7 +766,7 @@ export const LoadModelModal: React.FC<Props> = ({
                 </div>
               )}
 
-              {/* Explicit Per-GPU Checkboxes + 全选显卡 + 多卡/异构混搭测试 (NO Auto mode!) */}
+              {/* Explicit selection always takes priority over automatic placement. */}
               {!isApple && detectedGpus.length > 0 && (
                 <fieldset style={{ margin: 0, padding: "11px 13px", borderRadius: 12, border: "1px solid var(--line)", background: "var(--surface-subtle)", minWidth: 0 }}>
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
@@ -737,6 +774,12 @@ export const LoadModelModal: React.FC<Props> = ({
                       选择显卡（已选 {selectedGpuIds.length}/{detectedGpus.length}）
                     </legend>
                     <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
+                      {detectedGpus.length > 1 && selectedEngine === "standard" && (
+                        <button type="button" className="btn btn-sm" aria-pressed={!manualGpus}
+                          onClick={() => { selectAllGpus(); setManualGpus(false); }}>
+                          {manualGpus ? "自动选卡" : "✓ 自动选卡"}
+                        </button>
+                      )}
                       {isMixedSelectedGpus && <span className="tag cyan">异构混搭</span>}
                       <button type="button" className="btn btn-sm" style={{ minHeight: 24, padding: "0 9px", fontSize: 11.5 }} onClick={selectAllGpus}>
                         全选显卡
@@ -909,11 +952,28 @@ export const LoadModelModal: React.FC<Props> = ({
                       <IconAlertTriangle size={13} /> {plan.warning}
                     </div>
                   )}
+                  {allowSingleUser && (
+                    <label style={{ display: "flex", alignItems: "center", gap: 7, fontSize: 12, cursor: "pointer" }}>
+                      <input type="checkbox" checked={singleUser} onChange={e => setSingleUser(e.target.checked)} />
+                      <span>单用户省显存 · 4K 上下文，每次处理 1 个请求。旧版引擎可能不支持。</span>
+                    </label>
+                  )}
                   {selectedModel?.has_mtp && (
                     <label style={{ display: "flex", alignItems: "center", gap: 7, fontSize: 12, color: "var(--ink-secondary)", cursor: "pointer" }}>
                       <input type="checkbox" checked={speculative} onChange={(e) => setSpeculative(e.target.checked)} style={{ accentColor: "var(--accent)" }} />
                       <span>启用 MTP 投机解码</span>
                     </label>
+                  )}
+                </div>
+              )}
+
+              {selectedEngine === "standard" && plan && !launchError && (
+                <div style={{ display: "grid", gap: 6, fontSize: 12, lineHeight: 1.6, color: "var(--ink-secondary)" }}>
+                  <span>{plan.summary}</span>
+                  {plan.warning && <span role="status" style={{ color: "var(--warn)" }}>{plan.warning}</span>}
+                  {plan.manual_layer_limit && (
+                    <button type="button" className="btn btn-sm" style={{ justifySelf: "start" }}
+                      onClick={() => setStdNgl(String(Math.max(99, plan.block_count + 1)))}>恢复 GPU 层数</button>
                   )}
                 </div>
               )}

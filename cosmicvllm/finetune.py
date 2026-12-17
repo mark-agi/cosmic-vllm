@@ -444,7 +444,7 @@ def create_paradigm_sample_dataset(datasets_dir: Path, paradigm: str = "sft") ->
     elif p in OFFLINE_RL_IDS:
         sample_dir = datasets_dir / "cosmic-cn-dpo-sample"
         pairs = [
-            ("介绍一下 Cosmic vLLM 的核心优势", "Cosmic vLLM 专为本地算力打造：一键部署推理与微调、内置免费加密内网穿透、支持多模型并发与 Apple/NVIDIA 全平台加速。", "这是一个软件，你可以用它运行模型，具体细节我不太清楚。"),
+            ("介绍一下奇点工厂的核心优势", "奇点工厂专为本地算力打造：一键部署推理与微调、内置免费加密内网穿透、支持多模型并发与 Apple/NVIDIA 全平台加速。", "这是一个软件，你可以用它运行模型，具体细节我不太清楚。"),
             ("24G 显存推荐跑什么大模型？", "24G 显存推荐 Qwen3-32B Q4 或 Qwen3.6-35B-A3B MoE，搭配 KV 压缩可流畅支撑 32K–64K 长上下文。", "你可以随便下载一个 70B FP16 模型试试看。"),
             ("微调显存不够怎么办？", "建议开启 QLoRA 4-bit + 梯度检查点，Batch Size 设为 1 并提高梯度累积步数，显存占用可直降 60% 以上。", "显存不够只能买更贵的显卡，没有办法。"),
             ("如何让模型同时服务对话与向量任务？", "在加载模型弹窗启用「并发追加挂载」，Cosmic 网关会自动按请求的 model 字段将流量精准路由到对应模型槽位。", "你必须每次先卸载一个模型再加载另一个。"),
@@ -465,7 +465,7 @@ def create_paradigm_sample_dataset(datasets_dir: Path, paradigm: str = "sft") ->
     elif p == "pt":
         sample_dir = datasets_dir / "cosmic-cn-pt-sample"
         rows = [
-            {"text": "Cosmic vLLM 是面向本地算力与多卡服务器的一站式推理与微调工作台，提供多模型并发、全套强化学习与免配置内网穿透能力。"},
+            {"text": "奇点工厂是面向本地算力与多卡服务器的一站式推理与微调工作台，提供多模型并发、全套强化学习与免配置内网穿透能力。"},
             {"text": "在多卡 GPU 集群上进行大模型微调时，结合分片优化器与梯度检查点可在有限显存下稳定完成 32B 至 70B 级参数训练。"},
             {"text": "群体相对策略优化（GRPO）通过同组采样对比计算相对优势，免去独立 Critic 模型，大幅降低推理强化学习的显存门槛。"},
             {"text": "Apple Silicon 的统一内存架构消除了主机内存与显存之间的 PCIe 拷贝瓶颈，使大内存 Mac 工作站也能高效执行本地 LoRA 与偏好对齐训练。"},
@@ -474,16 +474,16 @@ def create_paradigm_sample_dataset(datasets_dir: Path, paradigm: str = "sft") ->
     else:
         sample_dir = datasets_dir / "cosmic-cn-sample"
         rows = [
-            {"messages": [{"role": "user", "content": "介绍一下 Cosmic vLLM 是什么？"}, {"role": "assistant", "content": "Cosmic vLLM 是专为本地大模型打造的极简高性能工作台，支持 Windows、macOS Apple Silicon 与 Linux，内置全套推理加速、强化学习微调与一键内网穿透。"}]},
+            {"messages": [{"role": "user", "content": "介绍一下奇点工厂是什么？"}, {"role": "assistant", "content": "奇点工厂是专为本地大模型打造的极简高性能工作台，支持 Windows、macOS Apple Silicon 与 Linux，内置全套推理加速、强化学习微调与一键内网穿透。"}]},
             {"messages": [{"role": "user", "content": "Mac 16G 内存推荐跑什么模型？"}, {"role": "assistant", "content": "16G 统一内存 Mac 推荐使用 4B 至 8B 的 4-bit 苹果生态模型，在 Cosmic 苹果极速引擎下更省内存，可流畅跑出 18–45 tok/s。"}]},
-            {"messages": [{"role": "user", "content": "Cosmic vLLM 支持多模型同时运行吗？"}, {"role": "assistant", "content": "支持！在加载模型时开启「并发追加挂载」，可同时部署多个大模型，API 网关会自动按请求中的 model 名称精准分流。"}]},
+            {"messages": [{"role": "user", "content": "奇点工厂支持多模型同时运行吗？"}, {"role": "assistant", "content": "支持！在加载模型时开启「并发追加挂载」，可同时部署多个大模型，API 网关会自动按请求中的 model 名称精准分流。"}]},
             {"messages": [{"role": "user", "content": "什么是统一内存架构的优势？"}, {"role": "assistant", "content": "Apple Silicon 的 CPU 与 GPU 共享同一块高带宽物理内存，模型加载无需经过 PCIe 拷贝，显存池利用率极高。"}]},
             {"messages": [{"role": "user", "content": "如何在本地保护隐私数据？"}, {"role": "assistant", "content": "所有权重与推理均在本地设备离线执行，不上传任何对话内容，同时支持访问 PIN 锁屏保护。"}]},
             {"messages": [{"role": "user", "content": "LoRA 与 GRPO 微调有什么区别？"}, {"role": "assistant", "content": "LoRA/SFT 快速教会模型垂直领域知识与话术，GRPO 强化学习则通过可验证奖励函数进一步激发深度推理与严格格式输出能力。"}]},
-            {"messages": [{"role": "user", "content": "微调完成后怎么使用新模型？"}, {"role": "assistant", "content": "点击「一键合并权重并导入模型库」，Cosmic vLLM 会自动把适配器融合进基座模型并入库，随后即可直接在对话与 API 网关中加载。"}]},
+            {"messages": [{"role": "user", "content": "微调完成后怎么使用新模型？"}, {"role": "assistant", "content": "点击「一键合并权重并导入模型库」，奇点工厂会自动把适配器融合进基座模型并入库，随后即可直接在对话与 API 网关中加载。"}]},
             {"messages": [{"role": "user", "content": "如何降低微调时的显存/内存占用？"}, {"role": "assistant", "content": "选择 QLoRA 4-bit 或开启梯度检查点、将 Batch Size 设为 1 并提高梯度累积步数，即可在单张消费级显卡或 16G Mac 上稳跑。"}]},
             {"messages": [{"role": "user", "content": "Cosmic 算力计算器有什么用？"}, {"role": "assistant", "content": "内置 54 款 GPU 与 Apple Silicon 芯片参数，输入任意模型 B 数即可实时预估单路出字速度、并发上限与最大上下文长度。"}]},
-            {"messages": [{"role": "user", "content": "如何接入 Claude Code 或 Cursor？"}, {"role": "assistant", "content": "在 API 网关页面复制本地或穿透地址及 API 密钥，Cosmic vLLM 同时原生兼容 OpenAI /v1/chat/completions 与 Anthropic /v1/messages 协议。"}]},
+            {"messages": [{"role": "user", "content": "如何接入 Claude Code 或 Cursor？"}, {"role": "assistant", "content": "在 API 网关页面复制本地或穿透地址及 API 密钥，奇点工厂同时原生兼容 OpenAI /v1/chat/completions 与 Anthropic /v1/messages 协议。"}]},
         ]
         label = "SFT 中文对话"
 

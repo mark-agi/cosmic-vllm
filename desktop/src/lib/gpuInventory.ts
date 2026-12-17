@@ -1,4 +1,4 @@
-import type { AppEdition, DriverCheckResult, GpuIdentity, HardwareSnapshot } from "../types";
+import type { AppEdition, GpuInfo, LoadPlanPreview, DriverCheckResult, GpuIdentity, HardwareSnapshot } from "../types";
 
 // Local comparison only. Utilization, memory pressure, clocks and temperature change every poll.
 function boardKeys(cards?: GpuIdentity[]): string[] {
@@ -29,4 +29,22 @@ export function driverPlan(edition: AppEdition, hw: HardwareSnapshot | null, rep
     spec: report.recommended_package + "=" + report.recommended_version,
     changes: report.changes ?? [],
   };
+}
+
+// Only suggest a single card if weights, KV, scratch and headroom fit.
+// No narrowing of a user selection, multi-worker runtime or partial offload.
+export function singleCardCandidate(cards: GpuInfo[], plan: LoadPlanPreview): GpuInfo | undefined {
+  if (cards.length < 2 || !plan.available || plan.engine_id !== "standard" ||
+      plan.offload_mode !== "full_gpu" || plan.parallel_slots !== 1 ||
+      !Number.isFinite(plan.vram_est_gib) || plan.vram_est_gib <= 0) return;
+  const fits = cards.filter(g => g.compute_available !== false && g.gpu_uuid &&
+    g.utilization_pct < 50 && g.vram_free_mib >= 1024 * (plan.vram_est_gib + 1.5) &&
+    plan.vram_est_gib * 1024 <= g.vram_total_mib * 0.85);
+  // On the validated 4070 / V100 pair the 4070 won for small GGUFs.
+  // Keep capacity first for unknown combinations. Respect current GPU load.
+  const measuredPair = fits.length === 2 && fits.some(g => /\bV100\b/i.test(g.name)) &&
+    fits.some(g => /RTX 4070\b/i.test(g.name)) && plan.vram_est_gib < 4;
+  const priority = (g: GpuInfo) => measuredPair && /RTX 4070\b/i.test(g.name) ? 1 : 0;
+  return fits.sort((a, b) => Math.floor(a.utilization_pct / 10) - Math.floor(b.utilization_pct / 10) ||
+    priority(b) - priority(a) || b.vram_free_mib - a.vram_free_mib || a.index - b.index)[0];
 }

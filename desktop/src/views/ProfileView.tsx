@@ -605,7 +605,7 @@ export const ProfileView: React.FC<Props> = ({
               <div className="kpi-sub">
                 {profile?.subscription?.active
                   ? `套餐：${profile.subscription.plan_name}`
-                  : "本地 Cosmic vLLM 推理免费"}
+                  : "本地奇点工厂推理免费"}
               </div>
             </div>
           </div>
@@ -1023,7 +1023,7 @@ export const ProfileView: React.FC<Props> = ({
             <div>
               <div style={{ fontWeight: 600, fontSize: 13.5, color: "var(--ink)" }}>开机自动启动</div>
               <div style={{ fontSize: 12, color: "var(--ink-muted)", marginTop: 2 }}>
-                系统登录后自动在后台托盘拉起 Cosmic vLLM，适合 7×24 小时个人算力节点
+                系统登录后自动在后台托盘拉起奇点工厂，适合 7×24 小时个人算力节点
               </div>
             </div>
             <button
@@ -1231,7 +1231,7 @@ export const ProfileView: React.FC<Props> = ({
 
           <div style={{ display: "flex", flexDirection: "column", gap: 6, fontSize: 12.5, color: "var(--ink-secondary)" }}>
             <div>
-              节点名称：<strong style={{ color: "var(--ink)" }}>{profile?.channel?.channel_name || "本机 Cosmic vLLM 节点"}</strong>
+              节点名称：<strong style={{ color: "var(--ink)" }}>{profile?.channel?.channel_name || "本机奇点工厂节点"}</strong>
             </div>
             <div style={{ fontFamily: "var(--font-mono)", fontSize: 12 }}>
               设备标识：{profile?.device_id || "—"}

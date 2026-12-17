@@ -1,3 +1,4 @@
+import { factoryName } from "../lib/brand";
 import React, { useEffect, useRef, useState } from "react";
 import gsap from "gsap";
 import { useGSAP } from "@gsap/react";
@@ -260,7 +261,7 @@ export const DeveloperView: React.FC<Props> = ({
   -H "Authorization: Bearer ${keyText}" \\
   -d '{
     "model": "${modelId}",
-    "messages": [{"role": "user", "content": "你好，Cosmic vLLM！"}],
+    "messages": [{"role": "user", "content": "你好，奇点工厂！"}],
     "stream": true
   }'`,
     },
@@ -294,7 +295,7 @@ curl ${activeApiUrl}/images/generations \\
 curl ${activeApiUrl}/audio/speech \\
   -H "Content-Type: application/json" \\
   -H "Authorization: Bearer ${keyText}" \\
-  -d '{"model":"cosmic-speech-kokoro","voice":"zh-female-warm","input":"你好，这是 Cosmic vLLM 本地语音合成！","response_format":"wav"}' \\
+  -d '{"model":"cosmic-speech-kokoro","voice":"zh-female-warm","input":"你好，这是奇点工厂本地语音合成！","response_format":"wav"}' \\
   --output cosmic-speech.wav
 
 # 2. 语音转文字 / 自动 SRT 字幕
@@ -329,7 +330,7 @@ curl ${activeApiUrl}/digital-human/generations \\
   -d '{
     "model": "cosmic-avatar-musetalk",
     "avatar_id": "<your_avatar_id>",
-    "text": "大家好，今天带你实测本地私有化部署的 Cosmic vLLM 全模态工作台！",
+    "text": "大家好，今天带你实测本地私有化部署的奇点工厂全模态工作台！",
     "voice": "zh-female-warm",
     "aspect_ratio": "9:16"
   }'
@@ -400,7 +401,7 @@ MODEL=${modelId}`,
               <ModelAvatar
                 avatarUrl={runtime?.model?.avatar_url}
                 vendor={runtime?.model?.vendor}
-                name={runtime?.model?.name || "Cosmic vLLM"}
+                name={runtime?.model?.name || factoryName}
                 size={48}
               />
               <div style={{ minWidth: 0 }}>
@@ -698,12 +699,12 @@ MODEL=${modelId}`,
               <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
                 <span style={{ fontWeight: 600, fontSize: 15, display: "inline-flex", alignItems: "center", gap: 8 }}>
                   <IconBot size={17} />
-                  导入到 Cosmic Bot
+                  导入到奇点智能体
                 </span>
                 <span className="tag">原生集成</span>
               </div>
               <p style={{ margin: 0, fontSize: 13, color: "var(--ink-secondary)", lineHeight: 1.6 }}>
-                将当前地址、密钥与本地模型清单一键写入 Cosmic Bot。
+                将当前地址、密钥与本地模型清单一键写入奇点智能体。
               </p>
 
               <div className="seg-pills" style={{ alignSelf: "flex-start" }}>
@@ -746,7 +747,7 @@ MODEL=${modelId}`,
                 disabled={botBusy}
               >
                 <IconBot size={15} />
-                {botBusy ? "导入中…" : "一键导入 Cosmic Bot"}
+                {botBusy ? "导入中…" : "一键导入奇点智能体"}
               </button>
               <a
                 href="https://cosmicagi.cn/software#download-center"

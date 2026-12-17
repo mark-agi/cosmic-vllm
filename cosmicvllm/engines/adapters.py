@@ -84,8 +84,8 @@ def get_performance_modes(edition: str | None = None) -> list[dict[str, Any]]:
             "id": "max_speed",
             "name": "超极速模式",
             "en_name": "Ultra Speed",
-            "target_tps": "纯显存满速出字",
-            "tagline": "纯 GPU 显存极限吞吐，最低首字延迟",
+            "target_tps": "持续生成优先",
+            "tagline": "针对持续生成优化，请实测首字等待时间",
             "preferred_engines": ["cosmic_turbo", "standard", "vllm"],
             "defaults": {"context_length": 32768, "kv_cache": "auto", "speculative": True},
         },
@@ -166,7 +166,7 @@ def detect_all_engines(cfg: CosmicConfig, edition: str | None = None) -> list[di
                 "id": "cosmic_turbo",
                 "group": "tier",
                 "name": "超极速模式",
-                "role": "纯统一内存满速出字",
+                "role": "统一内存推理",
                 "description": "Apple Silicon 全速通道，优先吞吐与最低延迟。",
                 "available": mac_turbo_ok,
                 "bundled": has_mac_mlx,
@@ -299,7 +299,7 @@ def detect_all_engines(cfg: CosmicConfig, edition: str | None = None) -> list[di
             "group": "tier",
             "name": "超极速模式",
             "role": "纯 GPU 显存极限出字速度",
-            "description": "纯显存满速推理，最低首字延迟（未装极速专核时诚实提示基础通道）。",
+            "description": "优先提高持续生成吞吐，首字用时可能较长。",
             "available": turbo_ok,
             "bundled": turbo_ok,
             "runtime_tier": turbo_tier,
@@ -537,6 +537,35 @@ def pick_engine_for_model(model: dict[str, Any], mode: str, requested_engine: st
         if avail.get(eid):
             return eid
     raise RuntimeError("本机未检测到可用推理运行核心，请前往「硬件」页一键部署标准核心。")
+
+
+def _configure_turbo_cuda_linker(cuda: Path, env: dict[str, str]) -> None:
+    """Keep the Linux TVM JIT on the same CUDA runtime as the pip toolkit."""
+    # TVM links -L$CUDA_HOME/lib64 -lcudart. A pip toolkit may ship only
+    # lib/libcudart.so.13, silently letting the system's CUDA 11 win.
+    match = re.fullmatch(r"cu(1[0-9])", cuda.name)
+    if not match or (cuda / "lib64/libcudart.so").is_file():
+        return
+    runtime = cuda / "lib" / f"libcudart.so.{match[1]}"
+    if not runtime.is_file():
+        return
+    import hashlib
+
+    key = hashlib.sha256(os.fsencode(runtime.resolve())).hexdigest()[:16]
+    cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+    private = cache / "cosmicvllm" / f"turbo-{cuda.name}-{key}"
+    libs = private / "lib"
+    libs.mkdir(parents=True, exist_ok=True)
+    link = libs / "libcudart.so"
+    try:
+        link.symlink_to(runtime.resolve())
+    except FileExistsError:
+        if not link.is_symlink() or link.resolve() != runtime.resolve():
+            raise RuntimeError("极速专核 CUDA 运行库链接与工具包不一致，请检查缓存目录。")
+    old = env.get("LIBRARY_PATH", "")
+    env["LIBRARY_PATH"] = f"{libs}:{old}" if old else str(libs)
+    # A previously built .so may still contain a CUDA 11 DT_NEEDED entry.
+    env["TVM_FFI_CACHE_DIR"] = str(private / "tvm-ffi")
 
 
 def _uses_volta(model: dict[str, Any]) -> bool:
@@ -781,6 +810,20 @@ def plan_auto_offload(
             vram_est_gib = round(gpu_layers * per_layer + overhead_gib, 2)
             ram_est_gib = round(max(0.8, (block_count - gpu_layers) * per_layer + 0.8), 2)
 
+    # A manual layer cap used to leave the preview claiming full GPU residency.
+    # llama.cpp counts the output layer too. Keep the user's cap when it is
+    # stricter than the memory-based plan and estimate the remaining host load.
+    cap = cfg_ov.get("n_gpu_layers")
+    manual_split = (cap is not None and engine_id == "standard" and not is_moe
+                    and not is_apple_silicon and not gpu_blocked and tot_vram > 0.5
+                    and 0 < int(cap) <= block_count and int(cap) <= n_gpu_layers)
+    if manual_split:
+        n_gpu_layers = int(cap)
+        offload_mode = "dense_split"
+        fraction = n_gpu_layers / (block_count + 1)
+        vram_est_gib = round(size_gib * fraction + overhead_gib, 2)
+        ram_est_gib = round(size_gib * (1 - fraction) + 0.8, 2)
+
     # Human-readable summary + memory pressure warning
     warning = ""
     apple_swap_pressure = False
@@ -807,13 +850,16 @@ def plan_auto_offload(
     elif tot_vram > 0 and avail_vram > 0 and avail_vram < tot_vram * 0.65:
         warning = (
             f"检测到本机显存正被其他应用占用（总 {tot_vram:.1f} GB / 当前空闲 {avail_vram:.1f} GB），"
-            "已按实时空闲显存自动规划分层，确保不爆显存、不卡桌面。"
+            "已按空闲显存规划分层，请留意运行中的显存占用。"
         )
+
+    if manual_split and size_gib <= vram_for_weights:
+        warning = "GPU 层数受手动限制，部分计算将交给 CPU。按当前估算模型可以完整放入显存，建议恢复自动分层。" + warning
 
     if is_apple_silicon:
         summary = f"Apple 统一内存全量驻留 · {block_count} 层 · KV {kv_type.upper()} · {ctx // 1024}K 上下文"
     elif offload_mode == "full_gpu":
-        summary = f"全模型 {block_count} 层 100% 锁显存 · KV {kv_type.upper()} · {ctx // 1024}K 上下文 · {parallel_slots} 并发槽"
+        summary = f"预计全模型驻留显存 · {block_count} 个计算层 · KV {kv_type.upper()} · {ctx // 1024}K 上下文 · {parallel_slots} 并发槽"
     elif offload_mode == "moe_tiered":
         gpu_moe = max(0, block_count - int(n_cpu_moe or 0))
         summary = (
@@ -823,7 +869,7 @@ def plan_auto_offload(
     elif offload_mode == "moe_all_cpu":
         summary = f"全 {block_count} 层 Attention/共享专家与 KV 锁显存 · 路由专家全部分层至系统内存 · KV {kv_type.upper()} · {ctx // 1024}K 上下文"
     elif offload_mode == "dense_split":
-        summary = f"稠密模型自动分层：{n_gpu_layers}/{block_count} 层驻留显存 + 其余分层内存 · KV {kv_type.upper()} · {ctx // 1024}K 上下文"
+        summary = f"预计 {n_gpu_layers}/{block_count + 1} 层驻留显存（含输出层），其余使用内存 · KV {kv_type.upper()} · {ctx // 1024}K 上下文"
     elif offload_mode == "gpu_unavailable":
         summary = GPU_REQUIRED_ERROR
     else:
@@ -832,6 +878,7 @@ def plan_auto_offload(
     return {
         "engine_id": engine_id,
         "offload_mode": offload_mode,
+        "manual_layer_limit": bool(manual_split and size_gib <= vram_for_weights),
         "gpu_blocked": gpu_blocked,
         "is_moe": is_moe,
         "is_apple_silicon": is_apple_silicon,
@@ -1102,7 +1149,7 @@ def estimate_mode_speeds(
                     "engine_label": engine_display_name(eid),
                     "estimated_tps_range": sp["estimated_tps_range"],
                     "estimated_tps_mid": sp["estimated_tps_mid"],
-                    "speed_note": "原装 vLLM 满速吞吐",
+                    "speed_note": "原装 vLLM，吞吐为估算值",
                     "vram_est_gib": base_plan["vram_est_gib"],
                     "ram_est_gib": 1.0,
                     "offload_mode": "full_gpu",
@@ -1151,7 +1198,7 @@ def preview_load_plan(
     model["host_has_volta_gpu"] = _uses_volta(model)
     error = ""
     try:
-        engine_id, _ = _launch_engine(model, cfg, mode, engine_override, cfg.resolved_binaries())
+        engine_id, fallback = _launch_engine(model, cfg, mode, engine_override, cfg.resolved_binaries())
     except (ValueError, RuntimeError) as exc:
         error = str(exc)
         engine_id = to_public_engine_id(engine_override) or "auto"
@@ -1188,6 +1235,9 @@ def preview_load_plan(
     plan["context_label"] = _fmt_ctx_label(ctx)
     plan["gpu_name"] = gpu_name or "CPU"
     plan["engine_label"] = engine_display_name(engine_id)
+    if not error and fallback:
+        plan["summary"] = fallback + " · " + plan["summary"]
+        plan["fallback_reason"] = fallback
     plan["supports_custom_config"] = engine_id in ("standard", "vllm")
     plan["mode_estimates"] = estimate_mode_speeds(model, hw, ctx)
     if len(gpus) > 1 and not bool(hw.get("is_apple_silicon")):
@@ -1856,6 +1906,7 @@ def resolve_launch_spec(
             venv_root = Path(ft_bin).resolve().parent.parent
             for cand in sorted(venv_root.glob("lib/python*/site-packages/nvidia/cu1*"), reverse=True):
                 if (cand / "bin" / "nvcc").is_file():
+                    _configure_turbo_cuda_linker(cand, ft_env)
                     ft_env["CUDA_HOME"] = str(cand)
                     ft_env["PATH"] = f"{cand / 'bin'}:{ft_env.get('PATH', '')}"
                     if (cand / "lib").is_dir():
@@ -1876,6 +1927,20 @@ def resolve_launch_spec(
             if not supports_parallel_switch([ft_bin, "serve"], "--tensor-parallel-size"):
                 raise ValueError("当前极速专核未提供张量并行参数，请选择单卡或原装 llama.cpp。")
             cmd += ["--tensor-parallel-size", str(ft_tp)]
+        # Opt-in, measured 4K dense GGUF profile only. Keep old CLI defaults.
+        single_user = False
+        if (cfg_ov.get("single_user") is True and len(cards) == 1 and fmt == "gguf"
+                and model.get("is_moe") is False and not model.get("expert_count")
+                and not (use_spec and model.get("has_mtp")) and ctx == 4096
+                and resolve_edition() == "linux" and not _uses_volta(model)):
+            profile = {
+                "--cuda-graph-max-bs": "1", "--max-seq-len-override": "4096",
+                "--max-running-requests": "1", "--memory-ratio": "0.75", "--num-tokens": "8192",
+            }
+            if all(supports_parallel_switch([ft_bin, "serve"], flag) for flag in profile):
+                for flag, value in profile.items():
+                    cmd.extend([flag, value])
+                single_user = True
         if model.get("is_moe"):
             cmd += ["--moe-strategy", "auto", "--moe-cache-auto", "--kv-reserve-tokens", str(min(ctx, 32768))]
             if mode == "memory_tier":
@@ -1898,7 +1963,8 @@ def resolve_launch_spec(
                     "tensor_parallel_size": ft_tp,
                     "heterogeneous_gpus": bool(split_info and split_info["heterogeneous"]),
                     "max_memory": split_info["max_memory"] if split_info else {},
-                    "plan_summary": f"极速档（超快）· TP {ft_tp} · {ctx // 1024}K 上下文",
+                    **({"single_user": True, "kv_capacity_tokens": 8192} if single_user else {}),
+                    "plan_summary": ("单用户 · " if single_user else "") + f"极速档（超快）· TP {ft_tp} · {ctx // 1024}K 上下文",
                 },
             ),
             cfg, bins, model,

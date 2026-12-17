@@ -1128,7 +1128,7 @@ export const PluginsView: React.FC<Props> = ({
       <section style={{ display: "flex", flexDirection: "column", gap: 10 }}>
         <div className="section-heading">
           <h2 className="section-title">一键安装常用软件库 & 扩展工坊</h2>
-          <span className="tag indigo">Cosmic Bots · CC Switch · ChatGPT · 视频/微调</span>
+          <span className="tag indigo">奇点智能体 · CC Switch · ChatGPT · 视频/微调</span>
         </div>
 
         {(plugins?.companion_tools?.length || 0) > 0 && (

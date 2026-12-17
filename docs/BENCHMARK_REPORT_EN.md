@@ -1,5 +1,7 @@
 # Cosmic vLLM v4.0.1 — 5-GPU Real-Silicon Benchmark Report
 
+> **Historical record under review. Different runtime versions, offload policies and devices were used. Do not advertise these multipliers for current builds.**
+
 > **Date**: December 15, 2026  
 > **Hardware Tested**: RTX 4090 48G · RTX 3080 20G · RTX 4070 12G (GPU Unlock) · Tesla V100 16G (HBM2 + Volta Opt) · **V100 16G + RTX 4070 12G Heterogeneous Mixed (28G)**  
 > **Baselines**: Mainstream official engines — **`llama.cpp`** (the standard inference engine powering **Ollama** & **LM Studio**; our Linux baseline directly ran LM Studio 2.83.0's official bundled `llama-server`) and **official `vLLM`** (`0.29.0` on Windows / `0.31.0` on Linux)  

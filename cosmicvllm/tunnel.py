@@ -586,9 +586,9 @@ def import_to_local_cosmic_bot(
         "model_count": len(clean_models),
         "default_model": active_model or clean_models[0],
         "message": (
-            f"已一键导入本机 Cosmic Bot（{site_cn}，写入 {len(clean_models)} 个模型与密钥，已同步至 Cosmic Bots 实例配置），打开或刷新 Cosmic Bot 即可直接选用！"
+            f"已一键导入本机奇点智能体（{site_cn}，写入 {len(clean_models)} 个模型与密钥，已同步至奇点智能体实例配置），打开或刷新奇点智能体即可直接选用！"
             if existed
-            else f"已预写入 Cosmic Bot 配置目录（{site_cn} · {cb_config_file}）；安装并打开 Cosmic Bot 后将自动识别本机 CosmicVLLM 算力！"
+            else f"已预写入奇点智能体配置目录（{site_cn} · {cb_config_file}）；安装并打开奇点智能体后将自动识别本机奇点工厂算力！"
         ),
     }
 

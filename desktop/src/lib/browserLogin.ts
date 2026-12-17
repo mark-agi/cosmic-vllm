@@ -55,7 +55,7 @@ export async function loginInBrowser(site: Site, signal: AbortSignal, switching 
         || target.username || target.password || target.hash || target.pathname !== "/sign-in"
         || target.searchParams.get("mode") !== "login" || [...target.searchParams].length !== 2
         || target.searchParams.get("redirect") !== "/desktop-auth/complete?state=" + state) {
-      throw new Error("授权链接无效，请更新 Cosmic vLLM 后重试。");
+      throw new Error("授权链接无效，请更新奇点工厂后重试。");
     }
     if (desktop) {
       try { await desktop(target.href); }

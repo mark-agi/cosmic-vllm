@@ -690,7 +690,7 @@ def get_addons(cfg: CosmicConfig, hw: dict[str, Any], edition: str | None = None
                 "available_on_edition": True,
                 "linux_only": False,
                 "requires_sudo": False,
-                "summary": "Cosmic vLLM 已内置免登录一键内网穿透；如需团队多节点私有 Mesh 组网，可在此选装 Tailscale。",
+                "summary": "奇点工厂已内置免登录一键内网穿透；如需团队多节点私有 Mesh 组网，可在此选装 Tailscale。",
                 "action_label": "已安装" if ts.get("installed") else "打开 Tailscale 安装",
                 "command": "",
                 "download_url": "https://tailscale.com/download",
@@ -802,7 +802,7 @@ def get_addons(cfg: CosmicConfig, hw: dict[str, Any], edition: str | None = None
             "available_on_edition": True,
             "linux_only": False,
             "requires_sudo": False,
-            "summary": "Cosmic vLLM 已内置免登录一键内网穿透；如需团队多节点私有 Mesh 组网，可在此选装 Tailscale。",
+            "summary": "奇点工厂已内置免登录一键内网穿透；如需团队多节点私有 Mesh 组网，可在此选装 Tailscale。",
             "action_label": "已安装" if ts.get("installed") else "打开 Tailscale 安装",
             "command": "",
             "download_url": "https://tailscale.com/download",
@@ -1010,7 +1010,7 @@ def install_addon(
         return {
             "ok": True,
             "open_url": "https://tailscale.com/download",
-            "message": "已打开 Tailscale 官方下载入口（日常外网穿透可直接用 CosmicVLLM 内置通道，无需配置 Tailscale）。",
+            "message": "已打开 Tailscale 官方下载入口（日常外网穿透可直接用奇点工厂内置通道，无需配置 Tailscale）。",
         }
 
     return {
@@ -1243,11 +1243,11 @@ def get_companion_tools(cfg: CosmicConfig, edition: str | None = None) -> list[d
     return [
         {
             "id": "cosmic_bots",
-            "name": "Cosmic Bots",
+            "name": "奇点智能体",
             "category": "ai_app",
             "installed": bool(cb_found),
             "binary": cb_found,
-            "summary": "全端个人 AI 工作台，无缝直连本机 Cosmic vLLM 算力节点。",
+            "summary": "全端个人 AI 工作台，无缝直连本机奇点工厂算力节点。",
             "action_label": "已安装" if cb_found else "一键下载安装",
             "download_url": "https://cosmicagi.cn/software#cosmic-story",
             "can_auto_install": False,
@@ -1258,7 +1258,7 @@ def get_companion_tools(cfg: CosmicConfig, edition: str | None = None) -> list[d
             "category": "ai_app",
             "installed": bool(cc_found),
             "binary": cc_found,
-            "summary": "一键切换 Claude Code / Codex / OpenCode / 本地 Cosmic vLLM API 配置。",
+            "summary": "一键切换 Claude Code / Codex / OpenCode / 本地奇点工厂 API 配置。",
             "action_label": "已安装" if cc_found else "一键安装 / 下载",
             "download_url": "https://github.com/farion1231/cc-switch/releases/latest",
             "can_auto_install": ed == "macos" and bool(shutil.which("brew")),

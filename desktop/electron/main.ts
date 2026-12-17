@@ -5,6 +5,7 @@ import { chmodSync, closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, o
 import { createServer } from "node:net";
 import { delimiter, dirname, join, resolve } from "node:path";
 
+const factoryName = () => /^zh(?:-|$)/i.test(app.getLocale()) ? "奇点工厂" : "Cosmic Factory";
 const APP_VERSION = app.getVersion();
 const IS_DEV = !app.isPackaged;
 const DEFAULT_GATEWAY_PORT = Number(process.env.COSMICVLLM_PORT || "1234");
@@ -12,11 +13,12 @@ const START_HIDDEN = process.argv.includes("--hidden") || (process.platform === 
 
 if (process.platform === "linux" && process.env.APPIMAGE) {
   if (app.commandLine.hasSwitch("no-sandbox")) {
-    dialog.showErrorBox("Cosmic vLLM", "无法安全启用应用沙箱，已停止启动。请使用已验证的系统安装包或联系支持。");
+    dialog.showErrorBox("奇点工厂", "无法安全启用应用沙箱，已停止启动。请使用已验证的系统安装包或联系支持。");
     app.exit(1);
   }
   app.enableSandbox();
 }
+// Keep the existing Electron data directory and login items across upgrades.
 app.setName("Cosmic vLLM");
 if (process.platform === "win32") {
   app.setAppUserModelId("ai.cosmic.vllm");
@@ -108,8 +110,9 @@ function applyAutoStart(enabled: boolean): void {
           "[Desktop Entry]",
           "Type=Application",
           "Version=1.0",
-          "Name=Cosmic vLLM",
-          "Comment=Cosmic vLLM Local AI Workstation",
+          "Name=Cosmic Factory",
+          "Name[zh_CN]=奇点工厂",
+          "Comment=Cosmic Factory Local AI Workstation",
           `Exec="${execPath}" --hidden`,
           "Icon=cosmic-vllm",
           "Terminal=false",
@@ -173,10 +176,10 @@ function refreshTrayMenu(): void {
         ? "模型加载中…"
         : "待机 · 本地网关在线";
   const tunnelSuffix = trayStatus.tunnelConnected ? " · 穿透在线" : "";
-  tray.setToolTip(`Cosmic vLLM v${APP_VERSION} · ${statusText}${tunnelSuffix}`);
+  tray.setToolTip(`${factoryName()} v${APP_VERSION} · ${statusText}${tunnelSuffix}`);
 
   const menu = Menu.buildFromTemplate([
-    { label: `Cosmic vLLM v${APP_VERSION}`, enabled: false },
+    { label: `${factoryName()} v${APP_VERSION}`, enabled: false },
     { label: `${statusText}${tunnelSuffix}`, enabled: false },
     { type: "separator" },
     {
@@ -216,7 +219,7 @@ function refreshTrayMenu(): void {
     },
     { type: "separator" },
     {
-      label: "彻底退出 Cosmic vLLM",
+      label: "彻底退出 奇点工厂",
       click: () => {
         isQuitting = true;
         app.quit();
@@ -527,9 +530,9 @@ function createSplashWindow(): void {
 </head>
 <body>
   <div class="card">
-    ${logoSrc ? `<img class="logo" src="${logoSrc}" alt="Cosmic vLLM" />` : ""}
+    ${logoSrc ? `<img class="logo" src="${logoSrc}" alt="奇点工厂" />` : ""}
     <div class="title-row">
-      <span class="title">Cosmic vLLM</span>
+      <span class="title">${factoryName()}</span>
       <span class="ver">v${APP_VERSION}</span>
     </div>
     <div id="st" class="status">正在启动本地推理服务…</div>
@@ -955,7 +958,7 @@ async function ensureBackend(preferredPort: number): Promise<number> {
     }
     const env = buildBackendEnv(isolated, cand.command);
     lastEnv = env;
-    updateSplashStatus(`正在启动 Cosmic vLLM 网关 (端口 ${port})...`);
+    updateSplashStatus(`正在启动 奇点工厂 网关 (端口 ${port})...`);
     let spawnErr: string | null = null;
     const child = spawnBackendProcess(
       cand.command,
@@ -1012,7 +1015,7 @@ async function ensureBackend(preferredPort: number): Promise<number> {
 
   const logTail = readBackendLogTail(lastEnv);
   throw new Error(
-    "未能启动 CosmicVLLM 后端服务：\n" +
+    "未能启动奇点工厂 后端服务：\n" +
       errors.join("\n") +
       (lastBootstrapError ? `\n[${lastBootstrapError}]` : "") +
       (logTail ? `\n\n后端日志：\n${logTail}` : ""),
@@ -1045,7 +1048,7 @@ function createWindow(port: number): void {
     minHeight: 640,
     show: false,
     backgroundColor: "#F5F5F7",
-    title: `Cosmic vLLM v${APP_VERSION}`,
+    title: `${factoryName()} v${APP_VERSION}`,
     icon: resolveAppIcon(),
     autoHideMenuBar: true,
     ...(isWin
@@ -1133,7 +1136,7 @@ function createWindow(port: number): void {
       return;
     }
     void dialog.showMessageBox(current, {
-      type: "error", title: "Cosmic vLLM", message: "工作台显示进程意外退出",
+      type: "error", title: factoryName(), message: "工作台显示进程意外退出",
       detail: "请检查系统可用内存和显存。重新打开界面不会重复提交加载请求。",
       buttons: ["重新打开界面", "关闭"], cancelId: 1,
     }).then(({ response }) => {
@@ -1176,7 +1179,7 @@ if (gotSingleInstanceLock) {
       activeGatewayPort = await ensureBackend(DEFAULT_GATEWAY_PORT);
     } catch (err) {
       closeSplashWindow();
-      dialog.showErrorBox("CosmicVLLM 启动失败", String(err));
+      dialog.showErrorBox("奇点工厂启动失败", String(err));
       isQuitting = true;
       app.quit();
       return;

@@ -1,3 +1,5 @@
+import { version as buildVersion } from "../package.json";
+import { factoryName } from "./lib/brand";
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import gsap from "gsap";
 import { useGSAP } from "@gsap/react";
@@ -209,7 +211,7 @@ export const App: React.FC = () => {
     return () => window.clearInterval(timer);
   }, [canAccessWorkspace, refreshStatic, refreshLive]);
 
-  // Silent background check for new Cosmic vLLM desktop releases
+  // Silent background check for new Cosmic Factory desktop releases
   useEffect(() => {
     if (!canAccessWorkspace) return;
     const t = window.setTimeout(() => {
@@ -359,10 +361,10 @@ export const App: React.FC = () => {
             type="button"
             className="sidebar-brand-btn"
             onClick={() => setTab("chat")}
-            title={`Cosmic vLLM v4.1.2 · ${edition === "macos" ? "macOS" : edition === "linux" ? "Linux" : "Windows"}`}
+            title={`${factoryName} v${buildVersion} · ${edition === "macos" ? "macOS" : edition === "linux" ? "Linux" : "Windows"}`}
           >
             <CosmicLogo size={26} />
-            <span className="sidebar-wordmark">Cosmic vLLM</span>
+            <span className="sidebar-wordmark">{factoryName}</span>
           </button>
           <span className="brand-version">4.1</span>
         </div>

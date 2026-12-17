@@ -1,3 +1,4 @@
+import { factoryName } from "../lib/brand";
 import React, { useState } from "react";
 import { hubAvatarProxyUrl } from "../lib/api";
 import cosmicLogoImg from "../assets/cosmic-logo.png";
@@ -22,7 +23,7 @@ interface IconProps {
 export const CosmicLogo: React.FC<{ size?: number; className?: string }> = ({ size = 34, className }) => (
   <img
     src={cosmicLogoImg}
-    alt="Cosmic vLLM"
+    alt={factoryName}
     width={size}
     height={size}
     className={className}

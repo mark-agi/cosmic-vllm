@@ -8,7 +8,7 @@ from .api import create_app
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(prog="cosmicvllm", description="CosmicVLLM Local Multi-Engine Runtime Server")
+    parser = argparse.ArgumentParser(prog="cosmicvllm", description="Cosmic Factory Local Multi-Engine Runtime Server")
     sub = parser.add_subparsers(dest="cmd")
     serve = sub.add_parser("serve", help="Run the CosmicVLLM API & UI gateway")
     serve.add_argument("--host", default="127.0.0.1")
