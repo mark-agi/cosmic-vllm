@@ -5,16 +5,31 @@
 **High-Speed Local, Cross-OS & Heterogeneous Multi-GPU AI Inference Runtime**  
 **面向个人工作站、二手算力显卡与异构多卡的高速本地 AI 推理运行时**
 
-[![Version](https://img.shields.io/badge/version-4.1.1-6366F1.svg)](https://github.com/mark-agi/cosmic-vllm)
+[![Version](https://img.shields.io/badge/Linux-4.1.2-6366F1.svg)](https://github.com/mark-agi/cosmic-vllm)
 [![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-06B6D4.svg)](#platform-support)
 [![Benchmarks](https://img.shields.io/badge/5--GPU%20Benchmark-14.87x%20Decode%20%7C%20120.6x%20Prefill-8B5CF6.svg)](docs/BENCHMARK_REPORT_EN.md)
-[![Tests](https://img.shields.io/badge/tests-265%20passing-10B981.svg)](#testing)
+[![Tests](https://img.shields.io/badge/tests-281%20passing-10B981.svg)](#testing)
 
 [**中文完整五卡实测报告 (Benchmark Report ZH)**](docs/BENCHMARK_REPORT_ZH.md) · [**Full 5-GPU Benchmark Report (EN)**](docs/BENCHMARK_REPORT_EN.md)
 
 </div>
 
 ---
+
+## Linux 4.1.2 · 本次验证范围
+
+[Linux x86_64 downloads and SHA-256 files](https://github.com/mark-agi/cosmic-vllm/releases/tag/v4.1.2) · [其他平台下载](https://cosmicagi.cn/software#cosmic-vllm)
+
+On the same Linux host with Qwen3.6-27B Q4_K_M, the 4.1.2 backend returned the following rates in two 160-token responses per configuration. Rates use total response time. Mixed cards add capacity and can increase latency.
+
+| GPU configuration | 4.1.1 tokens/s | 4.1.2 tokens/s |
+| --- | --- | --- |
+| Tesla V100 PCIe 32 GB | 30.49 / 30.48 | 30.51 / 30.52 |
+| Tesla V100 PCIe 32 GB + RTX 4070 12 GB, layer split | 28.26 / 28.28 | 28.29 / 28.24 |
+
+本次主要修复启动参数、组件校验和设备选择。两轮数据没有显示明显提速。下文的 35B MoE、125B MoE 与其他显卡跑分来自早期特定环境，本轮未复现。比较时需匹配模型、量化、后端、显存、批次和计时口径。提示词处理速度不能作为逐字生成速度。
+
+The following historical 35B and 125B results have not been independently reproduced for this release. Compare matching models, quantizations, backends and timing methods. Prompt processing and output generation measure different phases.
 
 ## Why Cosmic vLLM? / 为什么选择 Cosmic vLLM？
 

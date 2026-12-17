@@ -2,6 +2,9 @@ import React from "react";
 import ReactDOM from "react-dom/client";
 import "./styles/theme.css";
 import { App } from "./App";
+import { version as buildVersion } from "../package.json";
+
+document.title = `Cosmic vLLM v${buildVersion}`;
 
 class WorkspaceBoundary extends React.Component<React.PropsWithChildren, { failed: boolean }> {
   state = { failed: false };
