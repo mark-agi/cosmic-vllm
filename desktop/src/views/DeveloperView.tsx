@@ -1,3 +1,4 @@
+import { remainingLabel } from "../lib/loadTiming";
 import { factoryName } from "../lib/brand";
 import React, { useEffect, useRef, useState } from "react";
 import gsap from "gsap";
@@ -410,7 +411,7 @@ MODEL=${modelId}`,
                     {runtime?.status === "ready" && runtime.model
                       ? runtime.model.name
                       : runtime?.status === "loading"
-                        ? `加载中 ${runtime.load_progress_pct ?? 10}% · ${runtime.model?.name || ""}`
+                        ? `${remainingLabel(runtime)} · ${runtime.model?.name || ""}`
                         : "尚未加载模型"}
                   </span>
                   <span className={`tag ${runtime?.status === "ready" ? "ok" : runtime?.status === "loading" ? "cyan" : ""}`}>

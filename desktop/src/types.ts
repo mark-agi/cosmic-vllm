@@ -156,6 +156,9 @@ export interface EngineCustomConfig {
 }
 
 export interface ModeSpeedEstimate {
+  backend_driver?: string | null;
+  available?: boolean;
+  launch_error?: string;
   engine_id: string;
   engine_label: string;
   estimated_tps_low?: number;
@@ -196,6 +199,9 @@ export interface BenchmarkResult {
 }
 
 export interface LoadPlanPreview {
+  recommended_engine?: string | null;
+  kv_managed_by_engine?: boolean;
+  backend_driver?: string | null;
   manual_layer_limit?: boolean;
   available?: boolean;
   launch_error?: string;
@@ -313,6 +319,10 @@ export interface RuntimeSlot {
   loaded_gib?: number;
   target_gib?: number;
   load_elapsed_s?: number | null;
+  load_remaining_s?: number | null;
+  load_timeout_remaining_s?: number | null;
+  load_eta_source?: "history" | "cold" | "transfer" | "jit" | "experts" | "warmup" | "overdue" | "unknown" | "beyond_timeout";
+  backend_name?: string | null;
   started_at: number | null;
   ready_at: number | null;
   load_seconds: number | null;
@@ -341,6 +351,10 @@ export interface RuntimeStatus {
   loaded_gib?: number;
   target_gib?: number;
   load_elapsed_s?: number | null;
+  load_remaining_s?: number | null;
+  load_timeout_remaining_s?: number | null;
+  load_eta_source?: "history" | "cold" | "transfer" | "jit" | "experts" | "warmup" | "overdue" | "unknown" | "beyond_timeout";
+  backend_name?: string | null;
   started_at: number | null;
   ready_at: number | null;
   load_seconds: number | null;

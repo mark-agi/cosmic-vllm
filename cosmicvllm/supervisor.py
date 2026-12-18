@@ -14,8 +14,10 @@ import urllib.error
 import urllib.request
 import uuid
 from typing import Any
+from pathlib import Path
 
 from .config import CosmicConfig
+from .load_timing import LoadHistory, LoadTiming, empty_cuda_cache, timing_key
 from .parallel import auto_gpu_order, parse_selection
 from .engines.adapters import EngineLaunchSpec, engine_display_name, resolve_launch_spec
 
@@ -258,7 +260,7 @@ def diagnose_load_failure(
     return full_msg, tail
 
 
-def _probe_http_health(base_url: str) -> str:
+def _probe_http_health(base_url: str, details: dict | None = None) -> str:
     """Return 'ok' (200 or 404/405 unsupported), 'loading' (503), or 'unreachable'."""
     try:
         with urllib.request.urlopen(f"{base_url}/health", timeout=2.0) as r:
@@ -268,6 +270,8 @@ def _probe_http_health(base_url: str) -> str:
                 payload = r.read(8193).strip()
                 if payload.startswith(b"{"):
                     body = json.loads(payload)
+                    if details is not None and isinstance(body, dict):
+                        details.update(phase=body.get("phase"), progress=body.get("progress"))
                     status = str(body.get("status") or "").lower()
                     if status in {"loading", "initializing", "starting", "warming_up"}:
                         return "loading"
@@ -305,6 +309,18 @@ def _has_fatal_log_error(logs: list[str]) -> bool:
 def parse_load_progress_line(line: str) -> tuple[int | None, str | None]:
     """Extract (progress_pct, stage_label) from an engine startup log line."""
     low = line.lower()
+    # Startup config dumps contain flags such as "speculative" and "radix".
+    # These lines precede the actual engine, sometimes by several minutes.
+    if "serverargs(" in low or "resolved config:" in low:
+        return None, None
+    if "starting the engine and loading the model" in low or "loading the model…" in low:
+        return 18, "正在加载模型和专家权重…"
+    if "getting the model files" in low or "preparing qwen" in low:
+        return 12, "正在检查模型文件…"
+    if "gguf expert banks:" in low:
+        return 84, "专家缓存已构建，正在准备推理…"
+    if "expert banks:" in low:
+        return 35, "正在构建专家缓存…"
     if "loading model" in low or "load_model: loading" in low:
         return 14, "正在读取模型元信息并分配显存/统一内存…"
     m_off = _OFFLOAD_RE.search(line)
@@ -321,7 +337,7 @@ def parse_load_progress_line(line: str) -> tuple[int | None, str | None]:
     if "llama threadpool init" in low:
         return 84, "权重加载完成，正在初始化多线程推理池…"
     if "prefix cache" in low or "radix" in low or "speculative" in low or "continuous batching" in low:
-        return 86, "正在初始化 Cosmic 苹果极速引擎与高速缓存…"
+        return 86, "正在初始化推理引擎与高速缓存…"
     if "initializing, n_slots" in low or "kv cache" in low or "kv_unified" in low:
         return 88, "正在初始化 KV Cache 与融合注意力加速…"
     if "capturing cuda graphs" in low or "graph capture" in low:
@@ -329,6 +345,19 @@ def parse_load_progress_line(line: str) -> tuple[int | None, str | None]:
     if "model loaded" in low or "listening on http" in low or "uvicorn running" in low or "application startup complete" in low or "api server is ready to serve" in low:
         return 96, "推理核心已启动，正在完成最终健康检查…"
     return None, None
+
+
+def update_loading_health(slot: ModelSlot, details: dict, elapsed: float) -> None:
+    progress = details.get("progress")
+    if isinstance(progress, dict):
+        done, total = progress.get("done_bytes"), progress.get("total_bytes")
+        if type(done) is int and type(total) is int and 0 <= done <= total <= 2**60 and total:
+            slot.timing.observe(elapsed, done, total)
+            slot.load_progress_pct = max(slot.load_progress_pct, 14 + int(68 * done / total))
+            slot.load_stage = f"正在读取权重 {done / 2**30:.1f} / {total / 2**30:.1f} GiB…"
+    if details.get("phase") in ("warmup", "warming_up", "graph_capture"):
+        slot.load_progress_pct = max(slot.load_progress_pct, 90)
+        slot.load_stage = "正在预热推理引擎…"
 
 
 class ModelSlot:
@@ -342,6 +371,7 @@ class ModelSlot:
         mode: str,
         gpu_ids: str = "",
         gen: int = 1,
+        timing: LoadTiming | None = None,
     ):
         self.slot_id = slot_id
         self.spec = spec
@@ -363,6 +393,9 @@ class ModelSlot:
         self.raw_ready_seen: bool = False
         self.load_progress_pct: int = 6
         self.load_stage: str = f"正在启动 {engine_display_name(spec.engine_id)} 并校验权重文件…"
+        self.request: tuple = ()
+        self.timing_key = ""
+        self.timing = timing or LoadTiming(spec.internal_driver, float(model.get("size_gib") or 0))
         self.loaded_gib: float = 0.0
         self.target_gib: float = round(max(0.2, float(model.get("size_gib") or 0.0)), 2)
 
@@ -384,9 +417,9 @@ class ModelSlot:
         backend = {
             "native_cuda_core": "llama.cpp", "turbo_core": "FreeToken",
             "compress_core": "Strata", "universe_core": "KTransformers",
-            "vllm_core": "vLLM", "cosmic_apple_mlx": "MLX",
+            "vllm_core": "vLLM", "cosmic_apple_mlx": "MLX", "hyper_core": "ninfer",
         }.get(self.spec.internal_driver)
-        label = engine_display_name(eng_id)
+        label = "Apple 目录推理" if backend == "MLX" and eng_id == "vllm" else engine_display_name(eng_id)
         if backend and backend.lower() not in label.lower():
             label += " · " + backend
         opts = dict(self.spec.resolved_options)
@@ -424,6 +457,7 @@ class ModelSlot:
             "loaded_gib": self.loaded_gib,
             "target_gib": self.target_gib,
             "load_elapsed_s": elapsed,
+            **(self.timing.fields(max(0, elapsed)) if self.status == "loading" and elapsed is not None else {}),
             "started_at": self.started_at,
             "ready_at": self.ready_at,
             "load_seconds": round(self.ready_at - self.started_at, 1) if self.ready_at else None,
@@ -487,7 +521,8 @@ def _terminate_slot_process(proc: subprocess.Popen | None, spec: EngineLaunchSpe
 class RuntimeSupervisor:
     """Multi-model concurrent runtime supervisor with dynamic port allocation, GPU pinning & smart routing."""
 
-    def __init__(self, cfg_getter, on_state_change=None):
+    def __init__(self, cfg_getter, on_state_change=None, *, timing_path: Path | None = None):
+        self._history = LoadHistory(timing_path)
         self._cfg_getter = cfg_getter
         self._on_state_change = on_state_change
         self._lock = threading.Lock()
@@ -546,7 +581,7 @@ class RuntimeSupervisor:
                     "ready_count": 0,
                 }
 
-            pdict = primary.to_dict(is_primary=True)
+            pdict = next(d for d in slots_list if d["is_primary"]).copy()
             pdict["slots"] = slots_list
             pdict["active_count"] = active_count
             pdict["ready_count"] = ready_count
@@ -665,8 +700,10 @@ class RuntimeSupervisor:
         allow_cpu_fallback: bool = False,
     ) -> dict[str, Any]:
         clean_gpu_ids = ",".join(map(str, parse_selection(gpu_ids)))
+        request = (mode, context_length, kv_cache, speculative,
+                   json.dumps(engine_config or {}, sort_keys=True), allow_cpu_fallback)
         if keep_existing:
-            # If the exact same model + GPU pin is already active, just make it primary
+            # Do not silently return an existing engine for a different profile.
             reused = False
             with self._lock:
                 for existing in self._slots.values():
@@ -676,6 +713,9 @@ class RuntimeSupervisor:
                         and existing.model.get("id") == model.get("id")
                         and existing.gpu_ids == clean_gpu_ids
                     ):
+                        requested = (engine_override or "auto").strip().lower()
+                        if (requested not in ("auto", existing.spec.engine_id) or existing.request != request):
+                            raise ValueError("该模型正在使用不同的引擎或加载参数。请先卸载原实例，再切换配置。")
                         self._primary_slot_id = existing.slot_id
                         reused = True
                         break
@@ -711,6 +751,17 @@ class RuntimeSupervisor:
         if auto_cuda:
             model = planned
 
+        if keep_existing and spec.internal_driver == "compress_core":
+            # The controller uses --restart and a single shared data directory.
+            with self._lock:
+                if any(s.spec.internal_driver == "compress_core" and s.status in ("loading", "ready")
+                       for s in self._slots.values()):
+                    raise ValueError("该压缩引擎一次仅能运行一个实例，请先卸载正在使用的模型。")
+        cold_volta = bool(spec.internal_driver == "native_cuda_core" and
+                          spec.resolved_options.get("volta_revive_active") and empty_cuda_cache(spec.env))
+        key = timing_key(model, spec.internal_driver, spec.engine_id, clean_gpu_ids,
+                         spec.resolved_options, (*request, cold_volta))
+        previous = self._history.lookup(key)
         # Validate the complete plan before interrupting a working model.
         if not keep_existing:
             self.eject()
@@ -719,7 +770,11 @@ class RuntimeSupervisor:
             self._load_gen += 1
             gen = self._load_gen
             self._last_mode = mode
-            slot = ModelSlot(slot_id=slot_id, spec=spec, model=model, mode=mode, gpu_ids=clean_gpu_ids, gen=gen)
+            timing = LoadTiming(spec.internal_driver, float(model.get("size_gib") or 0), previous, cold_volta=cold_volta)
+            slot = ModelSlot(slot_id=slot_id, spec=spec, model=model, mode=mode,
+                             gpu_ids=clean_gpu_ids, gen=gen, timing=timing)
+            slot.request = request
+            slot.timing_key = key
             self._slots[slot_id] = slot
             self._primary_slot_id = slot_id
 
@@ -782,15 +837,20 @@ class RuntimeSupervisor:
             for line in proc.stdout:
                 is_ready_marker = "API server is ready to serve" in line
                 pct, stage = parse_load_progress_line(line)
+                # A listening frontend can precede the actual model by minutes.
+                if slot.spec.internal_driver == "turbo_core" and pct == 96 and not is_ready_marker:
+                    pct, stage = None, None
                 clean = _sanitize_log(line)
                 with self._lock:
                     if slot.slot_id not in self._slots or self._slots[slot.slot_id] is not slot:
                         break
+                    if slot.status == "loading":
+                        slot.timing.stage(time.time() - slot.started_at, line)
                     if is_ready_marker:
                         slot.raw_ready_seen = True
                     if pct is not None and pct > slot.load_progress_pct:
                         slot.load_progress_pct = pct
-                    if stage:
+                    if stage and (pct is None or pct >= slot.load_progress_pct):
                         slot.load_stage = stage
                     slot.logs.append(clean)
         except Exception:
@@ -815,7 +875,7 @@ class RuntimeSupervisor:
 
     def _wait_ready(self, slot: ModelSlot, proc: subprocess.Popen) -> None:
         spec = slot.spec
-        deadline = time.time() + (720 if spec.internal_driver == "compress_core" else 480)
+        deadline = slot.started_at + slot.timing.timeout
         last_mem_poll = 0.0
         while time.time() < deadline:
             with self._lock:
@@ -850,9 +910,11 @@ class RuntimeSupervisor:
                         if self._slots.get(slot.slot_id) is slot and slot.status == "loading":
                             slot.vram_allocated_gib = max(slot.vram_allocated_gib, vram_g)
                             slot.loaded_gib = max(slot.loaded_gib, loaded_g)
-                            if mem_pct > slot.load_progress_pct:
+                            # The FreeToken frontend can allocate buffers before
+                            # expert transfer. Only use phase/byte signals there.
+                            if spec.internal_driver != "turbo_core" and mem_pct > slot.load_progress_pct:
                                 slot.load_progress_pct = mem_pct
-                            if slot.load_progress_pct < 84:
+                            if slot.load_progress_pct < 84 and "专家缓存" not in slot.load_stage:
                                 detail_parts = []
                                 if is_apple_core and rss_g > 0.25:
                                     detail_parts.append(f"统一内存 {rss_g:.1f}G")
@@ -862,17 +924,22 @@ class RuntimeSupervisor:
                                     if rss_g > 0.3:
                                         detail_parts.append(f"内存 {rss_g:.1f}G")
                                 detail_txt = f"（{' + '.join(detail_parts)}）" if detail_parts else ""
-                                slot.load_stage = f"正在载入权重 {slot.loaded_gib:.1f} / {target_gib:.1f} GB {detail_txt}…"
+                                # RSS and VRAM can include JIT, KV and shared buffers.
+                                # They do not measure bytes read from the weight files.
+                                if slot.timing.source == "jit" and slot.loaded_gib < target_gib * .15:
+                                    slot.load_stage = "首次启动可能需要编译 CUDA 内核，正在准备 V100…"
+                                elif slot.timing.sample is None and slot.load_progress_pct not in (12, 18):
+                                    slot.load_stage = f"正在初始化模型{detail_txt}…"
 
             # 2. Real readiness verification: /health must NOT be 503 Loading, AND /v1/models must return target model
             try:
                 served_id: str | None = None
-                health_state = _probe_http_health(spec.base_url)
+                details: dict[str, Any] = {}
+                health_state = _probe_http_health(spec.base_url, details)
                 if health_state == "loading":
                     with self._lock:
                         if self._slots.get(slot.slot_id) is slot and slot.status == "loading":
-                            slot.load_progress_pct = max(slot.load_progress_pct, 85)
-                            slot.load_stage = "模型权重加载中，等待引擎完成初始化…"
+                            update_loading_health(slot, details, time.time() - slot.started_at)
                     time.sleep(0.75)
                     continue
 
@@ -908,6 +975,9 @@ class RuntimeSupervisor:
                             slot.load_progress_pct = 100
                             slot.load_stage = "模型已真实加载并校验就绪"
                             slot.loaded_gib = target_gib
+                        else:
+                            return
+                    self._history.remember(slot.timing_key, slot.ready_at - slot.started_at)
                     vram_note = f" · 显存 {vram_final:.1f}G" if vram_final > 0.05 else ""
                     self._append_slot_log(slot, f"真实校验就绪！模型 {slot.served_model_id} 已挂载至 {engine_display_name(spec.engine_id)} (端口 {spec.port}{vram_note})")
                     if self._on_state_change:

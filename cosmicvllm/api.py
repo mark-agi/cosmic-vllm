@@ -672,7 +672,8 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
         except Exception:
             pass
 
-    supervisor = RuntimeSupervisor(lambda: store.config, on_state_change=_auto_sync_cloud_channel)
+    supervisor = RuntimeSupervisor(lambda: store.config, on_state_change=_auto_sync_cloud_channel,
+                                   timing_path=store.data_dir / "load-timings.json")
     downloads = DownloadManager(store.data_dir, on_complete=_on_download_complete)
     tunnel = CosmicTunnelManager(lambda: store.config, store.update, on_registered=_auto_sync_cloud_channel, gateway_host=gateway_host)
     finetune = LlamaFactoryManager(store.data_dir, download_dir_getter=lambda: store.config.download_dir)

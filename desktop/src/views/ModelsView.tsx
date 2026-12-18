@@ -1,3 +1,4 @@
+import { LoadTiming } from "../components/LoadTiming";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import gsap from "gsap";
 import { useGSAP } from "@gsap/react";
@@ -524,7 +525,7 @@ export const ModelsView: React.FC<Props> = ({
                   {isLoaded && runtime?.engine_id && (
                     <span className="tag ok">
                       <IconLock size={11} />
-                      已锁定 · {formatEngineLabel(runtime.engine_id)}
+                      已锁定 · {runtime.engine_label || formatEngineLabel(runtime.engine_id)}
                     </span>
                   )}
                 </div>
@@ -535,7 +536,7 @@ export const ModelsView: React.FC<Props> = ({
                     style={{ padding: "8px 10px", display: "flex", flexDirection: "column", gap: 6 }}
                   >
                     <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11.5, fontWeight: 700, color: "var(--cyan-500)" }}>
-                      <span>{runtime?.load_stage || "正在写入显存与内存…"}</span>
+                      <div><LoadTiming runtime={runtime} />{runtime?.load_stage || "正在写入显存与内存…"}</div>
                       <span style={{ fontFamily: "var(--font-mono)" }}>{runtime?.load_progress_pct ?? 10}%</span>
                     </div>
                     <div className="progress-track">

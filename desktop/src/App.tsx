@@ -1,3 +1,4 @@
+import { remainingLabel } from "./lib/loadTiming";
 import { version as buildVersion } from "../package.json";
 import { factoryName } from "./lib/brand";
 import React, { useCallback, useEffect, useRef, useState } from "react";
@@ -253,20 +254,25 @@ export const App: React.FC = () => {
     };
   }, []);
 
-  // Fast 800ms runtime progress polling while a model is loading
+  const anyLoading = runtime?.status === "loading" || runtime?.slots?.some(s => s.status === "loading");
   useEffect(() => {
-    if (!canAccessWorkspace || runtime?.status !== "loading") return;
+    if (!canAccessWorkspace || !anyLoading) return;
+    let pending = false;
+    let stopped = false;
     const fast = window.setInterval(() => {
+      if (pending) return;
+      pending = true;
       api.runtimeStatus().then((r) => {
+        if (stopped) return;
         setRuntime(r);
-        if (r.status === "ready") {
+        if (r.status === "ready" && !r.slots?.some(s => s.status === "loading")) {
           refreshStatic();
           refreshLive();
         }
-      }).catch(() => {});
+      }).catch(() => {}).finally(() => { pending = false; });
     }, 800);
-    return () => window.clearInterval(fast);
-  }, [canAccessWorkspace, runtime?.status, refreshStatic, refreshLive]);
+    return () => { stopped = true; window.clearInterval(fast); };
+  }, [canAccessWorkspace, anyLoading, runtime?.slot_id, refreshStatic, refreshLive]);
 
   const handleLogout = async () => {
     try {
@@ -465,7 +471,7 @@ export const App: React.FC = () => {
                 isModelLoaded
                   ? `${runtime.model?.name || ""}（${runtimeModeLabel}）· 点击切换`
                   : runtime?.status === "loading"
-                    ? runtime.load_stage || "加载中…"
+                    ? [remainingLabel(runtime), runtime.load_stage].filter(Boolean).join(" · ")
                     : "选择并加载本地模型"
               }
             >
@@ -474,7 +480,7 @@ export const App: React.FC = () => {
                 {isModelLoaded && runtime?.model
                   ? runtime.model.name
                   : runtime?.status === "loading"
-                    ? `加载中 ${runtime.load_progress_pct ?? 8}%`
+                    ? remainingLabel(runtime, true)
                     : "选择模型"}
               </span>
               {(runtime?.slots?.length || 0) > 1 && (

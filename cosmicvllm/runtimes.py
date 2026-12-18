@@ -815,6 +815,15 @@ def dedicated_ready(path: str | None) -> bool:
     return True
 
 
+def kt_server_ready(path: str | None) -> bool:
+    """The existing adapter speaks the legacy HTTP server protocol, not kt run."""
+    if not path or not dedicated_ready(path):
+        return False
+    flags = ("--model_path", "--gguf_path", "--host", "--port", "--cache_lens",
+             "--max_new_tokens", "--use_cuda_graph")
+    return all(supports_parallel_switch([path], flag) for flag in flags)
+
+
 def _install_cosmic_compress_dedicated(dest_dir: Path, hw: dict[str, Any], engine_id: str = "cosmic_compress") -> str:
     if platform.machine().lower() not in ("amd64", "x86_64") or IS_MACOS:
         raise RuntimeError("该专核仅支持 Linux 或 Windows x64")
@@ -1155,7 +1164,9 @@ def _start_install(engine_id: str, cfg: CosmicConfig) -> dict[str, Any]:
         return {"ok": False, "message": "当前版本没有可直接安装的 Windows 极速专核，请选用已安装的原生引擎或适中模式。"}
 
     if norm_id in ("cosmic_compress", "cosmic_universe") and dedicated_ready(bins.get("strata")):
-        _update_state(norm_id, status="completed", progress=100, message="均衡档（超快与压缩）专核已就绪")
+        message = ("超级压缩与适中模式共用压缩专核，加载前需匹配模型及量化。"
+                   if norm_id == "cosmic_universe" else "适中模式专核已就绪")
+        _update_state(norm_id, status="completed", progress=100, message=message)
         return {"ok": True, "state": get_install_states().get(norm_id)}
 
     if norm_id == "cosmic_hyper" and bins.get("cosmic_hyper") and os.path.isfile(bins["cosmic_hyper"]):
@@ -1187,7 +1198,7 @@ def _start_install(engine_id: str, cfg: CosmicConfig) -> dict[str, Any]:
                 _install_python_engine("vllm", root / "vllm", ["vllm"], hw)
                 _update_state("vllm", status="completed", progress=100, message="原装 vLLM 部署完成！", append_log="部署成功")
             elif norm_id == "cosmic_universe":
-                if not (sys.platform.startswith("linux") and dedicated_ready(cfg.resolved_binaries().get("kt"))):
+                if not (sys.platform.startswith("linux") and kt_server_ready(cfg.resolved_binaries().get("kt"))):
                     _install_cosmic_compress_dedicated(root / "compress", hw, norm_id)
                 _update_state("cosmic_universe", status="completed", progress=100, message="巨模档（超级压缩）部署完成！", append_log="部署成功")
             elif norm_id == "cosmic_hyper":

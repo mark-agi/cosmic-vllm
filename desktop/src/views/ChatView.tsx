@@ -1,3 +1,4 @@
+import { LoadTiming } from "../components/LoadTiming";
 import { factoryName } from "../lib/brand";
 import React, { useEffect, useRef, useState } from "react";
 import gsap from "gsap";
@@ -732,6 +733,7 @@ export const ChatView: React.FC<Props> = ({ runtime, edition, apiKey, onOpenLoad
                   />
                 </div>
                 <div style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
+                  <LoadTiming runtime={runtime} />
                   {runtime.load_stage || "正在加载模型权重…"}
                 </div>
                 <button type="button" className="btn btn-sm" style={{ width: "100%" }} onClick={onOpenLoadModal}>
@@ -922,7 +924,7 @@ export const ChatView: React.FC<Props> = ({ runtime, edition, apiKey, onOpenLoad
                     />
                   </div>
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 12, color: "var(--ink-secondary)" }}>
-                    <span>{runtime.load_stage || "正在加载权重…"}</span>
+                    <div><LoadTiming runtime={runtime} />{runtime.load_stage || "正在加载权重…"}</div>
                     <button type="button" className="btn btn-sm" onClick={onOpenLoadModal}>
                       查看日志
                     </button>

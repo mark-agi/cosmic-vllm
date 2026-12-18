@@ -1,3 +1,5 @@
+import { LoadTiming } from "./LoadTiming";
+import { backendName } from "../lib/loadTiming";
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import gsap from "gsap";
 import { api, formatEngineLabel } from "../lib/api";
@@ -53,13 +55,13 @@ const ENGINE_META: Record<string, { label: string; badge: string; desc: string; 
   },
   cosmic_compress: {
     label: "适中模式",
-    badge: "压缩 + 高速",
+    badge: "专家缓存",
     desc: "按需缓存常用专家，在显存与主存间分配权重",
     mode: "balanced",
   },
   cosmic_universe: {
     label: "超级压缩模式",
-    badge: "极限越级压缩",
+    badge: "节省显存",
     desc: "适用于显存装不下的模型，速度取决于内存与传输带宽",
     mode: "memory_tier",
   },
@@ -94,6 +96,7 @@ export const LoadModelModal: React.FC<Props> = ({
   const bodyRef = useRef<HTMLDivElement | null>(null);
 
   const [modelId, setModelId] = useState<string>("");
+  const initialChoiceFor = useRef<string | null>(null);
   const [selectedEngine, setSelectedEngine] = useState<string>("");
   const [contextLength, setContextLength] = useState<number>(32768);
   const [speculative, setSpeculative] = useState<boolean>(true);
@@ -153,6 +156,10 @@ export const LoadModelModal: React.FC<Props> = ({
           plan_warning: runtime.plan_warning,
           load_progress_pct: runtime.load_progress_pct,
           load_stage: runtime.load_stage,
+          load_elapsed_s: runtime.load_elapsed_s,
+          load_remaining_s: runtime.load_remaining_s,
+          load_eta_source: runtime.load_eta_source,
+          load_timeout_remaining_s: runtime.load_timeout_remaining_s,
           started_at: runtime.started_at,
           ready_at: runtime.ready_at,
           load_seconds: runtime.load_seconds,
@@ -193,7 +200,7 @@ export const LoadModelModal: React.FC<Props> = ({
   }, [engines]);
 
   const baselineEngines = useMemo(() => {
-    const order = edition === "macos" ? ["standard", "vllm"] : ["standard", "vllm"];
+    const order = edition === "macos" ? ["standard"] : ["standard", "vllm"];
     const byId = new Map(engines.map((e) => [e.id, e]));
     return order.map((id) => byId.get(id)).filter((e): e is EngineInfo => Boolean(e));
   }, [engines, edition]);
@@ -284,6 +291,7 @@ export const LoadModelModal: React.FC<Props> = ({
     }
     const target = models.find((m) => m.id === initialModelId) || runtime?.model || models[0];
     if (target) {
+      initialChoiceFor.current = null;
       setModelId(target.id);
       setSelectedEngine(defaultEngine(target.format));
       const maxC = target.max_context || 65536;
@@ -386,6 +394,14 @@ export const LoadModelModal: React.FC<Props> = ({
     api.runtimePlan(request)
       .then(async (res) => {
         if (cancelled) return;
+        if (initialChoiceFor.current !== selectedModel.id) {
+          initialChoiceFor.current = selectedModel.id;
+          const next = res.recommended_engine;
+          if (next && next !== selectedEngine && eligible.some(e => e.id === next)) {
+            setSelectedEngine(next);
+            return;
+          }
+        }
         let ids = allIds;
         let preview = res;
         if (automatic && selectedEngine === "standard" && !stdExtra.trim() &&
@@ -506,15 +522,28 @@ export const LoadModelModal: React.FC<Props> = ({
   const renderEngineButton = (eng: EngineInfo) => {
     const active = selectedEngine === eng.id;
     const meta = ENGINE_META[eng.id] || { label: eng.name, badge: "", desc: eng.role, mode: "balanced" as PerformanceModeId };
-    const reason = disabledReason(eng);
+    const estimate = plan?.mode_estimates?.[eng.id];
+    const reason = disabledReason(eng) || (estimate?.available === false ? "当前配置不支持" : "");
+    const backend = backendName(active ? plan?.backend_driver : estimate?.backend_driver);
+    const shortChat = edition === "windows" && backend === "Strata" && eng.id === "cosmic_compress" &&
+      /qwen3[.]6[-_ ]35b/i.test(selectedModel?.name || "");
+    const details = backend === "Strata" && eng.id === "cosmic_universe"
+      ? "请求按 512 个 token 分块预填充，实际取决于核心版本"
+      : shortChat ? "短问答优先试用，关注首字等待时间"
+      : backend === "KTransformers" ? "使用 CPU 与 GPU 分担混合专家模型"
+      : backend === "MLX" ? "使用 Apple 芯片与统一内存" : meta.desc;
     const disabled = Boolean(reason);
-    const est = plan?.mode_estimates?.[eng.id];
+
     return (
       <button
         key={eng.id}
+        title={estimate?.launch_error || undefined}
         type="button"
         disabled={disabled}
-        onClick={() => setSelectedEngine(eng.id)}
+        onClick={() => {
+          initialChoiceFor.current = selectedModel?.id ?? null;
+          setSelectedEngine(eng.id);
+        }}
         className="glass-card-subtle"
         style={{
           padding: "10px 12px",
@@ -529,13 +558,13 @@ export const LoadModelModal: React.FC<Props> = ({
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
           <span style={{ fontWeight: 700, fontSize: 13, color: "var(--ink)" }}>{meta.label}</span>
           <span className={`tag ${disabled ? "warn" : active ? "cyan" : COSMIC_TIER_ENGINES.has(eng.id) ? "ok" : ""}`} style={{ height: 19, fontSize: 10 }}>
-            {reason || meta.badge}
+            {reason || (shortChat ? "短问答" : meta.badge)}
           </span>
         </div>
-        <div style={{ fontSize: 11.5, color: "var(--ink-secondary)", marginTop: 4 }}>{meta.desc}</div>
-        {!disabled && est && (
+        <div style={{ fontSize: 11.5, color: "var(--ink-secondary)", marginTop: 4 }}>{details}</div>
+        {!disabled && (backend || estimate?.estimated_tps_range) && (
           <div style={{ marginTop: 6, fontSize: 11.5, fontFamily: "var(--font-mono)", fontWeight: 700, color: COSMIC_TIER_ENGINES.has(eng.id) ? "var(--ok)" : "var(--ink-secondary)" }}>
-            {est.estimated_tps_range}
+            {[backend, estimate?.estimated_tps_range && "估算 " + estimate.estimated_tps_range].filter(Boolean).join(" · ")}
           </div>
         )}
       </button>
@@ -630,7 +659,6 @@ export const LoadModelModal: React.FC<Props> = ({
                     <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 5 }}>
                       <span className="tag cyan">{runtime?.engine_label || formatEngineLabel(runtime?.engine_id)}</span>
                       {runtime?.context_length && <span className="tag">{Math.round(runtime.context_length / 1024)}K</span>}
-                      {runtime?.load_elapsed_s != null && <span className="tag">{runtime.load_elapsed_s.toFixed(1)}s</span>}
                     </div>
                   </div>
                   <div style={{ fontSize: 22, fontWeight: 700, fontFamily: "var(--font-mono)", color: "var(--accent)" }}>
@@ -638,7 +666,8 @@ export const LoadModelModal: React.FC<Props> = ({
                   </div>
                 </div>
 
-                <div className="progress-track" style={{ height: 6 }}>
+                <LoadTiming runtime={runtime} />
+                <div className="progress-track" role="progressbar" aria-label="模型加载阶段" aria-valuenow={loadPct} style={{ height: 6 }}>
                   <div className="progress-fill" style={{ width: `${loadPct}%`, background: "var(--accent)", transition: "width 0.35s ease" }} />
                 </div>
 
@@ -717,6 +746,7 @@ export const LoadModelModal: React.FC<Props> = ({
                       )}
                     </div>
                   </div>
+                  <LoadTiming runtime={slot} />
                   {slot.plan_summary && <div style={{ fontSize: 12, color: "var(--ink-secondary)" }}>{slot.plan_summary}</div>}
                 </div>
               ))}
@@ -934,7 +964,7 @@ export const LoadModelModal: React.FC<Props> = ({
                 <div className="glass-card" style={{ padding: "11px 14px", display: "flex", flexDirection: "column", gap: 7 }}>
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 12 }}>
                     <span style={{ fontWeight: 600, color: "var(--ok)", display: "inline-flex", alignItems: "center", gap: 5 }}>
-                      <IconSparkle size={13} /> 自动分配方案
+                      <IconSparkle size={13} /> {backendName(plan?.backend_driver) ? "推理后端 · " + backendName(plan?.backend_driver) : "自动分配方案"}
                     </span>
                     {planLoading && <span style={{ color: "var(--ink-muted)" }}>计算中…</span>}
                   </div>
@@ -943,7 +973,7 @@ export const LoadModelModal: React.FC<Props> = ({
                       {plan.estimated_tps_range && <span className="tag ok" style={{ fontFamily: "var(--font-mono)" }}>预计 {plan.estimated_tps_range}</span>}
                       <span className="tag cyan">显存 {plan.vram_est_gib.toFixed(1)}/{plan.total_vram_gib.toFixed(0)}G</span>
                       {!isApple && <span className="tag">内存 {plan.ram_est_gib.toFixed(1)}G</span>}
-                      <span className="tag">KV {plan.kv_type.toUpperCase()}</span>
+                      <span className="tag">KV {plan.kv_managed_by_engine ? "由引擎管理" : "估算 " + plan.kv_type.toUpperCase()}</span>
                       {plan.tensor_split && <span className="tag indigo">比例 {plan.tensor_split}</span>}
                     </div>
                   )}
@@ -958,10 +988,13 @@ export const LoadModelModal: React.FC<Props> = ({
                       <span>单用户省显存 · 4K 上下文，每次处理 1 个请求。旧版引擎可能不支持。</span>
                     </label>
                   )}
-                  {selectedModel?.has_mtp && (
+                  {(plan?.backend_driver === "compress_core" ||
+                    (plan?.backend_driver === "cosmic_apple_mlx" && selectedEngine === "cosmic_turbo") ||
+                    (selectedModel?.has_mtp && plan?.backend_driver === "turbo_core")) && (
                     <label style={{ display: "flex", alignItems: "center", gap: 7, fontSize: 12, color: "var(--ink-secondary)", cursor: "pointer" }}>
                       <input type="checkbox" checked={speculative} onChange={(e) => setSpeculative(e.target.checked)} style={{ accentColor: "var(--accent)" }} />
-                      <span>启用 MTP 投机解码</span>
+                      <span>{plan?.backend_driver === "compress_core" ? "由 Strata 自动选择投机解码"
+                        : plan?.backend_driver === "cosmic_apple_mlx" ? "请求投机解码" : "启用 MTP 投机解码"}</span>
                     </label>
                   )}
                 </div>
