@@ -43,6 +43,9 @@ def test_compress_bad_archive_never_replaces(monkeypatch, tmp_path):
     monkeypatch.setattr(rt, "IS_MACOS", False)
     monkeypatch.setattr(rt.platform, "machine", lambda: "x86_64")
     monkeypatch.setattr(rt, "_INSTALL_STATE", {})
+    # Exercise the integrity path independently of the runner's free disk.
+    from types import SimpleNamespace
+    monkeypatch.setattr(rt.shutil, "disk_usage", lambda path: SimpleNamespace(free=6 * 1024**3))
     root = tmp_path / "compress"
     root.mkdir()
     sentinel = root / "keep"

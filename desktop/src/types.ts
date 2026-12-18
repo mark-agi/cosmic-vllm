@@ -271,6 +271,13 @@ export interface EngineInfo {
   runtime_tier?: "dedicated" | "native_builtin" | "not_installed";
   status_label?: string;
   installable?: boolean;
+  update?: {
+    installed_version?: string | null;
+    target_version?: string | null;
+    managed: boolean;
+    update_available: boolean;
+    message?: string;
+  };
   install_state?: EngineInstallState | null;
   binary: string | null;
   version: string | null;
@@ -1043,6 +1050,10 @@ export interface HardwareCalcModelRow {
   vram_hit_pct: number;
   unlock_applied?: boolean;
   load_seconds: number;
+  reference_bytes?: number | null;
+  weight_source?: "file" | "estimate" | "manual";
+  fits_storage?: boolean;
+  fits_concurrency?: boolean;
   storage_note: string;
 }
 
@@ -1066,6 +1077,9 @@ export interface CustomCalcModelResult {
   kv_cache_gib: number;
   vram_hit_pct: number;
   load_seconds: number;
+  weight_source?: "file" | "estimate" | "manual";
+  fits_storage?: boolean;
+  fits_concurrency?: boolean;
   storage_note: string;
   shortfall_gib: number;
   verdict: string;
@@ -1089,7 +1103,7 @@ export interface HardwareCalcPayload {
     ram_channels: number;
     ssd_gb: number;
     hdd_gb: number;
-    quant_level: "q4" | "q8" | "fp16";
+    quant_level: "q2" | "q4" | "q8" | "fp16";
     concurrency: number;
     context_k: number;
     context_tier?: "min" | "mid" | "max" | "custom";
@@ -1098,6 +1112,8 @@ export interface HardwareCalcPayload {
     arch_filter?: "all" | "dense" | "moe";
     inference_mode?: "auto" | "cosmic_turbo" | "cosmic_compress" | "cosmic_universe" | "standard" | "vllm";
     custom_params_b?: number | null;
+    custom_weight_gib?: number | null;
+    extra_gpus?: {gpu_model: string; gpu_count: number}[];
     custom_is_moe?: boolean;
     custom_active_b?: number | null;
   };

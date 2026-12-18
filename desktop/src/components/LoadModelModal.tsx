@@ -994,8 +994,13 @@ export const LoadModelModal: React.FC<Props> = ({
                     <label style={{ display: "flex", alignItems: "center", gap: 7, fontSize: 12, color: "var(--ink-secondary)", cursor: "pointer" }}>
                       <input type="checkbox" checked={speculative} onChange={(e) => setSpeculative(e.target.checked)} style={{ accentColor: "var(--accent)" }} />
                       <span>{plan?.backend_driver === "compress_core" ? "由 Strata 自动选择投机解码"
-                        : plan?.backend_driver === "cosmic_apple_mlx" ? "请求投机解码" : "启用 MTP 投机解码"}</span>
+                        : plan?.backend_driver === "cosmic_apple_mlx" ? "请求投机解码" : "启用 MTP 多词预测"}</span>
                     </label>
+                  )}
+                  {plan?.backend_driver === "turbo_core" && selectedModel?.has_mtp && (
+                    <span style={{fontSize: 12, color: "var(--ink-secondary)"}}>
+                      提前猜测多个词元，再一起核对。生成代码和表格时可能更快，短回答不一定受益。
+                    </span>
                   )}
                 </div>
               )}

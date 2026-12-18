@@ -704,19 +704,64 @@ def _ensure_base_core_locked(root: Path, engine_id: str, cfg: CosmicConfig) -> N
         _download_latest_llama_release(dest, engine_id)
 
 
+# Official Linux wheels, checked against both PyPI and GitHub v0.2.5.
+_FT_RELEASE = "0.2.5"
+_FT_WHEELS = {
+    310: ("a9/76/b01706afc6a31e65a2f39e6c19fdea87ddc6d333080cd65881d755f74bd1",
+          5334163, "d0720db750e594ff4cc9feb467f65835ecbb3430b65b1f86e79b84200e6710a2"),
+    311: ("e7/5e/c75f88cacc0dbb9cae975f2ad70c7375f327d0a5c33bb9def121f6f18121",
+          5337252, "48121a6fc6ddfc734802a49a14206a4e470953141cf59bfd4d4cd2d4fff739e1"),
+    312: ("e6/76/b49e16e5e98ab761181e321a1910db801cddbfe5b19295e0f61ad18b1266",
+          5340582, "bdb0dc434e6bb62f2c731df9af63e24145c65c5b350f2617241b7c1250cab39f"),
+    313: ("d8/b7/8e45b3b4479807e8b3aad0c2863bfbfbc7c240fa66725e3284e7ebfc3b9b",
+          5340755, "f7ed597ec93452694fec01c9816520f090ad4b702393dc2f33e7b75f99004b98"),
+}
+
+
 def _install_cosmic_turbo_dedicated(venv_dir: Path, hw: dict[str, Any]) -> str:
-    """Install Cosmic 极速狂飙 dedicated core into isolated runtime directory."""
+    """Activate only a verified environment. Python entry points use absolute paths."""
+    if IS_WINDOWS or IS_MACOS or platform.machine().lower() not in ("x86_64", "amd64"):
+        raise RuntimeError("当前极速专核仅提供 Linux x86-64 安装包")
+    if venv_dir.is_symlink():
+        raise RuntimeError("请检查极速专核安装目录。")
+    venv_dir.mkdir(parents=True, exist_ok=True)
+    # Do not rename a venv after pip creates console scripts. The previous build
+    # (or legacy turbo/bin/ft) remains usable until this one passes the CLI probe.
+    build = Path(tempfile.mkdtemp(prefix=f"ft-{_FT_RELEASE}-", dir=venv_dir))
+    pending = venv_dir / (".activate-" + build.name)
+    active = venv_dir / "current"
+    try:
+        exe = Path(_prepare_turbo_venv(build, hw))
+        if exe != build / "bin/ft" or _version_tuple(_turbo_version(exe)) != _version_tuple(_FT_RELEASE):
+            raise RuntimeError("极速专核版本检查失败，原安装已保留。")
+        probe = subprocess.run([str(exe), "serve", "--help"], timeout=90, capture_output=True,
+                               env=_turbo_environment(), text=True, errors="replace")
+        if probe.returncode or "--model-path" not in probe.stdout + probe.stderr:
+            raise RuntimeError("极速专核启动检查失败，原安装已保留。")
+        pending.symlink_to(build.name, target_is_directory=True)
+        os.replace(pending, active)
+    except Exception:
+        pending.unlink(missing_ok=True)
+        shutil.rmtree(build, ignore_errors=True)
+        raise
+    return str(active / "bin/ft")
+
+
+def _turbo_environment() -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if k not in ("PYTHONPATH", "PYTHONHOME")}
+    env.update(PYTHONNOUSERSITE="1", PYTHONUTF8="1", PYTHONUNBUFFERED="1",
+               PIP_DEFAULT_TIMEOUT="120", PIP_NO_CACHE_DIR="1")
+    return env
+
+
+def _prepare_turbo_venv(venv_dir: Path, hw: dict[str, Any]) -> str:
     _update_state("cosmic_turbo", status="installing", progress=20, message="正在初始化 Cosmic 极速狂飙专用环境...", append_log="初始化极速狂飙独立运行环境")
     venv_dir.parent.mkdir(parents=True, exist_ok=True)
     uv_bin = shutil.which("uv") or str(Path.home() / ".local" / "bin" / "uv")
     has_uv = bool(uv_bin and os.path.isfile(uv_bin))
     py_bin = venv_dir / ("Scripts" if IS_WINDOWS else "bin") / ("python.exe" if IS_WINDOWS else "python3")
 
-    pip_env = os.environ.copy()
-    pip_env["PYTHONUTF8"] = "1"
-    pip_env["PYTHONUNBUFFERED"] = "1"
-    pip_env["PIP_DEFAULT_TIMEOUT"] = "120"
-    pip_env["PIP_NO_CACHE_DIR"] = "1"
+    pip_env = _turbo_environment()
     cflags = subprocess.CREATE_NO_WINDOW if IS_WINDOWS else 0
 
     if not py_bin.is_file():
@@ -733,37 +778,52 @@ def _install_cosmic_turbo_dedicated(venv_dir: Path, hw: dict[str, Any]) -> str:
         if alt_py.is_file():
             py_bin = alt_py
 
-    extra_idx = _pick_torch_index(hw)
     _update_state("cosmic_turbo", progress=45, message="正在部署 Cosmic 极速狂飙专核（可能需要数分钟）...", append_log="拉取 Cosmic 极速狂飙加速运行库")
 
-    pkgs = ["freetoken==0.2.5"]
+    abi = int(f"{sys.version_info.major}{sys.version_info.minor}")
+    if abi not in _FT_WHEELS or sys.implementation.name != "cpython":
+        raise RuntimeError("极速专核需要 CPython 3.10 至 3.13，原安装已保留。")
+    prefix, size, digest = _FT_WHEELS[abi]
+    filename = f"freetoken-{_FT_RELEASE}-cp{abi}-cp{abi}-manylinux_2_27_x86_64.whl"
+    # Verify the pinned wheel independently of the machine's pip/uv settings.
+    wheel = venv_dir / filename
+    for host in ("pypi.tuna.tsinghua.edu.cn", "files.pythonhosted.org"):
+        try:
+            _download_stream(f"https://{host}/packages/{prefix}/{filename}", wheel,
+                             timeout_s=75, core_size=size)
+            with wheel.open("rb") as stream:
+                _verify_core_archive(stream, size, digest)
+            break
+        except (OSError, RuntimeError) as exc:
+            wheel.unlink(missing_ok=True)
+            if host == "files.pythonhosted.org":
+                raise RuntimeError("极速专核下载或 SHA-256 校验失败，原安装已保留。") from exc
+
     installed = False
     last_err = ""
+    # FreeToken 0.2.5 declares CUDA 13 package requirements. Do not force
+    # older cu121/cu124 indexes or compile third-party source distributions.
     for index_url in (TSINGHUA_PYPI, "https://pypi.org/simple"):
         if has_uv:
             cmd = [uv_bin, "pip", "install", "--python", str(py_bin), "--index-url", index_url]
-            for ex in extra_idx:
-                if ex != TSINGHUA_PYPI:
-                    cmd.extend(["--extra-index-url", ex])
-            cmd.extend(pkgs)
         else:
             cmd = [str(py_bin), "-m", "pip", "install", "--no-cache-dir", "-i", index_url]
-            for ex in extra_idx:
-                if ex != TSINGHUA_PYPI:
-                    cmd.extend(["--extra-index-url", ex])
-            cmd.extend(pkgs)
+        cmd += ["--only-binary", ":all:", str(wheel)]
         proc = subprocess.Popen(cmd, env=pip_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", creationflags=cflags)
         assert proc.stdout is not None
         for line in proc.stdout:
             clean = _scrub_runtime_log(line.strip())
             if clean:
+                if "apache-tvm-ffi" in line and ("no usable" in line or "yanked" in line):
+                    last_err = "上游依赖不可用，请保留现有版本"
                 _update_state("cosmic_turbo", progress=72, append_log=clean[:180])
         rc = proc.wait(timeout=1800)
         if rc == 0:
             installed = True
             break
-        last_err = f"exit {rc}"
+        last_err = last_err or f"exit {rc}"
 
+    wheel.unlink(missing_ok=True)
     ft_exe = venv_dir / ("Scripts" if IS_WINDOWS else "bin") / ("ft.exe" if IS_WINDOWS else "ft")
     if installed and not ft_exe.is_file():
         # FreeToken 0.2.5 dispatches subcommands in its console entry point.
@@ -780,7 +840,7 @@ def _install_cosmic_turbo_dedicated(venv_dir: Path, hw: dict[str, Any]) -> str:
     if turbo_compiler_missing(str(ft_exe)):
         raise RuntimeError("极速专核需要 CUDA 工具包中的 nvcc，请安装后再试")
     if not installed or not ft_exe.is_file():
-        raise RuntimeError(f"Cosmic 极速狂飙专核部署未完成 ({last_err})，当前已保留通用高速通道可用。")
+        raise RuntimeError(f"极速专核或依赖安装失败 ({last_err})，请检查安装日志。原安装已保留。")
     return str(ft_exe)
 
 
@@ -799,6 +859,84 @@ _STRATA_ARCHIVES = {'linux': {'control': ('strata-control-0.1.83-linux-x86_64.ta
                         'c2f41293ec2cd3d539fd8441ddf461366704e60406d6c4a387dffd071e77ae32')}}
 
 
+
+def _version_tuple(raw: str) -> tuple[int, ...]:
+    # FreeToken's local builds have a suffix such as 0.2.2+g9866a699f.
+    match = re.fullmatch(r"(\d{1,6}\.\d{1,6}\.\d{1,6})(?:\+[a-zA-Z0-9._-]+)?", raw)
+    return tuple(map(int, match[1].split("."))) if match else ()
+
+
+def _turbo_version(binary: Path) -> str:
+    root = binary.parent.parent
+    pattern = "Lib/site-packages" if binary.parent.name.lower() == "scripts" else "lib/python*/site-packages"
+    versions = set()
+    for meta in root.glob(f"{pattern}/freetoken-*.dist-info/METADATA"):
+        if not meta.is_file():
+            continue
+        with meta.open("rb") as fh:
+            prefix = fh.read(8192).decode("utf-8", "replace")
+        found = re.search(r"^Version: ([^\r\n]+)", prefix, re.M)
+        if found and _version_tuple(found[1].strip()):
+            versions.add(found[1].strip())
+    return versions.pop() if len(versions) == 1 else ""
+
+
+def _strata_version(binary: Path) -> str:
+    controller = binary.parent
+    if controller.name.lower() == "bin":
+        controller = controller.parent
+    marker = controller.parent / ".verified"
+    if marker.is_file():
+        with marker.open("rb") as fh:
+            version = fh.read(64).decode("ascii", "replace").strip()
+        if _version_tuple(version):
+            return version
+    bundle = controller / "BUNDLE.json"
+    if bundle.is_file() and bundle.stat().st_size <= 262144:
+        meta = json.loads(bundle.read_text(encoding="utf-8"))
+        if isinstance(meta, dict) and meta.get("component") == "strata-control":
+            version = str(meta.get("version", ""))
+            if _version_tuple(version):
+                return version
+    return ""
+
+
+def dedicated_update_info(engine_id: str, path: str | None) -> dict[str, Any]:
+    """Local metadata only. An external installation remains under its owner's control."""
+    turbo = engine_id == "cosmic_turbo"
+    target = _FT_RELEASE if turbo else _STRATA_RELEASE
+    result = dict(installed_version="", target_version=target, update_available=False,
+                  managed=False, message="")
+    if not path or engine_id not in ("cosmic_turbo", "cosmic_compress", "cosmic_universe"):
+        return result
+    try:
+        binary = Path(path)
+        if not binary.is_file():
+            return result
+        parent = _runtime_root() / ("turbo" if turbo else "compress")
+        if turbo:
+            relative = ("Scripts/ft.exe", "Scripts/ft.cmd") if IS_WINDOWS else ("bin/ft", "current/bin/ft")
+        else:
+            relative = ("control/strata.py", "bin/strata", "bin/strata.cmd")
+        owned = (not parent.is_symlink() and any(binary == parent / rel for rel in relative)
+                 and binary.resolve().is_relative_to(parent.resolve()))
+        version = _turbo_version(binary) if turbo else _strata_version(binary)
+        result.update(managed=owned, installed_version=version)
+        if not owned:
+            result["message"] = "外置组件，请通过原安装渠道更新。"
+        elif turbo and IS_WINDOWS:
+            result["message"] = "Windows 版需要通过原安装渠道更新。"
+        elif not version:
+            result["message"] = "未识别到组件版本，保留现有安装。"
+        elif _version_tuple(version) < _version_tuple(target):
+            result.update(update_available=True, message=f"可更新至 {target}")
+        else:
+            result["message"] = f"已安装 {version}"
+    except (OSError, ValueError, RuntimeError, RecursionError):
+        result["message"] = "未能读取组件版本，保留现有安装。"
+    return result
+
+
 def dedicated_ready(path: str | None) -> bool:
     if not path or not os.path.isfile(path):
         return False
@@ -807,7 +945,12 @@ def dedicated_ready(path: str | None) -> bool:
         root = candidate.parent.parent
         controller = root / "control"
         py = controller / "python" / ("python.exe" if IS_WINDOWS else "bin/python3")
-        component = root / "components" / "engine" / _STRATA_RELEASE
+        # Keep a previously verified release available until replacement succeeds.
+        try:
+            version = _strata_version(candidate) or _STRATA_RELEASE
+        except (OSError, ValueError, RecursionError):
+            return False
+        component = root / "components" / "engine" / version
         return all(p.is_file() for p in (
             controller / "strata.py", py, component / "engine-component.json",
             component / ("strata.exe" if IS_WINDOWS else "strata"), root / ".verified",
@@ -832,8 +975,9 @@ def _install_cosmic_compress_dedicated(dest_dir: Path, hw: dict[str, Any], engin
         raise RuntimeError("安装压缩专核至少需要 5 GiB 可用磁盘空间")
     key = "windows" if IS_WINDOWS else "linux"
     with _COMPRESS_LOCK, tempfile.TemporaryDirectory(prefix=".compress-", dir=dest_dir.parent) as tmp:
-        if dedicated_ready(str(dest_dir / "control/strata.py")):
-            return str(dest_dir / "control/strata.py")
+        current = str(dest_dir / "control/strata.py")
+        if dedicated_ready(current) and not dedicated_update_info(engine_id, current)["update_available"]:
+            return current
         root = Path(tmp) / "next"
         ctrl = root / "control"
         engine = root / "components" / "engine" / _STRATA_RELEASE
@@ -1156,18 +1300,28 @@ def _start_install(engine_id: str, cfg: CosmicConfig) -> dict[str, Any]:
         _update_state(norm_id, status="completed", progress=100, message="原装 llama.cpp 已就绪，可直接加载模型")
         return {"ok": True, "state": get_install_states().get(norm_id)}
 
-    if norm_id == "cosmic_turbo" and dedicated_ready(bins.get("freetoken")) and not turbo_compiler_missing(bins["freetoken"]):
-        _update_state(norm_id, status="completed", progress=100, message="极速档（超快）专核已就绪")
-        return {"ok": True, "state": get_install_states().get(norm_id)}
-
-    if norm_id == "cosmic_turbo" and IS_WINDOWS:
-        return {"ok": False, "message": "当前版本没有可直接安装的 Windows 极速专核，请选用已安装的原生引擎或适中模式。"}
-
-    if norm_id in ("cosmic_compress", "cosmic_universe") and dedicated_ready(bins.get("strata")):
-        message = ("超级压缩与适中模式共用压缩专核，加载前需匹配模型及量化。"
-                   if norm_id == "cosmic_universe" else "适中模式专核已就绪")
-        _update_state(norm_id, status="completed", progress=100, message=message)
-        return {"ok": True, "state": get_install_states().get(norm_id)}
+    if norm_id in ("cosmic_turbo", "cosmic_compress", "cosmic_universe"):
+        turbo = norm_id == "cosmic_turbo"
+        binary = bins.get("freetoken" if turbo else "strata")
+        info = dedicated_update_info(norm_id, binary)
+        # A pinned override bypasses the activation path even if it targets
+        # an old managed file. Never report an upgrade the app cannot select.
+        override = (cfg.freetoken_bin or os.environ.get("COSMIC_TURBO_BIN") if turbo
+                    else cfg.strata_bin or os.environ.get("COSMIC_COMPRESS_BIN"))
+        if turbo and binary and turbo_compiler_missing(binary):
+            return {"ok": False, "message": "当前极速专核需要 CUDA 工具包中的 nvcc，请检查环境。"}
+        if override and info["update_available"]:
+            return {"ok": False, "message": "已指定运行路径，请先切回自动选用再更新。"}
+        if binary and not info["update_available"] and dedicated_ready(binary):
+            message = info["message"] or "已检测到本地运行核心。"
+            _update_state(norm_id, status="completed", progress=100, message=message, logs=[])
+            return {"ok": True, "state": get_install_states().get(norm_id)}
+        if _version_tuple(info["installed_version"]) > _version_tuple(info["target_version"]):
+            return {"ok": False, "message": "已发现更高版本的组件，请先检查安装完整性。"}
+        if override:
+            return {"ok": False, "message": "指定的推理组件不可用，请检查自定义路径。"}
+        if turbo and IS_WINDOWS:
+            return {"ok": False, "message": "当前版本没有可直接安装的 Windows 极速专核，请选用已安装的原生引擎或适中模式。"}
 
     if norm_id == "cosmic_hyper" and bins.get("cosmic_hyper") and os.path.isfile(bins["cosmic_hyper"]):
         _update_state(norm_id, status="completed", progress=100, message="单卡极限工具已就绪")
@@ -1188,17 +1342,18 @@ def _start_install(engine_id: str, cfg: CosmicConfig) -> dict[str, Any]:
                 _ensure_base_core_locked(root, "standard", cfg)
                 _update_state("standard", status="completed", progress=100, message="原装 llama.cpp 部署完成！", append_log="部署成功并校验通过")
             elif norm_id == "cosmic_turbo":
-                _ensure_base_core_locked(root, "cosmic_turbo", cfg)
+                if not info["update_available"]:
+                    _ensure_base_core_locked(root, "cosmic_turbo", cfg)
                 _install_cosmic_turbo_dedicated(root / "turbo", hw)
-                _update_state("cosmic_turbo", status="completed", progress=100, message="极速档（超快）部署完成！", append_log="极速档专核校验通过")
+                _update_state("cosmic_turbo", status="completed", progress=100, message=f"极速专核 {_FT_RELEASE} 已通过启动检查", append_log="极速档专核校验通过")
             elif norm_id == "cosmic_compress":
                 _install_cosmic_compress_dedicated(root / "compress", hw)
-                _update_state("cosmic_compress", status="completed", progress=100, message="均衡档（超快与压缩）部署完成！", append_log="均衡档专核校验通过")
+                _update_state("cosmic_compress", status="completed", progress=100, message=f"压缩专核 {_STRATA_RELEASE} 已通过启动检查", append_log="均衡档专核校验通过")
             elif norm_id == "vllm":
                 _install_python_engine("vllm", root / "vllm", ["vllm"], hw)
                 _update_state("vllm", status="completed", progress=100, message="原装 vLLM 部署完成！", append_log="部署成功")
             elif norm_id == "cosmic_universe":
-                if not (sys.platform.startswith("linux") and kt_server_ready(cfg.resolved_binaries().get("kt"))):
+                if info["update_available"] or not (sys.platform.startswith("linux") and kt_server_ready(cfg.resolved_binaries().get("kt"))):
                     _install_cosmic_compress_dedicated(root / "compress", hw, norm_id)
                 _update_state("cosmic_universe", status="completed", progress=100, message="巨模档（超级压缩）部署完成！", append_log="部署成功")
             elif norm_id == "cosmic_hyper":

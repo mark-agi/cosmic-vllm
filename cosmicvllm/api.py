@@ -211,6 +211,7 @@ class HardwareCalcRequest(BaseModel):
     arch_filter: str = "all"
     inference_mode: str = "auto"
     custom_params_b: float | None = None
+    custom_weight_gib: float | None = None
     custom_is_moe: bool = False
     custom_active_b: float | None = None
     extra_gpus: list[dict[str, Any]] | None = None
@@ -240,6 +241,7 @@ class QuickDownloadRequest(BaseModel):
     source: str = "modelscope"
     repo_id: str
     preferred_file: str = ""
+    reference_bytes: int | None = None
     avatar_url: str = ""
 
 
@@ -1394,7 +1396,15 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
     @app.get("/api/engines")
     def api_engines(edition: str | None = None):
         ed = resolve_edition(edition)
-        return {"edition": ed, "engines": detect_all_engines(store.config, edition=ed), "modes": get_performance_modes(edition=ed)}
+        engines = detect_all_engines(store.config, edition=ed)
+        if ed != "macos":
+            from .runtimes import dedicated_update_info
+            binaries = store.config.resolved_binaries()
+            for eng in engines:
+                component = {"cosmic_turbo": "freetoken", "cosmic_compress": "strata"}.get(eng["id"])
+                if component and binaries.get(component):
+                    eng["update"] = dedicated_update_info(eng["id"], binaries[component])
+        return {"edition": ed, "engines": engines, "modes": get_performance_modes(edition=ed)}
 
     @app.get("/api/engines/install-status")
     def api_engines_install_status():
@@ -1402,6 +1412,10 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
 
     @app.post("/api/engines/install")
     def api_engines_install(req: EngineInstallRequest):
+        group = {"cosmic_compress", "cosmic_universe"} if req.engine_id in ("cosmic_compress", "cosmic_universe") else {req.engine_id}
+        if any(s["engine_id"] in group and s["status"] in ("ready", "loading")
+               for s in supervisor.status()["slots"]):
+            return {"ok": False, "message": "推理引擎正在使用，请卸载此引擎的模型后再更新。"}
         return install_engine_async(req.engine_id, store.config)
 
     @app.get("/api/plugins")
@@ -2265,29 +2279,33 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
     @app.post("/api/calculator/estimate")
     def api_calc_estimate(req: HardwareCalcRequest):
         ed = resolve_edition(req.edition)
-        return estimate_hardware_performance(
-            gpu_model=req.gpu_model,
-            gpu_count=req.gpu_count,
-            ram_gb=req.ram_gb,
-            pcie_gen=req.pcie_gen,
-            ram_type=req.ram_type,
-            ram_channels=req.ram_channels,
-            ssd_gb=req.ssd_gb,
-            hdd_gb=req.hdd_gb,
-            hdd_tb=req.hdd_tb,
-            quant_level=req.quant_level,
-            concurrency=req.concurrency,
-            context_k=req.context_k,
-            context_tier=req.context_tier,
-            linux_gpu_unlock=req.linux_gpu_unlock,
-            edition=ed,
-            arch_filter=req.arch_filter,
-            inference_mode=req.inference_mode,
-            custom_params_b=req.custom_params_b,
-            custom_is_moe=req.custom_is_moe,
-            custom_active_b=req.custom_active_b,
-            extra_gpus=req.extra_gpus,
-        )
+        try:
+            return estimate_hardware_performance(
+                gpu_model=req.gpu_model,
+                gpu_count=req.gpu_count,
+                ram_gb=req.ram_gb,
+                pcie_gen=req.pcie_gen,
+                ram_type=req.ram_type,
+                ram_channels=req.ram_channels,
+                ssd_gb=req.ssd_gb,
+                hdd_gb=req.hdd_gb,
+                hdd_tb=req.hdd_tb,
+                quant_level=req.quant_level,
+                concurrency=req.concurrency,
+                context_k=req.context_k,
+                context_tier=req.context_tier,
+                linux_gpu_unlock=req.linux_gpu_unlock,
+                edition=ed,
+                arch_filter=req.arch_filter,
+                inference_mode=req.inference_mode,
+                custom_params_b=req.custom_params_b,
+                custom_is_moe=req.custom_is_moe,
+                custom_active_b=req.custom_active_b,
+                extra_gpus=req.extra_gpus,
+                custom_weight_gib=req.custom_weight_gib,
+            )
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     # ---------------- Local Model Library ----------------
 
@@ -2778,7 +2796,16 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
                 else:
                     raise primary_err
             files = listed.get("files") or []
-            chosen = pick_recommended_file(files, hw, req.preferred_file)
+            if req.reference_bytes is not None:
+                # Calculator reference rows identify single GGUF files. Do not
+                # fall back to a different quant when the mirror changes.
+                chosen = [f for f in files if req.reference_bytes > 0
+                          and int(f.get("size_bytes") or 0) == req.reference_bytes
+                          and str(f.get("name") or f.get("path") or "").lower().endswith(".gguf")]
+                if len(chosen) != 1:
+                    raise HTTPException(status_code=409, detail="未匹配到测算所用的权重文件，请在模型库核对量化和大小。")
+            else:
+                chosen = pick_recommended_file(files, hw, req.preferred_file)
             if not chosen:
                 raise HTTPException(status_code=404, detail=f"未在 {repo} 找到可直接下载的 GGUF / SafeTensors 权重文件")
             # For safetensors / Apple MLX folder repos, include config & tokenizer companion files automatically!
@@ -2981,6 +3008,17 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
                 seen_ids.add(mm["id"])
         return {"object": "list", "data": data}
 
+    def _ready_route(request: Request, requested_model: str) -> dict[str, Any]:
+        slot_id = request.headers.get("x-cosmic-slot", "").strip()
+        workload = request.headers.get("x-cosmic-workload", "").strip().lower()
+        try:
+            selected = supervisor.select_ready_slot(requested_model, slot_id=slot_id, workload=workload)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if selected is None and (slot_id or workload):
+            raise HTTPException(status_code=503, detail="指定模型实例未就绪，请检查已挂载的模型。")
+        return selected or supervisor.status()
+
     @app.post("/v1/chat/completions")
     async def v1_chat_completions(request: Request):
         _require_api_key(request)
@@ -2994,14 +3032,14 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
         if not isinstance(raw_messages, list) or len(raw_messages) == 0:
             raise HTTPException(status_code=400, detail="messages must be a non-empty list")
         requested_model = str(body.get("model") or "")
-        st = supervisor.resolve_slot(requested_model) or supervisor.status()
+        st = _ready_route(request, requested_model)
         if st["status"] != "ready" or not st.get("backend_url"):
             raise HTTPException(status_code=503, detail=f"No model ready (status={st['status']}). Load a model in Cosmic Factory first.")
 
         body["model"] = st["served_model_id"]
         stream = bool(body.get("stream"))
         url = f"{st['backend_url']}/v1/chat/completions"
-        eng_label = engine_display_name(st["engine_id"])
+        eng_label = st.get("engine_label") or engine_display_name(st["engine_id"])
         source_label = _detect_call_source(request)
         task_id = uuid.uuid4().hex[:8]
         msgs = body.get("messages") if isinstance(body.get("messages"), list) else []
@@ -3258,10 +3296,10 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
         if not isinstance(raw_messages, list) or len(raw_messages) == 0:
             raise HTTPException(status_code=400, detail="messages must be a non-empty list")
         requested_model = str(body.get("model") or "")
-        st = supervisor.resolve_slot(requested_model) or supervisor.status()
+        st = _ready_route(request, requested_model)
         if st["status"] != "ready" or not st.get("backend_url"):
             raise HTTPException(status_code=503, detail="No model ready in Cosmic Factory.")
-        eng_label = engine_display_name(st["engine_id"])
+        eng_label = st.get("engine_label") or engine_display_name(st["engine_id"])
         source_label = _detect_call_source(request)
         task_id = uuid.uuid4().hex[:8]
         want_stream = bool(body.get("stream"))

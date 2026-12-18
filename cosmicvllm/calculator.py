@@ -6,13 +6,13 @@ from typing import Any
 # Full GPU catalog directly aligned with CosmicAGI official price sheet & inventory (44 GPUs)
 GPU_PROFILES: dict[str, dict[str, Any]] = {
     # --- Consumer & High-VRAM Custom Workstation GPUs ---
-    "rtx_2080ti_11g": {"name": "RTX 2080 Ti 11G", "group": "消费级 / 魔改大显存", "vram_gib": 11, "bw_gbs": 616, "tflops": 107, "gpu_unlock": True, "note": "Turing 架构，支持 Linux GPU Unlock 提升长文本首字算力"},
-    "rtx_2080ti_22g": {"name": "RTX 2080 Ti 22G (魔改)", "group": "消费级 / 魔改大显存", "vram_gib": 22, "bw_gbs": 616, "tflops": 107, "gpu_unlock": True, "note": "22G 大显存扩容版，支持 Linux GPU Unlock"},
+    "rtx_2080ti_11g": {"name": "RTX 2080 Ti 11G", "group": "消费级 / 魔改大显存", "vram_gib": 11, "bw_gbs": 616, "tflops": 107, "gpu_unlock": True},
+    "rtx_2080ti_22g": {"name": "RTX 2080 Ti 22G (魔改)", "group": "消费级 / 魔改大显存", "vram_gib": 22, "bw_gbs": 616, "tflops": 107, "gpu_unlock": True},
     "rtx_3060_12g": {"name": "RTX 3060 12G", "group": "消费级 / 魔改大显存", "vram_gib": 12, "bw_gbs": 360, "tflops": 51, "gpu_unlock": True},
     "rtx_3070_8g": {"name": "RTX 3070 8G", "group": "消费级 / 魔改大显存", "vram_gib": 8, "bw_gbs": 448, "tflops": 81, "gpu_unlock": True},
     "rtx_3080_10g": {"name": "RTX 3080 10G", "group": "消费级 / 魔改大显存", "vram_gib": 10, "bw_gbs": 760, "tflops": 119, "gpu_unlock": True},
-    "rtx_3080_20g": {"name": "RTX 3080 20G (魔改)", "group": "消费级 / 魔改大显存", "vram_gib": 20, "bw_gbs": 760, "tflops": 119, "gpu_unlock": True, "note": "Ampere 架构 GA102，Stable 级支持 Linux GPU Unlock（Prefill +38%）"},
-    "rtx_3090_24g": {"name": "RTX 3090 24G", "group": "消费级 / 魔改大显存", "vram_gib": 24, "bw_gbs": 936, "tflops": 142, "gpu_unlock": True, "note": "Ampere 架构 GA102，Stable 级支持 Linux GPU Unlock（Prefill +38%）"},
+    "rtx_3080_20g": {"name": "RTX 3080 20G (魔改)", "group": "消费级 / 魔改大显存", "vram_gib": 20, "bw_gbs": 760, "tflops": 119, "gpu_unlock": True},
+    "rtx_3090_24g": {"name": "RTX 3090 24G", "group": "消费级 / 魔改大显存", "vram_gib": 24, "bw_gbs": 936, "tflops": 142, "gpu_unlock": True},
     "rtx_4060ti_16g": {"name": "RTX 4060 Ti 16G", "group": "消费级 / 魔改大显存", "vram_gib": 16, "bw_gbs": 288, "tflops": 88, "gpu_unlock": True},
     "rtx_4070_12g": {"name": "RTX 4070 12G", "group": "消费级 / 魔改大显存", "vram_gib": 12, "bw_gbs": 504, "tflops": 116, "gpu_unlock": True},
     "rtx_4070ti_16g": {"name": "RTX 4070 Ti 16G", "group": "消费级 / 魔改大显存", "vram_gib": 16, "bw_gbs": 672, "tflops": 176, "gpu_unlock": True},
@@ -22,7 +22,7 @@ GPU_PROFILES: dict[str, dict[str, Any]] = {
     "rtx_4080s_32g": {"name": "RTX 4080 SUPER 32G (魔改)", "group": "消费级 / 魔改大显存", "vram_gib": 32, "bw_gbs": 736, "tflops": 209, "gpu_unlock": True},
     "rtx_4090_24g": {"name": "RTX 4090 24G", "group": "消费级 / 魔改大显存", "vram_gib": 24, "bw_gbs": 1008, "tflops": 330, "gpu_unlock": True},
     "rtx_4090d_24g": {"name": "RTX 4090D 24G", "group": "消费级 / 魔改大显存", "vram_gib": 24, "bw_gbs": 1008, "tflops": 295, "gpu_unlock": True},
-    "rtx_4090_48g": {"name": "RTX 4090 48G (魔改)", "group": "消费级 / 魔改大显存", "vram_gib": 48, "bw_gbs": 1008, "tflops": 330, "gpu_unlock": True, "note": "48G 扩容版，支持 Linux GPU Unlock 提升长文本 Prefill 速度"},
+    "rtx_4090_48g": {"name": "RTX 4090 48G (魔改)", "group": "消费级 / 魔改大显存", "vram_gib": 48, "bw_gbs": 1008, "tflops": 330, "gpu_unlock": True},
     "rtx_4090d_48g": {"name": "RTX 4090D 48G (魔改)", "group": "消费级 / 魔改大显存", "vram_gib": 48, "bw_gbs": 1008, "tflops": 295, "gpu_unlock": True},
     "rtx_5060ti_16g": {"name": "RTX 5060 Ti 16G", "group": "消费级 / 魔改大显存", "vram_gib": 16, "bw_gbs": 448, "tflops": 120, "gpu_unlock": False, "note": "Blackwell 架构原生已全速解锁，无需 GPU Unlock"},
     "rtx_5070ti_16g": {"name": "RTX 5070 Ti 16G", "group": "消费级 / 魔改大显存", "vram_gib": 16, "bw_gbs": 896, "tflops": 220, "gpu_unlock": False, "note": "Blackwell 架构原生已全速解锁，无需 GPU Unlock"},
@@ -33,10 +33,10 @@ GPU_PROFILES: dict[str, dict[str, Any]] = {
     "tesla_t4_16g": {"name": "Tesla T4 16G", "group": "数据中心 / 企业级", "vram_gib": 16, "bw_gbs": 320, "tflops": 65, "gpu_unlock": False, "note": "Turing 数据中心卡，推荐 FP16 / INT8 推理"},
     "tesla_p100_16g": {"name": "Tesla P100 16G", "group": "数据中心 / 企业级", "vram_gib": 16, "bw_gbs": 732, "tflops": 21, "gpu_unlock": False, "note": "Pascal 架构不支持 BF16，推荐 FP16"},
     "tesla_p40_24g": {"name": "Tesla P40 24G", "group": "数据中心 / 企业级", "vram_gib": 24, "bw_gbs": 346, "tflops": 47, "gpu_unlock": False, "note": "Pascal 架构老卡，仅适合轻量低并发推理"},
-    "v100_16g": {"name": "Tesla V100 16G (PCIe)", "group": "数据中心 / 企业级", "vram_gib": 16, "bw_gbs": 900, "tflops": 112, "gpu_unlock": False, "volta_revive": True, "note": "Volta HBM2 900 GB/s · Linux 开启 Volta 复活必装插件可跑 CUDA 13 与 BF16/FP8/NVFP4"},
-    "v100_32g": {"name": "Tesla V100 32G (PCIe)", "group": "数据中心 / 企业级", "vram_gib": 32, "bw_gbs": 900, "tflops": 112, "gpu_unlock": False, "volta_revive": True, "hyper_core": True, "note": "Volta HBM2 900 GB/s · Linux 开启 V100 专属优化，35B MoE 纯显存实估 110–125 tok/s（单卡极限工具 27B 约 70–100 tok/s）"},
-    "v100_sxm2_16g": {"name": "Tesla V100 SXM2 16G (NVLink)", "group": "数据中心 / 企业级", "vram_gib": 16, "bw_gbs": 900, "tflops": 125, "gpu_unlock": False, "volta_revive": True, "note": "Volta NVLink 900 GB/s · 单卡实测 35B MoE 均速 61 / 峰值 70.3 tok/s（较主流快 2.4–2.8×）"},
-    "v100_sxm2_32g": {"name": "Tesla V100 SXM2 32G (NVLink)", "group": "数据中心 / 企业级", "vram_gib": 32, "bw_gbs": 900, "tflops": 125, "gpu_unlock": False, "volta_revive": True, "hyper_core": True, "note": "Volta SXM2 满血版 · Linux 开启 V100 专属优化，35B MoE 纯显存实估 115–130 tok/s（单卡极限工具 27B 约 70–100 tok/s）"},
+    "v100_16g": {"name": "Tesla V100 16G (PCIe)", "group": "数据中心 / 企业级", "vram_gib": 16, "bw_gbs": 900, "tflops": 112, "gpu_unlock": False, "volta_revive": True},
+    "v100_32g": {"name": "Tesla V100 32G (PCIe)", "group": "数据中心 / 企业级", "vram_gib": 32, "bw_gbs": 900, "tflops": 112, "gpu_unlock": False, "volta_revive": True, "hyper_core": True},
+    "v100_sxm2_16g": {"name": "Tesla V100 SXM2 16G (NVLink)", "group": "数据中心 / 企业级", "vram_gib": 16, "bw_gbs": 900, "tflops": 125, "gpu_unlock": False, "volta_revive": True},
+    "v100_sxm2_32g": {"name": "Tesla V100 SXM2 32G (NVLink)", "group": "数据中心 / 企业级", "vram_gib": 32, "bw_gbs": 900, "tflops": 125, "gpu_unlock": False, "volta_revive": True, "hyper_core": True},
     "a10_24g": {"name": "NVIDIA A10 24G", "group": "数据中心 / 企业级", "vram_gib": 24, "bw_gbs": 600, "tflops": 125, "gpu_unlock": False},
     "l4_24g": {"name": "NVIDIA L4 24G", "group": "数据中心 / 企业级", "vram_gib": 24, "bw_gbs": 300, "tflops": 121, "gpu_unlock": False},
     "l20_48g": {"name": "NVIDIA L20 48G", "group": "数据中心 / 企业级", "vram_gib": 48, "bw_gbs": 864, "tflops": 119, "gpu_unlock": False},
@@ -73,11 +73,11 @@ QUANT_MULTIPLIERS: dict[str, dict[str, Any]] = {
 
 # Inference engine modes exposed to the Calculator UI
 INFERENCE_MODES: dict[str, dict[str, Any]] = {
-    "auto": {"label": "智能推荐 (自动匹配)", "short": "智能推荐", "note": "根据模型大小与硬件自动挑选最优推理模式"},
+    "auto": {"label": "智能推荐 (自动匹配)", "short": "智能推荐", "note": "按容量估算，实际能否加载还需检查模型格式与引擎兼容性"},
     "cosmic_turbo": {"label": "超极速模式", "short": "超极速模式", "note": "优先持续生成，首字用时需实测"},
-    "cosmic_compress": {"label": "适中模式", "short": "适中模式", "note": "有点压缩又很快，兼顾高吞吐与显存节省"},
-    "cosmic_universe": {"label": "超级压缩模式", "short": "超级压缩模式", "note": "显存 + 内存/SSD 极限压缩越级跑超大模型"},
-    "standard": {"label": "llama.cpp 官方推理", "short": "llama.cpp 官方", "note": "官方原生 GGUF 引擎对照，兼容全部权重"},
+    "cosmic_compress": {"label": "适中模式", "short": "适中模式", "note": "优先短问答和专家缓存，实际精度取决于后端"},
+    "cosmic_universe": {"label": "超级压缩模式", "short": "超级压缩模式", "note": "降低预填充批量，实际节省量视模型而定"},
+    "standard": {"label": "llama.cpp 官方推理", "short": "llama.cpp 官方", "note": "原生 GGUF 自动分层对照"},
     "vllm": {"label": "vLLM 官方推理", "short": "vLLM 官方", "note": "官方高并发引擎对照，支持多卡张量并行 TP"},
     "cosmic_hyper": {"label": "单卡极限工具 (V100/5090)", "short": "单卡极限", "note": "Linux 工具箱可选单卡硬件加速工具"},
 }
@@ -114,6 +114,17 @@ MODEL_SPECS: list[dict[str, Any]] = [
 ]
 
 
+# Full file lengths, including auxiliary tensors and mixed-precision blocks.
+# A Q2/Q4 class alone does not determine bytes per parameter. Never infer
+# these sizes for unrelated models (including custom models of equal size).
+_REFERENCE_WEIGHTS = {
+    ("m-1.5b", "q4"): ("Qwen2.5-1.5B Instruct Q4_K_M", 1_117_320_736),
+    ("m-27b", "q4"): ("Qwen3.6-27B Q4_K_M", 16_547_398_784),
+    ("m-35b-moe", "q4"): ("Qwen3.6-35B-A3B UD-Q4_K_XL", 22_853_663_008),
+    ("m-125b-moe", "q2"): ("Qwen3.8-Flash-Next GSQ-RCO Q2_0", 66_423_878_624),
+}
+
+
 def _pcie_bandwidth_gbs(pcie_gen: int) -> float:
     g = max(3, min(int(pcie_gen), 6))
     return {3: 11.9, 4: 24.5, 5: 48.0, 6: 96.0}.get(g, 24.5)
@@ -147,8 +158,13 @@ def estimate_hardware_performance(
     custom_is_moe: bool = False,
     custom_active_b: float | None = None,
     extra_gpus: list[dict[str, Any]] | None = None,
+    custom_weight_gib: float | None = None,
 ) -> dict[str, Any]:
-    gpu = GPU_PROFILES.get(gpu_model, GPU_PROFILES["rtx_3080_20g"])
+    if gpu_model not in GPU_PROFILES:
+        raise ValueError("请指定列表中的显卡型号。")
+    gpu = GPU_PROFILES[gpu_model]
+    if custom_weight_gib is not None and (not math.isfinite(custom_weight_gib) or custom_weight_gib <= 0):
+        raise ValueError("实际权重大小必须为正数。")
     gcnt = max(1, min(int(gpu_count), 64))
     extra_entries: list[tuple[str, dict[str, Any], int]] = []
     if extra_gpus:
@@ -157,8 +173,14 @@ def estimate_hardware_performance(
                 continue
             ek = str(item.get("gpu_model") or "").strip()
             ec = max(1, min(int(item.get("gpu_count") or 1), 64))
-            if ek in GPU_PROFILES and not GPU_PROFILES[ek].get("unified_memory"):
+            if ek not in GPU_PROFILES or GPU_PROFILES[ek].get("unified_memory") or gpu.get("unified_memory"):
+                raise ValueError("混合显卡列表需要使用受支持的独立显卡。")
+            if ek == gpu_model:
+                gcnt += ec
+            else:
                 extra_entries.append((ek, GPU_PROFILES[ek], ec))
+    if gcnt + sum(c for _, _, c in extra_entries) > 64:
+        raise ValueError("最多计算 64 张显卡。")
     is_hetero = bool(extra_entries) and not bool(gpu.get("unified_memory"))
     ram_int = max(8, int(round(ram_gb)))
     if isinstance(pcie_gen, str):
@@ -225,10 +247,10 @@ def estimate_hardware_performance(
     elif is_hetero:
         all_entries = [(gpu_model, gpu, gcnt), *extra_entries]
         total_vram = sum(p["vram_gib"] * c for _, p, c in all_entries)
-        usable_vram = sum(max(1.0, p["vram_gib"] * c - min(1.8 * c, p["vram_gib"] * c * 0.12)) for _, p, c in all_entries)
+        usable_vram = sum((p["vram_gib"] - min(2.0, p["vram_gib"] * 0.14)) * c for _, p, c in all_entries)
         total_tflops = sum(float(p["tflops"]) * c for _, p, c in all_entries)
         usable_ram = max(4.0, ram_int - min(10.0, ram_int * 0.12))
-        unified_pool = total_vram + usable_ram
+        unified_pool = usable_vram + usable_ram
         # Heterogeneous layer-split pipeline bandwidth: VRAM-weighted harmonic mean * inter-GPU factor
         inv_bw_sum = 0.0
         for _, p, c in all_entries:
@@ -242,7 +264,7 @@ def estimate_hardware_performance(
         usable_vram = max(2.0, total_vram - min(2.0 * gcnt, total_vram * 0.14))
         total_tflops = float(gpu["tflops"]) * gcnt
         usable_ram = max(4.0, ram_int - min(10.0, ram_int * 0.12))
-        unified_pool = total_vram + usable_ram
+        unified_pool = usable_vram + usable_ram
 
         # Volta sm_70 HBM2 Q4 dequant lacks native INT4 Tensor Core instructions (~0.86 effective BW factor vs Ampere/Ada)
         bw_mult = 0.86 if gpu.get("volta_revive") else 1.0
@@ -261,30 +283,40 @@ def estimate_hardware_performance(
             vram_bw = gpu["bw_gbs"] * bw_mult * inter_hop
         gpu_display_name = gpu["name"]
     gpu_supports_unlock = bool(gpu.get("gpu_unlock")) or any(bool(p.get("gpu_unlock")) for _, p, _ in extra_entries)
-    effective_unlock = bool(linux_gpu_unlock and gpu_supports_unlock and not is_unified)
-    prefill_boost = 1.38 if effective_unlock else 1.0
-    usable_ssd = max(0.0, ssd_int - 60.0)
+    # Hardware support or a UI flag does not verify that a patch is active.
+    effective_unlock = False
+    usable_ssd = ssd_int
+    cards = [(gpu, gcnt), *((p, n) for _, p, n in extra_entries)]
+    volta_share = sum(p["vram_gib"] * n for p, n in cards if p.get("volta_revive")) / total_vram
 
-    # Mode-specific KV compression and RAM streaming gains (calibrated to 5-GPU measurements)
-    if mode_req == "cosmic_compress":
-        kv_mode_mult = 0.42
-        ram_eff = ram_eff_base * 1.08
-    elif mode_req == "cosmic_universe":
-        kv_mode_mult = 0.75
-        ram_eff = ram_eff_base * 1.28
-    elif mode_req == "vllm":
-        kv_mode_mult = 1.05
-        ram_eff = ram_eff_base
-    else:
-        kv_mode_mult = 1.00
-        ram_eff = ram_eff_base
+    def weight_gib(spec: dict[str, Any]) -> float:
+        if spec["id"] == "custom" and custom_weight_gib is not None:
+            return custom_weight_gib
+        ref = _REFERENCE_WEIGHTS.get((spec["id"], q_key))
+        return ref[1] / 2**30 if ref else float(spec["params_b"]) * q_info["bytes_per_param"]
+
+    def storage(size: float) -> tuple[bool, int, str]:
+        # The calculator inputs are free space on a single candidate volume.
+        needed = size * 1.05
+        if needed <= usable_ssd:
+            return True, math.ceil(size / ssd_load_bw), f"PCIe {pcie_int}.0 NVMe 读盘估算"
+        if needed <= hdd_int:
+            return True, math.ceil(size / 0.16), "机械盘读盘估算"
+        return False, 0, "单盘可用空间不足（含 5% 余量）"
+
+    kv_mode_mult = 1.05 if mode_req == "vllm" else 1.0
+    ram_eff = ram_eff_base
 
     def _eval_at_ctx(spec: dict[str, Any], target_ctx_k: int) -> dict[str, Any]:
         params_b = float(spec["params_b"])
         active_b = float(spec["active_b"])
         is_moe = bool(spec["is_moe"])
-        size_gib = round(params_b * q_info["bytes_per_param"], 1)
+        # Auto placement for dense GGUF on discrete cards uses llama.cpp.
+        profile = "standard" if mode_req == "auto" and not (is_unified or is_moe) else mode_req
+        size_gib = weight_gib(spec)
         active_gib = max(0.25, active_b * q_info["bytes_per_param"])
+        if not is_moe and spec["id"] == "custom" and custom_weight_gib is not None:
+            active_gib = size_gib
         ctx_k = max(2, min(int(target_ctx_k), int(spec["max_ctx_k"])))
 
         kv_per_1k_gib = (spec["kv_mb_per_1k_fp16"] * q_info["kv_bytes_per_tok_factor"] * kv_mode_mult) / 1024.0
@@ -292,7 +324,7 @@ def estimate_hardware_performance(
         # Typical active filled KV length grows sublinearly with allocated window (calibrated to 8K/32K/128K/256K real runs)
         eff_filled_k = min(ctx_k, 8.0) * 0.35 + max(0.0, ctx_k - 8.0) * 0.045
         kv_read_gib = max(0.02, kv_per_1k_gib * eff_filled_k)
-        kv_total_pool_budget = max(0.3, unified_pool - size_gib)
+        kv_total_pool_budget = max(0.0, unified_pool - size_gib)
 
         status = "insufficient"
         tier_label = "内存不足"
@@ -310,13 +342,13 @@ def estimate_hardware_performance(
         attn_pen = 0.000008 * max(0, ctx_k - 8) / (1.0 + 0.0025 * max(0, ctx_k - 8))
 
         # Cosmic high-concurrency engine requires weights + at least 1 stream KV to reside inside VRAM/Unified Memory
-        if mode_req == "vllm" and (size_gib + kv_per_stream_gib > usable_vram):
+        if size_gib + kv_per_stream_gib > (usable_vram if profile == "vllm" else unified_pool):
             return {
                 "ctx_k": ctx_k,
                 "size_gib": size_gib,
                 "status": "insufficient",
-                "tier_label": "需全装统一内存" if is_unified else "需全装显存 (vLLM 官方不支持内存混跑)",
-                "mode_label": "vLLM 官方推理",
+                "tier_label": "统一内存不足" if is_unified else ("此配置需全装显存" if profile == "vllm" else "权重与 KV 超出可用内存"),
+                "mode_label": INFERENCE_MODES[profile]["short"],
                 "decode_tps": 0.0,
                 "prefill_tps": 0.0,
                 "max_concurrency": 0,
@@ -329,7 +361,7 @@ def estimate_hardware_performance(
             }
 
         if size_gib + kv_per_stream_gib <= usable_vram:
-            vram_free_after_weights = max(0.2, usable_vram - size_gib)
+            vram_free_after_weights = max(0.0, usable_vram - size_gib)
             vram_conc_cap = max(1, int(vram_free_after_weights // kv_per_stream_gib))
             spill_streams = max(0, min(req_conc, 256) - vram_conc_cap)
 
@@ -343,7 +375,7 @@ def estimate_hardware_performance(
                 active_read_gb = (active_gib + (0.08 if active_b <= 3.0 else 0.14)) * GIB_TO_GB
                 kv_read_gb = kv_read_gib * GIB_TO_GB
                 desktop_margin = 0.93 if total_vram <= 24 else 0.96
-                if mode_req == "standard":
+                if profile == "standard":
                     eff_gpu_bw = vram_bw * (0.62 if not is_moe else 0.54)
                     t_kernel = (0.0046 if is_base_apple else 0.0030) if not is_moe else (0.0058 if is_base_apple else 0.0038)
                     mode_label = "llama.cpp 官方推理"
@@ -365,15 +397,21 @@ def estimate_hardware_performance(
                 t_kernel = base_k if not is_moe else (base_k * 2.40)
                 t_weights = active_read_gb / max(eff_gpu_bw, 20.0)
                 t_kv = kv_read_gb / max(vram_bw * 0.78, 20.0) + attn_pen
+                # Dense Volta kernels pay extra dispatch latency on small
+                # models. Scale by the share of layers on Volta for mixed cards.
+                # See workstation-measurements.md for the calibration sample.
+                if not is_moe and q_key == "q4" and volta_share and profile in ("auto", "standard"):
+                    t_kernel += 0.00165 * volta_share
+                    t_weights *= 1 + 0.10 * volta_share
                 # MTP/speculative boost on full-VRAM MoE (measured: 175.9 -> 193.3 avg / 216.1 peak on RTX 4090 48G)
-                full_vram_spec = (1.0 + (spec["spec_mult"] - 1.0) * 0.34) if (is_moe and mode_req in ("auto", "cosmic_turbo")) else 1.0
+                full_vram_spec = (1.0 + (spec["spec_mult"] - 1.0) * 0.34) if (is_moe and profile in ("auto", "cosmic_turbo")) else 1.0
                 single_tps = (1.0 / max(t_weights + t_kv + t_kernel, 0.0020)) * full_vram_spec
 
-                if mode_req == "cosmic_compress":
+                if profile == "cosmic_compress":
                     # On Volta sm_70, FP32-BLAS safe compression path runs ~0.78x of pure-VRAM llama.cpp; ~0.97x on Ampere/Ada
                     single_tps *= (0.78 if gpu.get("volta_revive") else 0.97)
                     mode_label = "适中模式"
-                elif mode_req == "cosmic_hyper":
+                elif profile == "cosmic_hyper":
                     if gpu.get("hyper_core") and not is_unified:
                         # Calibrated against community V100-32G ninfer-v100 single-stream measurements (~65-100 tok/s on 27B NVFP4)
                         hyper_gain = 1.78 if (not is_moe and q_key in ("q2", "q4") and params_b <= 36) else (1.18 if is_moe else 1.15)
@@ -382,16 +420,16 @@ def estimate_hardware_performance(
                     else:
                         single_tps *= 1.05
                         mode_label = "单卡极限工具 (需 V100 32G / 5090)"
-                elif mode_req == "cosmic_universe":
+                elif profile == "cosmic_universe":
                     single_tps *= 0.95
                     mode_label = "超级压缩模式"
-                elif mode_req == "standard":
+                elif profile == "standard":
                     mode_label = "llama.cpp 官方推理"
-                elif mode_req == "vllm":
+                elif profile == "vllm":
                     # Calibrated on real V100-16G: vLLM + Volta layer (XFORMERS + FP16 + enforce-eager, no Marlin INT4) runs ~0.50x of Q4 llama.cpp
                     single_tps *= (0.50 if gpu.get("volta_revive") else 1.04)
                     mode_label = "vLLM 官方推理"
-                elif mode_req == "cosmic_turbo":
+                elif profile == "cosmic_turbo":
                     # Volta sm_70 lacks native Ada/Ampere MTP CUDA-graph turbo kernel; cap pure-VRAM MTP uplift realistically
                     if gpu.get("volta_revive") and full_vram_spec > 1.0:
                         single_tps /= full_vram_spec
@@ -400,13 +438,13 @@ def estimate_hardware_performance(
                     mode_label = "vLLM 官方推理" if (req_conc >= 4 and not gpu.get("volta_revive")) else "超极速模式"
 
             prefill_tps = (total_tflops * (24.0 if is_unified else 12.2) * (1.0 if not is_moe else 1.40)) / max(active_gib / 15.0, 0.35)
-            if mode_req == "vllm":
+            if profile == "vllm":
                 prefill_tps *= 1.12
-            elif mode_req == "standard":
+            elif profile == "standard":
                 prefill_tps *= 0.94
-            prefill_tps *= prefill_boost / (1.0 + 0.0016 * max(0, ctx_k - 16))
+            prefill_tps /= (1.0 + 0.0016 * max(0, ctx_k - 16))
 
-            kv_budget = vram_free_after_weights if (mode_req == "vllm" or is_unified) else (vram_free_after_weights + usable_ram * 0.25)
+            kv_budget = vram_free_after_weights if (profile == "vllm" or is_unified) else (vram_free_after_weights + usable_ram * 0.25)
             max_conc = max(1, min(256, int(math.floor(kv_budget / kv_per_stream_gib))))
             loadable_ctx_k = min(spec["max_ctx_k"], max(4, int(kv_budget / max(kv_per_1k_gib, 0.005))))
             status = "ready"
@@ -414,22 +452,20 @@ def estimate_hardware_performance(
                 tier_label = "统一内存高速驻留 (Metal)"
             elif is_hetero:
                 tier_label = "异构多卡联合纯显存驻留"
-            elif spill_streams > 0 and req_conc > vram_conc_cap and mode_req != "vllm":
+            elif spill_streams > 0 and req_conc > vram_conc_cap and profile != "vllm":
                 tier_label = f"全显存 ({vram_conc_cap}路驻留·超并发KV溢出RAM)"
             else:
                 tier_label = "全显存高速驻留"
-        elif is_moe and (size_gib + min(kv_per_stream_gib, kv_total_pool_budget)) <= unified_pool and size_gib <= unified_pool:
+        elif is_moe:
             desired_kv_vram = kv_per_stream_gib * min(req_conc, 6)
             vram_kv_alloc = min(desired_kv_vram, max(0.8, usable_vram - 2.2) * 0.40)
             vram_for_experts = max(0.5, usable_vram - min(2.2, usable_vram * 0.14) - vram_kv_alloc)
             cov = min(1.0, vram_for_experts / max(size_gib, 1.0))
 
-            # Calibrated against 5-GPU real silicon measurements (2026-12-15):
-            # - standard (--cpu-moe): 4070 12G 35B=20.0, V100 16G 35B=25.0, 3080 20G 35B=17.5, 3080 20G 125B=5.67 tok/s
-            # - cosmic_compress (Dynamic Hot-Expert LRU + KV Q4 + Draft): 4070 12G 35B=42.8, V100 16G 35B=61.0, 3080 20G 35B=56.7, 125B Q2=84.3 tok/s
-            # - cosmic_turbo (Unified LRU Pinning + MTP): 3080 20G 35B=116.0 tok/s (peak 133.6 tok/s)
-            eff_mode_moe = mode_req
-            if mode_req == "auto":
+            # Estimate the requested profile. Do not silently attribute
+            # compressed-engine benchmarks to an explicit turbo selection.
+            eff_mode_moe = profile
+            if profile == "auto":
                 if edition == "linux" and params_b >= 500 and ram_int >= 256:
                     eff_mode_moe = "cosmic_universe"
                 elif cov >= 0.65 and not is_unified and not gpu.get("volta_revive"):
@@ -438,20 +474,17 @@ def estimate_hardware_performance(
                     eff_mode_moe = "cosmic_compress"
                 else:
                     eff_mode_moe = "cosmic_turbo"
-            elif mode_req in ("cosmic_turbo", "cosmic_hyper") and not is_unified and (gpu.get("volta_revive") or cov < 0.60):
-                # Physical calibration: Volta sm_70 & low-coverage (<60% VRAM) out-of-VRAM MoE route through
-                # dynamic hot-expert LRU compression (real measured: V100 16G 35B=61-70, 4070 12G 35B=43-53 tok/s)
-                eff_mode_moe = "cosmic_compress"
-
             GIB_TO_GB = 1.073741824
             lru_factor = min(1.0, max(0.0, (cov - 0.04) / 0.12)) if (not is_unified and usable_vram >= 8.0) else 0.0
             if eff_mode_moe == "standard":
-                shared_gpu_frac = 0.38 if params_b < 80 else 0.16
-                hit = min(0.50, shared_gpu_frac + 0.16 * (cov ** 1.1))
+                # The reference is automatic layer placement, not --cpu-moe.
+                # Shared weights stay on GPU. Cache misses become costlier
+                # as the working set outgrows available VRAM.
+                hit = min(0.95, 1.0 - (1.0 - cov) ** 1.25)
                 vram_hit_pct = round(hit * 100.0, 1)
-                ram_std = ram_eff * (1.25 if params_b < 80 else 0.44)
+                ram_std = ram_eff * (0.44 + 0.74 * cov)
                 gpu_bytes = active_gib * hit * GIB_TO_GB
-                miss_bytes = (active_gib * (1.0 - hit) + (0.0 if params_b < 80 else 1.1)) * GIB_TO_GB
+                miss_bytes = active_gib * (1.0 - hit) * GIB_TO_GB
                 t_gpu = gpu_bytes / max(vram_bw * 0.66, 10.0)
                 t_miss = miss_bytes / max(ram_std, 4.0)
                 t_pcie = (active_gib * 0.07 * (1.0 - hit) * GIB_TO_GB + 0.020) / pcie_eff
@@ -459,7 +492,7 @@ def estimate_hardware_performance(
                 t_kv = (kv_read_gib * 0.70 * GIB_TO_GB) / max(kv_bw, 6.0) + attn_pen
                 single_tps = 1.0 / max(t_gpu + t_miss + t_pcie + t_kv + 0.0085, 0.0030)
                 mode_label = "llama.cpp 官方推理 (静态分层)"
-            elif eff_mode_moe == "cosmic_compress" and lru_factor > 0.0:
+            elif eff_mode_moe in ("cosmic_compress", "cosmic_universe"):
                 static_hit = min(0.95, 0.08 + 0.85 * (cov ** 0.72))
                 # High active-param giant MoE (e.g. 235B-A22B, 671B-A37B) touches more distinct experts per token -> slightly lower LRU locality
                 locality_scale = 0.86 if active_b >= 15.0 else 1.0
@@ -476,21 +509,7 @@ def estimate_hardware_performance(
                 raw_tps = 1.0 / max(t_gpu + t_miss + t_pcie + t_kv + 0.0068, 0.0023)
                 draft_bonus = {"q2": 0.68, "q4": 0.16, "q8": 0.13, "fp16": 0.06}.get(q_key, 0.16)
                 single_tps = raw_tps * (1.0 + lru_factor * draft_bonus)
-                mode_label = "超极速模式 (热专家动态缓存)" if mode_req == "cosmic_turbo" else "适中模式 (动态热专家缓存)"
-            elif eff_mode_moe == "cosmic_universe":
-                static_hit = min(0.95, 0.10 + 0.84 * (cov ** 0.68))
-                hit = static_hit
-                vram_hit_pct = round(hit * 100.0, 1)
-                gpu_bytes = active_gib * hit * GIB_TO_GB
-                miss_bytes = active_gib * (1.0 - hit) * GIB_TO_GB
-                t_gpu = gpu_bytes / max(vram_bw * 0.66, 10.0)
-                t_miss = miss_bytes / max(ram_eff, 6.0)
-                t_pcie = (active_gib * 0.07 * (1.0 - hit) * GIB_TO_GB + 0.022) / pcie_eff
-                kv_bw = (vram_bw * 0.48) if vram_kv_alloc >= kv_per_stream_gib else ram_eff
-                t_kv = (kv_read_gib * 0.70 * GIB_TO_GB) / max(kv_bw, 6.0) + attn_pen
-                raw_tps = 1.0 / max(t_gpu + t_miss + t_pcie + t_kv + 0.0055, 0.0022)
-                single_tps = raw_tps * (1.26 if edition == "linux" else 1.0)
-                mode_label = "超级压缩模式"
+                mode_label = INFERENCE_MODES[eff_mode_moe]["short"] + " (动态热专家缓存)"
             else:
                 hit = min(0.96, 0.16 + 0.82 * (cov ** 0.48))
                 vram_hit_pct = round(hit * 100.0, 1)
@@ -506,12 +525,12 @@ def estimate_hardware_performance(
                 single_tps = raw_tps * eff_spec
                 mode_label = "超极速模式"
 
-            prefill_tps = (total_tflops * 7.8) * (0.38 + 0.62 * hit) * pcie_prefill_factor * prefill_boost / (1.0 + 0.0018 * max(0, ctx_k - 16))
+            prefill_tps = (total_tflops * 7.8) * (0.38 + 0.62 * hit) * pcie_prefill_factor / (1.0 + 0.0018 * max(0, ctx_k - 16))
             max_conc = max(1, min(64, int(math.floor(kv_total_pool_budget / kv_per_stream_gib))))
             loadable_ctx_k = min(spec["max_ctx_k"], max(4, int(kv_total_pool_budget / max(kv_per_1k_gib, 0.005))))
             status = "ready" if single_tps >= 12 else ("playable" if single_tps >= 4 else "slow")
             tier_label = f"显存+内存联合 ({vram_hit_pct:.0f}% 显存命中)"
-        elif not is_moe and size_gib <= unified_pool and kv_total_pool_budget >= min(kv_per_stream_gib, 0.25):
+        else:
             GIB_TO_GB = 1.073741824
             reserve = max(2.0, kv_per_stream_gib * 0.9 + 1.4)
             gpu_frac = min(1.0, (usable_vram - min(kv_per_stream_gib * 0.5, usable_vram * 0.35)) / max(size_gib, 1.0)) if size_gib <= usable_vram else max(0.05, min(0.84, (usable_vram - reserve) / max(size_gib, 1.0)))
@@ -522,20 +541,20 @@ def estimate_hardware_performance(
             kv_bw = (vram_bw * 0.48) if (size_gib + kv_per_stream_gib * 0.5 <= usable_vram) else max(ram_eff * 0.9, 6.0)
             t_kv = (kv_read_gib * 0.85 * GIB_TO_GB) / max(kv_bw, 6.0) + attn_pen * 1.25
             single_tps = 1.0 / max(t_gpu + t_cpu + t_pcie + t_kv + 0.004, 0.002)
-            if mode_req == "cosmic_compress":
+            if profile == "cosmic_compress":
                 single_tps *= 0.97
                 mode_label = "适中模式"
-            elif mode_req == "cosmic_turbo":
+            elif profile == "cosmic_turbo":
                 single_tps *= 1.02
                 mode_label = "超极速模式"
-            elif mode_req == "cosmic_universe":
+            elif profile == "cosmic_universe":
                 mode_label = "超级压缩模式"
-            elif mode_req == "standard":
+            elif profile == "standard":
                 single_tps *= 0.94
                 mode_label = "llama.cpp 官方推理"
             else:
                 mode_label = "适中模式" if size_gib > usable_vram else "超极速模式"
-            prefill_tps = total_tflops * (5.2 if size_gib <= usable_vram else 3.8 * gpu_frac) * pcie_prefill_factor * prefill_boost / (1.0 + 0.0022 * max(0, ctx_k - 16))
+            prefill_tps = total_tflops * (5.2 if size_gib <= usable_vram else 3.8 * gpu_frac) * pcie_prefill_factor / (1.0 + 0.0022 * max(0, ctx_k - 16))
             max_conc = max(1, min(32, int(math.floor(kv_total_pool_budget / kv_per_stream_gib))))
             loadable_ctx_k = min(spec["max_ctx_k"], max(2, int(kv_total_pool_budget / max(kv_per_1k_gib, 0.005))))
             status = "ready" if (size_gib <= usable_vram and single_tps >= 12) else ("playable" if single_tps >= 4 else "slow")
@@ -547,10 +566,10 @@ def estimate_hardware_performance(
         if status != "insufficient":
             eff_c = min(req_conc, max_conc)
             ram_bound = vram_hit_pct < 99.0 or (size_gib + kv_per_stream_gib * eff_c > usable_vram)
-            if mode_req == "vllm" and not ram_bound:
+            if profile == "vllm" and not ram_bound:
                 step_eff = 0.88
                 max_gain = 28.0
-            elif mode_req == "standard":
+            elif profile == "standard":
                 step_eff = 0.28 if ram_bound else 0.58
                 max_gain = 12.0
             else:
@@ -592,12 +611,10 @@ def estimate_hardware_performance(
 
         params_b = float(spec["params_b"])
         active_b = float(spec["active_b"])
-        size_gib = round(params_b * q_info["bytes_per_param"], 1)
+        size_gib = weight_gib(spec)
 
-        fits_storage = (ssd_int + hdd_int) >= size_gib * 1.05
-        on_ssd = usable_ssd >= size_gib * 1.05
-        load_bw = ssd_load_bw if on_ssd else 0.16
-        load_seconds = int(round(size_gib / load_bw))
+        fits_storage, load_seconds, storage_note = storage(size_gib)
+        reference = _REFERENCE_WEIGHTS.get((spec["id"], q_key))
 
         min_k = int(spec.get("min_ctx_k", 8))
         mid_k = int(spec.get("mid_ctx_k", 32))
@@ -618,7 +635,7 @@ def estimate_hardware_performance(
         else:
             cur = _eval_at_ctx(spec, custom_ctx_k)
 
-        if cur["status"] in ("ready", "playable"):
+        if fits_storage and req_conc <= cur["max_concurrency"] and cur["status"] in ("ready", "playable"):
             if params_b > max_deployable_b:
                 max_deployable_b = params_b
             if cur["decode_tps"] > peak_tps:
@@ -629,11 +646,15 @@ def estimate_hardware_performance(
         rows.append({
             "id": spec["id"],
             "name": spec["name"],
-            "example": spec["example"],
-            "repo_id": spec.get("repo_id", ""),
+            "example": reference[0] if reference else spec["example"],
+            "weight_source": "file" if reference else "estimate",
+            "reference_bytes": reference[1] if reference else None,
+            "fits_storage": fits_storage,
+            "fits_concurrency": req_conc <= cur["max_concurrency"],
+            "repo_id": "" if reference and spec["id"] == "m-27b" else spec.get("repo_id", ""),
             "params_b": params_b,
             "active_b": active_b,
-            "size_gib": size_gib,
+            "size_gib": round(size_gib, 2),
             "is_moe": is_moe,
             "native_max_ctx_k": native_max_k,
             "applied_ctx_k": cur["ctx_k"],
@@ -652,7 +673,7 @@ def estimate_hardware_performance(
             "vram_hit_pct": cur["vram_hit_pct"],
             "unlock_applied": effective_unlock,
             "load_seconds": load_seconds,
-            "storage_note": f"PCIe {pcie_int}.0 NVMe 加载" if on_ssd else ("机械盘加载" if fits_storage else "硬盘空间不足"),
+            "storage_note": storage_note,
             "context_tiers": {
                 "min": {"ctx_k": e_min["ctx_k"], "decode_tps": e_min["decode_tps"], "status": e_min["status"]},
                 "mid": {"ctx_k": e_mid["ctx_k"], "decode_tps": e_mid["decode_tps"], "status": e_mid["status"]},
@@ -705,10 +726,8 @@ def estimate_hardware_performance(
                 "kv_mb_per_1k_fp16": c_kv_mb,
                 "spec_mult": c_spec_mult,
             }
-            c_size = round(cpb * bpp, 1)
-            c_fits_storage = (ssd_int + hdd_int) >= c_size * 1.05
-            c_on_ssd = usable_ssd >= c_size * 1.05
-            c_load_s = int(round(c_size / (ssd_load_bw if c_on_ssd else 0.16)))
+            c_size = weight_gib(c_spec)
+            c_fits_storage, c_load_s, c_storage_note = storage(c_size)
 
             ce_min = _eval_at_ctx(c_spec, 8)
             ce_mid = _eval_at_ctx(c_spec, c_mid_ctx)
@@ -729,22 +748,22 @@ def estimate_hardware_performance(
                         f"超出当前统一算力池 {round(unified_pool, 1)} GiB（还差约 {shortfall_gib} GiB）。"
                         f"当前硬件最高可部署约 {max_pool_b:g}B（全显存最高约 {max_vram_only_b:g}B）。"
                     )
-            elif c_cur["vram_hit_pct"] >= 99.0:
-                verdict = (
-                    f"可全显存高速运行！{cpb:g}B ({q_key.upper()}) 仅占 {c_size} GiB 权重 + {c_cur['kv_cache_gib']} GiB KV，"
-                    f"单人独享约 {c_cur['decode_tps']} tok/s，最高支持 {c_cur['max_concurrency']} 路并发。"
-                )
+            elif not c_fits_storage:
+                verdict = c_storage_note
+            elif c_cur["max_concurrency"] < req_conc:
+                verdict = f"目标 {req_conc} 路超出容量，当前上下文估计可容纳 {c_cur['max_concurrency']} 路。"
             else:
-                verdict = (
-                    f"可显存+内存联合越级运行（{c_cur['vram_hit_pct']:.0f}% 显存命中），单人独享约 {c_cur['decode_tps']} tok/s；"
-                    f"若想将该模型完整装入显存，建议显存 ≥ {math.ceil(c_size + c_cur['kv_cache_gib'] + 2.0)} GB。"
-                )
+                verdict = (f"权重约 {c_size:.2f} GiB，每路 KV 约 {c_cur['kv_cache_gib']} GiB。"
+                           f"单路解码估计 {c_cur['decode_tps']} tok/s，实际速度随模型和分层变化。")
 
             custom_result = {
                 "params_b": cpb,
                 "active_b": cab,
                 "is_moe": c_moe,
-                "size_gib": c_size,
+                "size_gib": round(c_size, 2),
+                "weight_source": "manual" if custom_weight_gib is not None else "estimate",
+                "fits_storage": c_fits_storage,
+                "fits_concurrency": req_conc <= c_cur["max_concurrency"],
                 "native_max_ctx_k": c_max_ctx,
                 "applied_ctx_k": c_cur["ctx_k"],
                 "status": c_cur["status"],
@@ -760,7 +779,7 @@ def estimate_hardware_performance(
                 "kv_cache_gib": c_cur["kv_cache_gib"],
                 "vram_hit_pct": c_cur["vram_hit_pct"],
                 "load_seconds": c_load_s,
-                "storage_note": f"PCIe {pcie_int}.0 NVMe 加载" if c_on_ssd else ("机械盘加载" if c_fits_storage else "硬盘空间不足"),
+                "storage_note": c_storage_note,
                 "shortfall_gib": shortfall_gib,
                 "verdict": verdict,
                 "context_tiers": {
@@ -815,15 +834,7 @@ def estimate_hardware_performance(
                 if is_unified
                 else f"PCIe {pcie_int}.0 实效 {pcie_eff} GB/s · 影响超大模型显存↔内存专家搬运、多卡互联缩放及 NVMe 加载耗时"
             ),
-            "unlock_effect_note": (
-                "已激活 Tensor Core +38% Prefill 解封（影响「首字速度」列；单路生成仍受显存带宽决定）"
-                if effective_unlock
-                else (
-                    "可点击开启以测试 Prefill +38% 首字加速（对单路出字带宽无改变）"
-                    if gpu_supports_unlock
-                    else ("Apple Silicon 原生支持 Metal 统一内存加速，无需 GPU Unlock" if is_unified else "所选企业级 / 50 系显卡无需 GPU Unlock")
-                )
-            ),
+            "unlock_effect_note": "GPU Unlock 未计入估算，实际收益需同机对照" if gpu_supports_unlock else "",
         },
         "custom_model": custom_result,
         "models": rows,

@@ -7,7 +7,7 @@ Formerly Cosmic vLLM. 原有数据目录、模型文件、API 和升级标识继
 **High-Speed Local, Cross-OS & Heterogeneous Multi-GPU AI Inference Runtime**  
 **面向个人工作站、二手算力显卡与异构多卡的高速本地 AI 推理运行时**
 
-[![Version](https://img.shields.io/badge/Linux-4.1.2-6366F1.svg)](https://github.com/mark-agi/cosmic-vllm)
+[![Version](https://img.shields.io/badge/Linux-4.1.3-6366F1.svg)](https://github.com/mark-agi/cosmic-vllm)
 [![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-06B6D4.svg)](#platform-support)
 
 [**工作站实测 · Workstation measurements**](docs/workstation-measurements.md) · [**历史测试记录（待复核）**](docs/BENCHMARK_REPORT_ZH.md) · [**Archived measurements (under review)**](docs/BENCHMARK_REPORT_EN.md)
@@ -16,11 +16,15 @@ Formerly Cosmic vLLM. 原有数据目录、模型文件、API 和升级标识继
 
 ---
 
-## Linux 4.1.2 · 已发布版本的验证范围
+## Linux 4.1.3 · 奇点工厂
 
-The new desktop branding and runtime changes on this branch are source updates. The existing installers keep their original names and features. 这里的界面改名与后端改动属于源码更新，现有安装包沿用原名称与功能。
+[Linux x86_64 downloads and SHA-256 files](https://github.com/mark-agi/cosmic-vllm/releases/tag/v4.1.3) · [其他平台下载](https://cosmicagi.cn/software#cosmic-vllm)
 
-[Linux x86_64 downloads and SHA-256 files](https://github.com/mark-agi/cosmic-vllm/releases/tag/v4.1.2) · [其他平台下载](https://cosmicagi.cn/software#cosmic-vllm)
+本版提供加载剩余时间、运行核心识别、已就绪模型的长短任务分流和混合显卡算力估算。Windows 与 macOS 的安装包独立发布。下载文件和升级标识沿用 CosmicVLLM。
+
+The Linux release tracks model startup time, shows the active backend, routes requests to matching resident instances and estimates mixed GPU capacity. See [workstation measurements](docs/workstation-measurements.md) for the limits of the estimates.
+
+### Linux 4.1.2 · 早期版本对照
 
 On the same Linux host with Qwen3.6-27B Q4_K_M, the 4.1.2 backend returned the following rates in two 160-token responses per configuration. Rates use total response time. Mixed cards add capacity and can increase latency.
 

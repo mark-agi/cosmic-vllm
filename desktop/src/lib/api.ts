@@ -368,7 +368,7 @@ export const api = {
     ram_channels: number;
     ssd_gb: number;
     hdd_gb: number;
-    quant_level: "q4" | "q8" | "fp16";
+    quant_level: "q2" | "q4" | "q8" | "fp16";
     concurrency: number;
     context_k: number;
     context_tier?: "min" | "mid" | "max" | "custom";
@@ -377,6 +377,8 @@ export const api = {
     arch_filter?: "all" | "dense" | "moe";
     inference_mode?: "auto" | "cosmic_turbo" | "cosmic_compress" | "cosmic_hyper" | "cosmic_universe" | "standard" | "vllm";
     custom_params_b?: number | null;
+    custom_weight_gib?: number | null;
+    extra_gpus?: {gpu_model: string; gpu_count: number}[];
     custom_is_moe?: boolean;
     custom_active_b?: number | null;
   }) =>
@@ -418,10 +420,10 @@ export const api = {
       notice?: string;
     }>(`/api/hub/search?${sp.toString()}`);
   },
-  hubQuickDownload: (source: "modelscope" | "github" | "huggingface", repo_id: string, preferred_file = "", avatar_url = "") =>
+  hubQuickDownload: (source: "modelscope" | "github" | "huggingface", repo_id: string, preferred_file = "", avatar_url = "", reference_bytes?: number | null) =>
     req<{ ok: boolean; source: string; repo_id: string; selected_files: HubFileItem[]; tasks: DownloadTask[] }>(
       "/api/hub/quick-download",
-      { method: "POST", body: JSON.stringify({ source, repo_id, preferred_file, avatar_url }) },
+      { method: "POST", body: JSON.stringify({ source, repo_id, preferred_file, avatar_url, reference_bytes }) },
     ),
   hubFiles: (source: "modelscope" | "github" | "huggingface", repoId: string) =>
     req<{ source: string; repo_id: string; files: HubFileItem[]; total_files: number }>(

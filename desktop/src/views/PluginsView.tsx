@@ -759,6 +759,7 @@ export const PluginsView: React.FC<Props> = ({
 
                 <div style={{ fontSize: 12, color: "var(--ink-secondary)", lineHeight: 1.45 }}>
                   {eng.role}
+                  {eng.update?.message && <div style={{marginTop: 4}}>{eng.update.message}</div>}
                 </div>
 
                 {inst && (isInstalling || inst.status === "failed") && (
@@ -773,7 +774,7 @@ export const PluginsView: React.FC<Props> = ({
                 )}
 
                 <div style={{ marginTop: "auto", paddingTop: 2 }}>
-                  {eng.available && eng.installable && eng.runtime_tier !== "dedicated" ? (
+                  {eng.update?.update_available || (eng.available && eng.installable && eng.runtime_tier !== "dedicated") ? (
                     <button
                       type="button"
                       className="btn btn-primary btn-sm"
@@ -782,7 +783,7 @@ export const PluginsView: React.FC<Props> = ({
                       onClick={() => handleInstallEngine(eng.id)}
                     >
                       <IconDownload size={13} />
-                      {isInstalling ? `升级中 ${inst?.progress || 0}%` : "升级专属核心"}
+                      {isInstalling ? `升级中 ${inst?.progress || 0}%` : eng.update?.update_available ? "更新专核至 " + eng.update.target_version : "升级专属核心"}
                     </button>
                   ) : eng.available ? (
                     <div

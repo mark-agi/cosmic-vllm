@@ -1,9 +1,10 @@
+import { calculatorCards } from "../lib/calculatorHardware";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import gsap from "gsap";
 import { useGSAP } from "@gsap/react";
 import { api } from "../lib/api";
 import type { AppEdition, HardwareCalcPayload, HardwareSnapshot } from "../types";
-import { IconBolt, IconDownload, IconRefresh, IconSearch } from "../components/Icons";
+import { IconDownload, IconRefresh, IconSearch } from "../components/Icons";
 import { ApplePillDropdown } from "../components/ApplePillDropdown";
 
 interface Props {
@@ -21,53 +22,6 @@ function parseIntStrict(raw: string, fallback: number, min: number, max: number)
   return Math.max(min, Math.min(max, n));
 }
 
-function matchHardwareGpuId(gpuName: string, totalVramGib: number): string {
-  const n = gpuName.toLowerCase();
-  if (n.includes("apple")) {
-    if (n.includes("ultra")) return totalVramGib >= 400 ? "apple_m3_ultra_512g" : "apple_m3_ultra_256g";
-    if (n.includes("max")) return totalVramGib >= 96 ? "apple_m4_max_128g" : "apple_m4_max_64g";
-    if (n.includes("pro")) return "apple_m4_pro_48g";
-    if (n.includes("m4") || n.includes("m5")) return totalVramGib >= 20 ? "apple_m4_24g" : "apple_m4_16g";
-    if (n.includes("m3")) return "apple_m3_24g";
-    if (n.includes("m2")) return "apple_m2_24g";
-    return "apple_m1_16g";
-  }
-  if (n.includes("b200")) return "b200_192g";
-  if (n.includes("h200")) return "h200_141g";
-  if (n.includes("h800")) return "h800_80g";
-  if (n.includes("h100")) return "h100_80g";
-  if (n.includes("h20")) return totalVramGib >= 120 ? "h20_141g" : "h20_96g";
-  if (n.includes("a100")) return totalVramGib >= 60 ? "a100_80g" : "a100_40g";
-  if (n.includes("6000 ada")) return "rtx_6000_ada_48g";
-  if (n.includes("l40s")) return "l40s_48g";
-  if (n.includes("l40")) return "l40_48g";
-  if (n.includes("l20")) return "l20_48g";
-  if (n.includes("l4")) return "l4_24g";
-  if (n.includes("a10")) return "a10_24g";
-  if (n.includes("v100")) return totalVramGib >= 24 ? "v100_32g" : "v100_16g";
-  if (n.includes("p40")) return "tesla_p40_24g";
-  if (n.includes("p100")) return "tesla_p100_16g";
-  if (n.includes("t4")) return "tesla_t4_16g";
-  if (n.includes("5090d")) return "rtx_5090dv2_24g";
-  if (n.includes("5090")) return "rtx_5090_32g";
-  if (n.includes("5080")) return "rtx_5080_16g";
-  if (n.includes("5070 ti")) return "rtx_5070ti_16g";
-  if (n.includes("5060 ti")) return "rtx_5060ti_16g";
-  if (n.includes("4090d")) return totalVramGib >= 36 ? "rtx_4090d_48g" : "rtx_4090d_24g";
-  if (n.includes("4090")) return totalVramGib >= 36 ? "rtx_4090_48g" : "rtx_4090_24g";
-  if (n.includes("4080 super")) return totalVramGib >= 24 ? "rtx_4080s_32g" : "rtx_4080s_16g";
-  if (n.includes("4080")) return totalVramGib >= 24 ? "rtx_4080_32g" : "rtx_4080_16g";
-  if (n.includes("4070 ti")) return "rtx_4070ti_16g";
-  if (n.includes("4070")) return "rtx_4070_12g";
-  if (n.includes("4060 ti")) return "rtx_4060ti_16g";
-  if (n.includes("3090")) return "rtx_3090_24g";
-  if (n.includes("3080")) return totalVramGib >= 16 ? "rtx_3080_20g" : "rtx_3080_10g";
-  if (n.includes("3070")) return "rtx_3070_8g";
-  if (n.includes("3060")) return "rtx_3060_12g";
-  if (n.includes("2080 ti")) return totalVramGib >= 16 ? "rtx_2080ti_22g" : "rtx_2080ti_11g";
-  return "rtx_3080_20g";
-}
-
 export const CalculatorView: React.FC<Props> = ({ hardware, edition, onRefreshDownloads, onNavigateToDiscover }) => {
   const rootRef = useRef<HTMLDivElement | null>(null);
   const autoSyncedRef = useRef(false);
@@ -82,16 +36,20 @@ export const CalculatorView: React.FC<Props> = ({ hardware, edition, onRefreshDo
   const [ssdGbStr, setSsdGbStr] = useState("1000");
   const [hddGbStr, setHddGbStr] = useState("4000");
   const [concurrencyStr, setConcurrencyStr] = useState("1");
-  const [contextTier, setContextTier] = useState<"min" | "mid" | "max">("mid");
-  const [quantLevel, setQuantLevel] = useState<"q4" | "q8" | "fp16">("q4");
-  const [archFilter, setArchFilter] = useState<"all" | "dense" | "moe">("moe");
+  const [contextTier, setContextTier] = useState<"4k" | "8k" | "min" | "mid" | "max">("8k");
+  const [quantLevel, setQuantLevel] = useState<"q2" | "q4" | "q8" | "fp16">("q4");
+  const [archFilter, setArchFilter] = useState<"all" | "dense" | "moe">("all");
   const [inferenceMode, setInferenceMode] = useState<
     "auto" | "cosmic_turbo" | "cosmic_compress" | "cosmic_hyper" | "cosmic_universe" | "standard" | "vllm"
   >("auto");
   const [customParamsStr, setCustomParamsStr] = useState("35");
   const [customIsMoe, setCustomIsMoe] = useState(true);
   const [customActiveStr, setCustomActiveStr] = useState("3");
-  const [gpuUnlock, setGpuUnlock] = useState<boolean>(edition === "linux");
+  const [extra, setExtra] = useState<{gpu_model: string; gpu_count: number}[]>([]);
+  const [hardwareNote, setHardwareNote] = useState("");
+  const [calcError, setCalcError] = useState("");
+  const [weight, setWeight] = useState("");
+  const manualWeight = Number(weight) > 0 && Number.isFinite(Number(weight)) ? Number(weight) : null;
   const [onlyRunnable, setOnlyRunnable] = useState<boolean>(false);
 
   const [data, setData] = useState<HardwareCalcPayload | null>(null);
@@ -117,21 +75,28 @@ export const CalculatorView: React.FC<Props> = ({ hardware, edition, onRefreshDo
 
   const syncFromLocalHardware = () => {
     if (!hardware) return;
-    const g0 = hardware.gpus?.[0];
-    if (g0) {
-      const perCardVram = g0.vram_total_mib / 1024;
-      setGpuModel(matchHardwareGpuId(g0.name, perCardVram));
-      setGpuCountStr(String(Math.max(1, hardware.gpus.length)));
-      setPcieGen(Math.max(3, Math.min(5, g0.pcie_gen || 4)));
+    const {primary, extra, skipped} = calculatorCards(hardware.gpus || []);
+    setExtra(extra);
+    if (primary) {
+      setGpuModel(primary.gpu_model);
+      setGpuCountStr(String(primary.gpu_count));
+      const links = hardware.gpus.map(c => c.pcie_gen).filter(gen => gen > 0);
+      if (links.length) setPcieGen(Math.max(3, Math.min(5, ...links)));
     }
+    const space = Math.floor(Math.max(0, ...(hardware.disks || []).map(d => d.free_gib)));
+    if (hardware.disks?.length) {
+      setSsdGbStr(String(space));
+      setHddGbStr("0");
+    }
+    setHardwareNote([
+      !primary ? "未匹配本机 GPU，当前为手动示例" : "",
+      skipped.length ? "未计入 " + skipped.join("、") : "",
+      "内存通道和盘型需核对" + (hardware.disks?.length ? "，按单盘最大空闲空间估算" : ""),
+    ].filter(Boolean).join(" · "));
     setRamGbStr(String(Math.max(8, Math.round(hardware.ram.total_gib))));
-    const totalDiskGb = hardware.disks.reduce((acc, d) => acc + d.total_gib, 0);
-    if (totalDiskGb > 0) {
-      setSsdGbStr(String(Math.min(8000, Math.round(totalDiskGb))));
-    }
   };
 
-  // Auto-detect local host hardware once when telemetry arrives (zero fake default!)
+  // Keep manual edits when telemetry refreshes.
   useEffect(() => {
     if (!hardware || autoSyncedRef.current) return;
     autoSyncedRef.current = true;
@@ -147,6 +112,8 @@ export const CalculatorView: React.FC<Props> = ({ hardware, edition, onRefreshDo
         .estimateHardware({
           gpu_model: gpuModel,
           gpu_count: gpuCount,
+          extra_gpus: extra,
+          custom_weight_gib: manualWeight,
           ram_gb: ramGb,
           pcie_gen: pcieGen,
           ram_type: ramType,
@@ -155,9 +122,9 @@ export const CalculatorView: React.FC<Props> = ({ hardware, edition, onRefreshDo
           hdd_gb: hddGb,
           quant_level: quantLevel,
           concurrency,
-          context_k: contextTier === "min" ? 8 : contextTier === "mid" ? 32 : 256,
-          context_tier: contextTier,
-          linux_gpu_unlock: gpuUnlock,
+          context_k: contextTier === "4k" ? 4 : 8,
+          context_tier: contextTier === "4k" || contextTier === "8k" ? "custom" : contextTier,
+          linux_gpu_unlock: false,
           edition,
           arch_filter: archFilter,
           inference_mode: inferenceMode,
@@ -166,9 +133,9 @@ export const CalculatorView: React.FC<Props> = ({ hardware, edition, onRefreshDo
           custom_active_b: parsedCustomActiveB,
         })
         .then((res) => {
-          if (alive) setData(res);
+          if (alive) { setData(res); setCalcError(""); }
         })
-        .catch(() => {})
+        .catch(() => { if (alive) { setData(null); setCalcError("本次测算失败，请检查输入和本地服务。"); } })
         .finally(() => {
           if (alive) setLoading(false);
         });
@@ -189,7 +156,7 @@ export const CalculatorView: React.FC<Props> = ({ hardware, edition, onRefreshDo
     quantLevel,
     concurrency,
     contextTier,
-    gpuUnlock,
+    extra, manualWeight,
     edition,
     archFilter,
     inferenceMode,
@@ -198,12 +165,12 @@ export const CalculatorView: React.FC<Props> = ({ hardware, edition, onRefreshDo
     parsedCustomActiveB,
   ]);
 
-  const handleQuickDownloadModel = async (rowId: string, repoId: string, modelLabel: string) => {
+  const handleQuickDownloadModel = async (rowId: string, repoId: string, modelLabel: string, referenceBytes?: number | null) => {
     if (!repoId) return;
     setDlBusyId(rowId);
     setDlToast(null);
     try {
-      const res = await api.hubQuickDownload("modelscope", repoId);
+      const res = await api.hubQuickDownload("modelscope", repoId, "", "", referenceBytes);
       const selected = res.selected_files || [];
       setDlToast({
         ok: true,
@@ -254,7 +221,7 @@ export const CalculatorView: React.FC<Props> = ({ hardware, edition, onRefreshDo
 
   const rows = useMemo(() => {
     const all = data?.models || [];
-    return onlyRunnable ? all.filter((r) => r.status !== "insufficient") : all;
+    return onlyRunnable ? all.filter((r) => r.status !== "insufficient" && r.fits_storage !== false && r.fits_concurrency !== false) : all;
   }, [data?.models, onlyRunnable]);
 
   const intInputProps = (val: string, setter: (v: string) => void) => ({
@@ -267,12 +234,12 @@ export const CalculatorView: React.FC<Props> = ({ hardware, edition, onRefreshDo
   });
 
   const formatParams = (p: number) => (p >= 1000 ? `${(p / 1000).toFixed(p % 1000 === 0 ? 0 : 1)}T (${p}B)` : `${p}B`);
-  const gpuSupportsUnlock = data?.inputs?.gpu_supports_unlock ?? true;
+
   const isAppleSelected = gpuModel.startsWith("apple_");
 
   // Keep inferenceMode clean when switching between Apple Silicon (2 modes) and NVIDIA GPUs
   useEffect(() => {
-    if (isAppleSelected && !["auto", "cosmic_turbo", "standard"].includes(inferenceMode)) {
+    if (isAppleSelected && !["auto", "cosmic_turbo", "cosmic_compress", "cosmic_universe", "standard"].includes(inferenceMode)) {
       setInferenceMode("auto");
     }
   }, [isAppleSelected, inferenceMode]);
@@ -287,23 +254,16 @@ export const CalculatorView: React.FC<Props> = ({ hardware, edition, onRefreshDo
             <IconRefresh size={14} />
             读取本机硬件
           </button>
-          {edition !== "macos" && !isAppleSelected && (
-            <button
-              type="button"
-              className={`btn ${gpuUnlock && gpuSupportsUnlock ? "btn-primary" : ""}`}
-              onClick={() => setGpuUnlock((v) => !v)}
-              title={data?.summary?.unlock_effect_note || "切换是否激活 GPU Unlock Prefill 首字算力解封"}
-            >
-              <IconBolt size={14} />
-              {!gpuSupportsUnlock
-                ? "GPU Unlock: 企业/50系免解封"
-                : gpuUnlock
-                  ? "GPU Unlock: 已开启 (Prefill +38%)"
-                  : "GPU Unlock: 未开启"}
-            </button>
-          )}
         </div>
       </div>
+      {calcError && <div role="alert">{calcError}</div>}
+      {hardwareNote && <div style={{fontSize:12, color:"var(--ink-secondary)"}}>{hardwareNote}</div>}
+      {extra.length > 0 && (
+        <div className="glass-card" style={{padding:"10px 14px",display:"flex",alignItems:"center",justifyContent:"space-between"}}>
+          <strong>{data?.inputs.gpu_name} · 合计 {data?.inputs.total_vram_gib} GiB</strong>
+          <button type="button" className="btn btn-sm" onClick={() => setExtra([])}>仅计算主卡组</button>
+        </div>
+      )}
 
       {/* Hardware Parameter Matrix */}
       <section className="glass-card hud-card" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
@@ -341,7 +301,7 @@ export const CalculatorView: React.FC<Props> = ({ hardware, edition, onRefreshDo
                 fullWidth
                 maxMenuHeight={360}
                 value={gpuModel}
-                onChange={setGpuModel}
+                onChange={val => {setGpuModel(val); setExtra([]); setHardwareNote("已切换为手动配置");}}
                 options={groupedGpus.flatMap(([groupName, gpus]) =>
                   gpus.map((g) => ({
                     value: g.id,
@@ -355,7 +315,7 @@ export const CalculatorView: React.FC<Props> = ({ hardware, edition, onRefreshDo
           </div>
 
           <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-            <label style={{ fontSize: 12, fontWeight: 700, color: "var(--ink-secondary)" }}>显卡数量 (张)</label>
+            <label style={{ fontSize: 12, fontWeight: 700, color: "var(--ink-secondary)" }}>主卡组数量 (张)</label>
             <input {...intInputProps(gpuCountStr, setGpuCountStr)} placeholder="1" />
           </div>
 
@@ -427,12 +387,12 @@ export const CalculatorView: React.FC<Props> = ({ hardware, edition, onRefreshDo
           </div>
 
           <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-            <label style={{ fontSize: 12, fontWeight: 700, color: "var(--ink-secondary)" }}>NVMe 固态 SSD (GB)</label>
+            <label style={{ fontSize: 12, fontWeight: 700, color: "var(--ink-secondary)" }}>固态盘可用空间 (GiB)</label>
             <input {...intInputProps(ssdGbStr, setSsdGbStr)} placeholder="1000" />
           </div>
 
           <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-            <label style={{ fontSize: 12, fontWeight: 700, color: "var(--ink-secondary)" }}>机械硬盘 HDD (GB)</label>
+            <label style={{ fontSize: 12, fontWeight: 700, color: "var(--ink-secondary)" }}>机械盘可用空间 (GiB)</label>
             <input {...intInputProps(hddGbStr, setHddGbStr)} placeholder="4000" />
           </div>
 
@@ -448,9 +408,10 @@ export const CalculatorView: React.FC<Props> = ({ hardware, edition, onRefreshDo
             <div className="seg-pills" style={{ width: "100%" }}>
               {(
                 [
-                  { id: "min", label: "最小可用 (4K–8K)" },
-                  { id: "mid", label: "中等均衡 (32K–64K)" },
-                  { id: "max", label: "拉满原生 (各模型满血)" },
+                  { id: "4k", label: "4K" },
+                  { id: "8k", label: "8K" },
+                  { id: "mid", label: "中档" },
+                  { id: "max", label: "容量上限" },
                 ] as const
               ).map((tier) => (
                 <button
@@ -471,7 +432,8 @@ export const CalculatorView: React.FC<Props> = ({ hardware, edition, onRefreshDo
             <div className="seg-pills" style={{ width: "100%" }}>
               {(
                 [
-                  { id: "q4", label: "Q4 高压缩 (4-bit)" },
+                  { id: "q2", label: "Q2" },
+                  { id: "q4", label: "Q4" },
                   { id: "q8", label: "Q8 均衡 (8-bit)" },
                   { id: "fp16", label: "FP16 原生 (16-bit)" },
                 ] as const
@@ -496,7 +458,7 @@ export const CalculatorView: React.FC<Props> = ({ hardware, edition, onRefreshDo
             <div className="seg-pills" style={{ width: "100%" }}>
               {(
                 [
-                  { id: "moe", label: "稀疏 MoE（推荐默认）" },
+                  { id: "moe", label: "稀疏 MoE" },
                   { id: "all", label: "全部对比 (MoE + 稠密)" },
                   { id: "dense", label: "仅看稠密 Dense" },
                 ] as const
@@ -567,7 +529,7 @@ export const CalculatorView: React.FC<Props> = ({ hardware, edition, onRefreshDo
       {/* 4 Live Computed KPI Tiles */}
       <div className="grid-4">
         <div className="kpi-tile calc-kpi">
-          <div className="kpi-label">统一可用算力池 (显存 + 内存)</div>
+          <div className="kpi-label">可用容量估算 (显存 + 内存)</div>
           <div className="kpi-value">{data ? `${data.summary.unified_pool_gib} GiB` : "—"}</div>
           <div className="kpi-sub">
             VRAM {data?.inputs.total_vram_gib || 0}G ({data?.summary.vram_bw_gbs || 0} GB/s) · {ramType.toUpperCase()} {ramChannels}通道{" "}
@@ -575,7 +537,7 @@ export const CalculatorView: React.FC<Props> = ({ hardware, edition, onRefreshDo
           </div>
         </div>
         <div className="kpi-tile calc-kpi">
-          <div className="kpi-label">最高可流畅部署参数量</div>
+          <div className="kpi-label">候选模型最大规模</div>
           <div className="kpi-value" style={{ color: "var(--cyan-600)" }}>
             {data ? (data.summary.max_deployable_b > 0 ? formatParams(data.summary.max_deployable_b) : "不足") : "—"}
           </div>
@@ -586,12 +548,12 @@ export const CalculatorView: React.FC<Props> = ({ hardware, edition, onRefreshDo
           </div>
         </div>
         <div className="kpi-tile calc-kpi">
-          <div className="kpi-label">单人独享峰值速度</div>
+          <div className="kpi-label">候选模型最高估计解码速度</div>
           <div className="kpi-value" style={{ color: "var(--ok)" }}>
             {data ? `${data.summary.peak_tps} tok/s` : "—"}
           </div>
           <div className="kpi-sub">
-            全显存驻留 · {data?.inputs.linux_gpu_unlock ? "GPU Unlock Prefill +38%" : "标准计算内核"}
+            不含输入处理和启动时间
           </div>
         </div>
         <div className="kpi-tile calc-kpi">
@@ -618,8 +580,8 @@ export const CalculatorView: React.FC<Props> = ({ hardware, edition, onRefreshDo
                 : { color: "var(--danger)", border: "rgba(192, 57, 43, 0.28)", bg: "var(--danger-soft)", tag: "danger" };
         const quickSizes: { label: string; b: string; moe: boolean; active?: string }[] = [
           { label: "35B MoE", b: "35", moe: true, active: "3" },
-          { label: "80B MoE", b: "80", moe: true, active: "6" },
-          { label: "125B MoE", b: "125", moe: true, active: "10" },
+          { label: "80B MoE", b: "80", moe: true, active: "3.5" },
+          { label: "125B MoE", b: "125", moe: true, active: "4.2" },
           { label: "235B MoE", b: "235", moe: true, active: "22" },
           { label: "671B MoE", b: "671", moe: true, active: "37" },
           { label: "27B 稠密", b: "27", moe: false },
@@ -628,9 +590,9 @@ export const CalculatorView: React.FC<Props> = ({ hardware, edition, onRefreshDo
           <section className="glass-card" style={{ padding: "18px 20px", display: "flex", flexDirection: "column", gap: 14 }}>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
               <div>
-                <h2 style={{ margin: 0, fontSize: 15.5, fontWeight: 800 }}>自定义任意参数量模型测算器</h2>
+                <h2 style={{ margin: 0, fontSize: 15.5, fontWeight: 800 }}>自定义模型</h2>
                 <div style={{ fontSize: 12, color: "var(--ink-muted)", marginTop: 2 }}>
-                  输入任意模型参数规模（如 5B、27B、42B、500B），实时按当前硬件算力池计算单人独享速度与是否内存不足
+                  有模型文件时，填写所有分片的实际大小。读盘时间不含编译、缓存构建和预热。
                 </div>
               </div>
               {data?.summary && (
@@ -656,7 +618,7 @@ export const CalculatorView: React.FC<Props> = ({ hardware, edition, onRefreshDo
                     max={5000}
                     step={0.5}
                     value={customParamsStr}
-                    onChange={(e) => setCustomParamsStr(e.target.value)}
+                    onChange={(e) => { setCustomParamsStr(e.target.value); setWeight(""); }}
                     placeholder="如 27 / 5 / 500"
                     style={{ width: "100%", paddingRight: 30, fontFamily: "var(--font-mono)", fontWeight: 700 }}
                   />
@@ -677,6 +639,11 @@ export const CalculatorView: React.FC<Props> = ({ hardware, edition, onRefreshDo
                 </div>
               </div>
 
+              <label style={{display:"grid",gap:5,fontSize:11.5,fontWeight:700,color:"var(--ink-secondary)"}}>
+                实际权重 (GiB)
+                <input className="input" type="number" min={0.01} step="any" value={weight}
+                  placeholder="可选，默认按量化估算" onChange={e => setWeight(e.target.value)} />
+              </label>
               <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
                 <label style={{ fontSize: 11.5, fontWeight: 700, color: "var(--ink-secondary)" }}>模型架构</label>
                 <div className="seg-pills" style={{ width: "100%" }}>
@@ -730,6 +697,7 @@ export const CalculatorView: React.FC<Props> = ({ hardware, edition, onRefreshDo
                         style={{ height: 32, padding: "0 10px", fontSize: 12 }}
                         onClick={() => {
                           setCustomParamsStr(q.b);
+                          setWeight("");
                           setCustomIsMoe(q.moe);
                           setCustomActiveStr(q.active || "");
                         }}
@@ -770,7 +738,7 @@ export const CalculatorView: React.FC<Props> = ({ hardware, edition, onRefreshDo
 
                 <div className="grid-4">
                   <div className="kpi-tile" style={{ padding: "12px 14px" }}>
-                    <div className="kpi-label">单人独享生成速度</div>
+                    <div className="kpi-label">单路解码估计</div>
                     <div className="kpi-value" style={{ fontSize: 22, color: cm.status === "insufficient" ? "var(--danger)" : statusTone.color }}>
                       {cm.status === "insufficient" ? "内存不足" : `${cm.decode_tps} tok/s`}
                     </div>
@@ -790,25 +758,26 @@ export const CalculatorView: React.FC<Props> = ({ hardware, edition, onRefreshDo
                     </div>
                   </div>
                   <div className="kpi-tile" style={{ padding: "12px 14px" }}>
-                    <div className="kpi-label">首字 Prefill / 最大并发</div>
+                    <div className="kpi-label">输入处理 / 估算并发容量</div>
                     <div className="kpi-value" style={{ fontSize: 22 }}>
                       {cm.status === "insufficient" ? "—" : `${cm.prefill_tps} tok/s`}
                     </div>
                     <div className="kpi-sub">
                       {cm.status === "insufficient"
                         ? `需至少 ${(cm.size_gib + cm.kv_cache_gib + 1.5).toFixed(1)} GiB 显存+内存`
-                        : `最高可承接 ${cm.max_concurrency} 路并发 · 原生 ${cm.native_max_ctx_k}K`}
+                        : `容量约 ${cm.max_concurrency} 路并发 · 原生 ${cm.native_max_ctx_k}K`}
                     </div>
                   </div>
                   <div className="kpi-tile" style={{ padding: "12px 14px" }}>
-                    <div className="kpi-label">{concurrency} 路并发总吞吐 / 加载</div>
+                    <div className="kpi-label">{concurrency} 路预计总吞吐 / 读盘</div>
                     <div className="kpi-value" style={{ fontSize: 22, color: "var(--indigo-500)" }}>
-                      {cm.status === "insufficient" ? "—" : `${cm.total_concurrent_tps} tok/s`}
+                      {cm.status === "insufficient" || cm.fits_concurrency === false ? "—" : `${cm.total_concurrent_tps} tok/s`}
                     </div>
                     <div className="kpi-sub">
-                      {cm.status === "insufficient"
+                      {cm.status === "insufficient" || cm.fits_storage === false
                         ? cm.storage_note
-                        : `单人 ${cm.concurrent_per_user_tps} tok/s · 冷加载约 ${cm.load_seconds}s`}
+                        : cm.fits_concurrency === false ? "目标并发超出容量"
+                        : `单人 ${cm.concurrent_per_user_tps} tok/s · 仅读盘约 ${cm.load_seconds}s`}
                     </div>
                   </div>
                 </div>
@@ -869,6 +838,9 @@ export const CalculatorView: React.FC<Props> = ({ hardware, edition, onRefreshDo
           </div>
         </div>
 
+        <div style={{fontSize:12,color:"var(--ink-secondary)",lineHeight:1.6}}>
+          文件标记来自对应量化版本的实测大小。其余权重、解码和并发为估算值。输入处理速率不代表首字延迟。
+        </div>
         <div className="glass-table-wrap">
           <table className="glass-table">
             <thead>
@@ -876,10 +848,10 @@ export const CalculatorView: React.FC<Props> = ({ hardware, edition, onRefreshDo
                 <th>参数规模 & 代表模型</th>
                 <th>权重 / KV</th>
                 <th>状态 / 模式</th>
-                <th>三档上下文单人速度</th>
-                <th>首字 / 并发上限</th>
+                <th>预估解码速度</th>
+                <th>输入处理 / 并发容量</th>
                 <th>{concurrency}路总吞吐</th>
-                <th>加载耗时</th>
+                <th>纯读盘估算</th>
                 <th style={{ textAlign: "right" }}>一键下载</th>
               </tr>
             </thead>
@@ -909,7 +881,7 @@ export const CalculatorView: React.FC<Props> = ({ hardware, edition, onRefreshDo
                       <div style={{ fontSize: 11.5, color: "var(--ink-muted)", marginTop: 2 }}>{r.example}</div>
                     </td>
                     <td style={{ fontFamily: "var(--font-mono)", fontWeight: 700, whiteSpace: "nowrap" }}>
-                      <div>{r.size_gib} GiB</div>
+                      <div>{r.size_gib} GiB {r.weight_source === "file" && <small>文件</small>}</div>
                       <div style={{ fontSize: 10.5, fontWeight: 500, color: "var(--ink-muted)" }}>
                         KV {r.kv_cache_gib ?? "—"}G
                       </div>
@@ -947,9 +919,9 @@ export const CalculatorView: React.FC<Props> = ({ hardware, edition, onRefreshDo
                     <td style={{ fontFamily: "var(--font-mono)", fontWeight: 700, whiteSpace: "nowrap" }}>
                       {r.prefill_tps > 0 ? (
                         <div>
-                          <span>首字 {r.prefill_tps} t/s</span>
+                          <span>{r.prefill_tps} tok/s</span>
                           <div style={{ fontSize: 10.5, color: r.unlock_applied ? "var(--ok)" : "var(--ink-muted)", fontWeight: 600 }}>
-                            上限 {r.max_concurrency} 路{r.unlock_applied ? " · Unlock +38%" : ""}
+                            容量约 {r.max_concurrency} 路
                           </div>
                         </div>
                       ) : (
@@ -957,7 +929,7 @@ export const CalculatorView: React.FC<Props> = ({ hardware, edition, onRefreshDo
                       )}
                     </td>
                     <td style={{ fontFamily: "var(--font-mono)", fontWeight: 800, color: "var(--indigo-500)", whiteSpace: "nowrap" }}>
-                      {r.total_concurrent_tps > 0 ? (
+                      {r.fits_concurrency === false && r.status !== "insufficient" ? "超过容量" : r.total_concurrent_tps > 0 ? (
                         <div>
                           <div>{r.total_concurrent_tps} tok/s</div>
                           {concurrency > 1 && (
@@ -972,7 +944,7 @@ export const CalculatorView: React.FC<Props> = ({ hardware, edition, onRefreshDo
                     </td>
                     <td style={{ whiteSpace: "nowrap" }}>
                       <div style={{ fontFamily: "var(--font-mono)", fontSize: 12 }}>
-                        {r.load_seconds >= 60 ? `${(r.load_seconds / 60).toFixed(1)} 分钟` : `${r.load_seconds} 秒`}
+                        {r.fits_storage === false ? "—" : r.load_seconds >= 60 ? `${(r.load_seconds / 60).toFixed(1)} 分钟` : `${r.load_seconds} 秒`}
                       </div>
                       <div style={{ fontSize: 10.5, color: "var(--ink-muted)" }}>{r.storage_note}</div>
                     </td>
@@ -981,9 +953,9 @@ export const CalculatorView: React.FC<Props> = ({ hardware, edition, onRefreshDo
                         <button
                           type="button"
                           className="btn btn-primary btn-sm"
-                          disabled={dlBusyId === r.id}
-                          onClick={() => void handleQuickDownloadModel(r.id, r.repo_id!, r.example)}
-                          title={`一键从魔搭匹配最优量化并下载 ${r.repo_id}`}
+                          disabled={dlBusyId === r.id || r.fits_storage === false}
+                          onClick={() => void handleQuickDownloadModel(r.id, r.repo_id!, r.example, r.reference_bytes)}
+                          title={r.fits_storage === false ? "单盘可用空间不足" : r.reference_bytes ? "仅下载与测算大小一致的文件" : `一键从魔搭匹配最优量化并下载 ${r.repo_id}`}
                           style={{ whiteSpace: "nowrap" }}
                         >
                           <IconDownload size={12} />

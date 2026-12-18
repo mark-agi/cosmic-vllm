@@ -408,6 +408,9 @@ class CosmicConfig:
         project_root = Path(__file__).resolve().parent.parent
 
         ft_candidates = [
+            # Atomic activation link for Linux. Explicit overrides still win and
+            # a missing link falls through to the previous flat installation.
+            *[str(r / "turbo/current/bin/ft") for r in managed_roots if IS_LINUX],
             *[str(r / "turbo" / ("Scripts" if IS_WINDOWS else "bin") / ("ft.exe" if IS_WINDOWS else "ft")) for r in managed_roots],
             *([str(r / "turbo" / "Scripts" / "ft.cmd") for r in managed_roots] if IS_WINDOWS else []),
             "/opt/cosmicvllm/runtime/turbo/bin/ft",

@@ -523,6 +523,18 @@ class CosmicVLLMV2Tests(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
+    def test_calculator_fixed_file_download_does_not_substitute_larger_weights(self):
+        weights = {"name": "model-Q4.gguf", "size_bytes": 20, "download_url": "https://example.invalid/file"}
+        payload = {"repo_id": "fixture/model", "reference_bytes": 10}
+        with mock.patch("cosmicvllm.api.list_modelscope_files", return_value={"files": [weights]}), \
+                mock.patch.object(DownloadManager, "start", return_value={}) as start:
+            result = self.client.post("/api/hub/quick-download", json=payload)
+            self.assertEqual(result.status_code, 409)
+            start.assert_not_called()
+            payload["reference_bytes"] = 20
+            self.assertEqual(self.client.post("/api/hub/quick-download", json=payload).status_code, 200)
+            start.assert_called_once()
+
     def test_v21_calculator_physics_bare_gpu_finetune_gate_and_quick_download(self):
         # 1. V100 x2 235B MoE DDR4 vs DDR5 (>=40% speed jump)
         ddr4_res = self.client.post("/api/calculator/estimate", json={
@@ -576,7 +588,9 @@ class CosmicVLLMV2Tests(unittest.TestCase):
             "quant_level": "q4", "concurrency": 1, "context_k": 8, "linux_gpu_unlock": True, "edition": "linux",
         }).json()
         m27_u = next(m for m in ctx8_unlock["models"] if m["id"] == "m-27b")
-        self.assertGreater(m27_u["prefill_tps"], m27_8["prefill_tps"] * 1.30)
+        self.assertEqual(m27_u["prefill_tps"], m27_8["prefill_tps"])
+        self.assertFalse(ctx8_unlock["inputs"]["linux_gpu_unlock"])
+        self.assertEqual(self.client.post("/api/calculator/estimate", json={"gpu_model": "unknown"}).status_code, 422)
 
         # 4. Bare-metal lspci NVIDIA detection & check-driver & sudo prompt
         from cosmicvllm.hardware import detect_bare_nvidia_gpus
@@ -1637,7 +1651,7 @@ class CosmicVLLMV2Tests(unittest.TestCase):
         from cosmicvllm.api import _estimate_messages_prompt_tokens, _parse_semver
 
         # 1. Current version and semver comparison
-        self.assertEqual(__version__, "4.1.2")
+        self.assertEqual(__version__, "4.1.3")
         self.assertGreater(_parse_semver("4.1.1"), _parse_semver("4.1.0"))
         self.assertEqual(_parse_semver("v4.0.0"), (4, 0, 0))
 
@@ -2227,10 +2241,11 @@ class CosmicVLLMV2Tests(unittest.TestCase):
         self.assertGreaterEqual(m35_mixed["decode_tps"], 92.0)
         self.assertLessEqual(m35_mixed["decode_tps"], 122.0)
 
-        # 2. RTX 3080 20G + 128G RAM calibrated to 125B MoE Q2 (real 84.3 vs standard 5.67) and 35B MoE Q4 (real 116.0 vs standard 17.45)
+        # 2. Matched 8K, 125B Q2, 3080 20G + 128G (DDR4 4ch assumed).
+        # Compare automatic placement, not the deliberately CPU-heavy run.
         c3080_125_comp = estimate_hardware_performance(
             gpu_model="rtx_3080_20g", ram_gb=128, pcie_gen=3, ram_type="ddr4", ram_channels=4,
-            quant_level="q2", context_k=32, inference_mode="cosmic_compress",
+            quant_level="q2", context_k=8, inference_mode="cosmic_compress",
         )
         c3080_125_std = estimate_hardware_performance(
             gpu_model="rtx_3080_20g", ram_gb=128, pcie_gen=3, ram_type="ddr4", ram_channels=4,
@@ -2238,9 +2253,10 @@ class CosmicVLLMV2Tests(unittest.TestCase):
         )
         m125_comp = next(m for m in c3080_125_comp["models"] if m["id"] == "m-125b-moe")
         m125_std = next(m for m in c3080_125_std["models"] if m["id"] == "m-125b-moe")
-        self.assertGreater(m125_comp["decode_tps"], 65.0)
-        self.assertLess(m125_std["decode_tps"], 12.0)
-        self.assertGreater(m125_comp["decode_tps"] / m125_std["decode_tps"], 8.0)
+        self.assertEqual(m125_comp["weight_source"], "file")
+        self.assertAlmostEqual(m125_comp["size_gib"], 61.86, places=2)
+        self.assertAlmostEqual(m125_std["decode_tps"], 15.78, delta=3.15)
+        self.assertAlmostEqual(m125_comp["decode_tps"], 79.15, delta=15.83)
 
         # 3. API accepts extra_gpus for heterogeneous rigs
         resp = self.client.post("/api/calculator/estimate", json={

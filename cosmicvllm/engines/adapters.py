@@ -2097,9 +2097,10 @@ def resolve_launch_spec(
             # Prevent 44s GitHub update-check timeout in China / offline environments
             st_env.setdefault("STRATA_UPDATE_CHECK", "0")
             if st_path.name.lower() == "strata.py":
-                from ..runtimes import _STRATA_RELEASE
+                # A retained local controller can require an earlier engine
+                # generation. Let that controller resolve its own manifest.
                 components = st_path.parent.parent / "components"
-                if (components / "engine" / _STRATA_RELEASE / "engine-component.json").is_file():
+                if any(p.is_file() for p in (components / "engine").glob("*/engine-component.json")):
                     st_env["STRATA_COMPONENTS_DIR"] = str(components)
                 bundled_py = st_path.parent / "python" / ("python.exe" if os.name == "nt" else "python3")
                 venv_py = st_path.parent / "python" / ("Scripts" if os.name == "nt" else "bin") / ("python.exe" if os.name == "nt" else "python3")

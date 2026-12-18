@@ -143,15 +143,13 @@ export const ChatView: React.FC<Props> = ({ runtime, edition, apiKey, onOpenLoad
   const [attachError, setAttachError] = useState<string>("");
   const [dragActive, setDragActive] = useState<boolean>(false);
   const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
-  const [selectedSlotModel, setSelectedSlotModel] = useState<string>("");
+  const [selectedSlotId, setSelectedSlotId] = useState<string>("");
   const abortRef = useRef<AbortController | null>(null);
 
   const readySlots = (runtime?.slots || []).filter((s) => s.status === "ready" && s.served_model_id);
-  const activeChatModelId =
-    readySlots.find((s) => s.served_model_id === selectedSlotModel)?.served_model_id ||
-    runtime?.served_model_id ||
-    "";
-  const activeChatSlot = readySlots.find((s) => s.served_model_id === activeChatModelId);
+  const activeChatSlot = readySlots.find((s) => s.slot_id === selectedSlotId) ||
+    readySlots.find((s) => s.is_primary) || readySlots[0];
+  const activeChatModelId = activeChatSlot?.served_model_id || runtime?.served_model_id || "";
   const listEndRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const dragDepthRef = useRef<number>(0);
@@ -449,6 +447,7 @@ export const ChatView: React.FC<Props> = ({ runtime, edition, apiKey, onOpenLoad
         "Content-Type": "application/json",
         "x-cosmic-client": "workbench",
       };
+      if (activeChatSlot?.slot_id) headers["x-cosmic-slot"] = activeChatSlot.slot_id;
       if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
       const res = await fetch(`${getApiBase()}/v1/chat/completions`, {
         method: "POST",
@@ -1221,11 +1220,13 @@ export const ChatView: React.FC<Props> = ({ runtime, edition, apiKey, onOpenLoad
                       ariaLabel="切换当前对话并发模型"
                       compact
                       fullWidth
-                      value={activeChatModelId}
-                      onChange={(val) => setSelectedSlotModel(val)}
+                      value={activeChatSlot?.slot_id || ""}
+                      onChange={(val) => setSelectedSlotId(val)}
                       options={readySlots.map((s) => ({
-                        value: s.served_model_id || "",
-                        label: s.model?.name || s.served_model_id || "",
+                        value: s.slot_id,
+                        label: [s.model?.name || s.served_model_id,
+                          readySlots.some(other => other !== s && other.served_model_id === s.served_model_id)
+                            ? s.backend_name || s.slot_id : ""].filter(Boolean).join(" · "),
                         subtitle: `${s.engine_label || formatEngineLabel(s.engine_id)}${s.gpu_ids ? ` · GPU ${s.gpu_ids}` : ""}`,
                       }))}
                     />

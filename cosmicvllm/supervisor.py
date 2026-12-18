@@ -597,6 +597,43 @@ class RuntimeSupervisor:
                     out.append(s.to_dict(is_primary=(primary is not None and s.slot_id == primary.slot_id)))
             return out
 
+    def select_ready_slot(self, requested_model: str, *, slot_id: str = "", workload: str = "") -> dict[str, Any] | None:
+        """Explicit routes use only exact matches on already resident weights.
+
+        No process creation or migration, no text-length guessing and no
+        crossing into an unrelated primary model if a selected slot disappears.
+        """
+        if not slot_id and not workload:
+            return self.resolve_slot(requested_model)
+        if slot_id and workload:
+            raise ValueError("请只指定模型实例或任务类型中的一个。")
+        if workload and workload not in ("short", "long"):
+            raise ValueError("任务类型仅支持 short 或 long。")
+        name = requested_model.strip()
+        if not name:
+            raise ValueError("指定实例或任务类型时需要提供模型标识。")
+        matches = []
+        for slot in self.ready_slots():
+            model = slot.get("model") or {}
+            if not slot.get("verified_ready"):
+                continue
+            if name in (model.get("id"), model.get("name"), slot.get("served_model_id")):
+                if slot_id:
+                    if slot["slot_id"] == slot_id:
+                        return slot
+                else:
+                    matches.append(slot)
+        if not matches:
+            return None
+        ids = {(s.get("model") or {}).get("id") for s in matches}
+        if len(matches) > 1 and (len(ids) != 1 or not all(ids)):
+            raise ValueError("存在多个同名模型，请指定模型库 ID 或实例。")
+        primary = next((s for s in matches if s.get("is_primary")), matches[0])
+        backend = "Strata" if workload == "short" else "FreeToken"
+        # Never switch to a smaller context than the model the caller selected.
+        return next((s for s in matches if s.get("backend_name") == backend
+                     and (s.get("context_length") or 0) >= (primary.get("context_length") or 0)), primary)
+
     def resolve_slot(self, requested_model: str | None = None) -> dict[str, Any] | None:
         """Route an incoming /v1/* request to the matching concurrent model slot (fallback to primary ready slot)."""
         ready = self.ready_slots()
