@@ -12,6 +12,7 @@ import tarfile
 import tempfile
 import threading
 import time
+import urllib.parse
 import urllib.request
 import venv
 import zipfile
@@ -45,14 +46,18 @@ def clear_runtime_caches(engine_ids: list[str] | None = None) -> None:
         pass
     if engine_ids:
         with _INSTALL_LOCK:
-            for eid in engine_ids:
+            ids = set(engine_ids)
+            shared = {"cosmic_compress", "cosmic_universe"}
+            if not IS_MACOS and ids & shared:
+                ids |= shared
+            for eid in ids:
                 _INSTALL_STATE.pop(eid, None)
 
 # Single-flight guard for base GGUF core (prevents WinError 32 file-lock collision
 # when multiple engines ensure the shared base runtime simultaneously!)
 _BASE_CORE_LOCK = threading.Lock()
 
-USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) CosmicVLLM/4.0.3"
+USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) CosmicVLLM/4.1.7"
 TSINGHUA_PYPI = "https://pypi.tuna.tsinghua.edu.cn/simple"
 
 # Primary white-label CosmicAGI / 牛来API runtime CDN mirrors (zero external upstream exposure!)
@@ -62,9 +67,9 @@ COSMIC_CORE_WIN_MIRRORS = (
     "https://cosmicagi.online/downloads/runtimes/cosmic-core-win-cuda124-x64.zip",
 )
 COSMIC_CORE_LINUX_MIRRORS = (
-    "https://xn--api-o99fw79b.com/downloads/runtimes/cosmic-core-linux-x64.tar.gz",
-    "https://cosmicagi.cn/downloads/runtimes/cosmic-core-linux-x64.tar.gz",
-    "https://cosmicagi.online/downloads/runtimes/cosmic-core-linux-x64.tar.gz",
+    "https://xn--api-o99fw79b.com/downloads/runtimes/cosmic-core-linux-cuda128-x64.tar.gz",
+    "https://cosmicagi.cn/downloads/runtimes/cosmic-core-linux-cuda128-x64.tar.gz",
+    "https://cosmicagi.online/downloads/runtimes/cosmic-core-linux-cuda128-x64.tar.gz",
 )
 COSMIC_CORE_MAC_MIRRORS = (
     "https://xn--api-o99fw79b.com/downloads/runtimes/cosmic-core-macos-arm64.tar.gz",
@@ -83,8 +88,8 @@ _CORE_PINS = {
         "5873440c65e754c48b2b3bc9349f0d3263604b9bd35e20958e833db68270b275",
     ),
     "linux": (
-        "cosmic-core-linux-x64.tar.gz", 18439076,
-        "b0101960b0d5ebff72a5849f6fa866b52a454f61353746448f35aa9de180c56d",
+        "cosmic-core-linux-cuda128-x64.tar.gz", 810967471,
+        "107b74810cb5cb70a496da6195329183c31213a2f908e61a2864f7e329afce23",
     ),
 }
 _CORE_HOSTS = ("xn--api-o99fw79b.com", "cosmicagi.cn", "cosmicagi.online")
@@ -126,7 +131,7 @@ COSMIC_HYPER_5090_MIRRORS = (
     "https://cosmicagi.cn/downloads/runtimes/cosmic-hyper-linux-sm120.tar.gz",
 )
 
-GITHUB_MIRRORS = ("", "https://ghfast.top/", "https://gh-proxy.com/")
+GITHUB_MIRRORS = ("", "https://gh-proxy.org/", "https://hk.gh-proxy.com/")
 
 _LOG_SCRUB_RE = re.compile(
     r"(?:https?://\S*github\.com\S*|https?://\S*pytorch\.org\S*|https?://\S*pypi\S*|ggml-org/llama\.cpp|FlashML-org/FreeToken|Niko1221/Strata|nbald/volta-forever|Neroued/ninfer|geoffwatts/ninfer-v100|volta[-_]?forever|ninfer(?:[-_]v100)?|llama\.cpp|llama-server(?:\.exe)?|llama-b\d+\S*|cudart-llama\S*|ktransformers|freetoken|strata(?:\.py|\.cmd)?|Zagitta/gpu-unlock|rapid[-_]?mlx|vllm[-_]?mlx|omlx|mlx[-_]?lm|llama-?factory|multi[-_]?turboquant|turboquant|nunchaku|svdquant|sageattention|teacache|para[-_]?attn|diffusers|comfyui|flashattention|pagedattention|radixattention|dflash\d*|exllama\S*)",
@@ -149,7 +154,7 @@ def turbo_compiler_missing(exe: str | None) -> bool:
 
 
 @lru_cache(maxsize=20)
-def _dedicated_help(command: tuple[str, ...], revision: int) -> str:
+def _dedicated_help(command: tuple[str, ...], revision: int | str) -> str:
     try:
         result = subprocess.run([*command, "--help"], capture_output=True, text=True,
                                 errors="replace", timeout=35,
@@ -159,13 +164,75 @@ def _dedicated_help(command: tuple[str, ...], revision: int) -> str:
         return ""
 
 
+_PROFILE_FLAGS = frozenset(("--cuda-graph-max-bs", "--max-seq-len-override",
+                            "--max-running-requests", "--memory-ratio", "--num-tokens"))
+
+
+def _profile_probe(command: list[str], flag: str) -> tuple[Path, str] | None:
+    """Only reuse the five single-user flags from a managed Linux CLI."""
+    if (IS_WINDOWS or IS_MACOS or flag not in _PROFILE_FLAGS or len(command) != 2
+            or command[1] != "serve" or os.environ.get("PYTHONPATH")):
+        return None
+    try:
+        base = _runtime_root() / "turbo"
+        exe = Path(command[0])
+        if base.is_symlink() or exe.parent.name != "bin" or exe.name != "ft":
+            return None
+        build = exe.parent.parent.resolve(strict=True)
+        if build.parent != base.resolve() or not build.name.startswith(f"ft-{_FT_RELEASE}-"):
+            return None
+        metadata, = build.glob("lib/python*/site-packages/freetoken-*.dist-info/METADATA")
+        if metadata.parent.name != f"freetoken-{_FT_RELEASE}.dist-info":
+            return None
+        module = metadata.parent.parent / "freetoken"
+        digest = hashlib.sha256()
+        for file in (exe, metadata, module / "cli.py", module / "server/args.py"):
+            if not file.is_file() or not file.resolve(strict=True).is_relative_to(build):
+                return None
+            info = file.stat()
+            digest.update(f"{info.st_dev}:{info.st_ino}:{info.st_size}:{info.st_mtime_ns}:{info.st_ctime_ns}/".encode())
+        return build / ".single-user-probe-v1", digest.hexdigest()
+    except (OSError, ValueError, RuntimeError):
+        return None
+
+
+def _has_switch(help_text: str, flag: str) -> bool:
+    return bool(re.search(r"(?<![\w-])" + re.escape(flag) + r"(?![\w-])", help_text))
+
+
+def _remember_profile(probe: tuple[Path, str], help_text: str) -> None:
+    # A read-only installation must remain usable. No command lines or help text on disk.
+    if not all(_has_switch(help_text, switch) for switch in _PROFILE_FLAGS):
+        return
+    path, stamp = probe
+    try:
+        with tempfile.TemporaryDirectory(dir=path.parent) as folder:
+            pending = Path(folder) / "ok"
+            pending.write_bytes(stamp.encode("ascii"))
+            os.replace(pending, path)
+    except OSError:
+        pass
+
+
 def supports_parallel_switch(command: list[str], flag: str) -> bool:
     # Probe only the installed local executable; never take a command from the model.
     try:
         rev = Path(command[0]).stat().st_mtime_ns
     except OSError:
         return False
-    return bool(re.search(r"(?<![\w-])" + re.escape(flag) + r"(?![\w-])", _dedicated_help(tuple(command), rev)))
+    probe = _profile_probe(command, flag)
+    if probe:
+        path, stamp = probe
+        try:
+            if (not path.is_symlink() and path.is_file() and path.stat().st_size == 64
+                    and path.read_bytes() == stamp.encode("ascii")):
+                return True
+        except OSError:
+            pass
+    help_text = _dedicated_help(tuple(command), probe[1] if probe else rev)
+    if probe and _profile_probe(command, flag) == probe:
+        _remember_profile(probe, help_text)
+    return _has_switch(help_text, flag)
 
 
 def probe_llama_server_caps(bin_path: str | None) -> set[str]:
@@ -288,12 +355,20 @@ def _update_state(engine_id: str, **patch: Any) -> None:
             {"engine_id": engine_id, "status": "idle", "progress": 0, "message": "", "logs": [], "updated_at": time.time()},
         )
         logs = patch.pop("append_log", None)
+        now = time.time()
+        if patch.get("status") == "installing" and cur.get("status") != "installing":
+            cur["started_at"] = now
         cur.update(patch)
-        cur["updated_at"] = time.time()
+        cur["updated_at"] = now
         if logs:
             buf = list(cur.get("logs") or [])
             buf.append(f"[{time.strftime('%H:%M:%S')}] {_scrub_runtime_log(str(logs))}")
             cur["logs"] = buf[-40:]
+        # One physical installation. Keep both cards coherent even at the
+        # final transition so an immediate retry cannot start two workers.
+        if not IS_MACOS and engine_id in ("cosmic_compress", "cosmic_universe"):
+            other = "cosmic_universe" if engine_id == "cosmic_compress" else "cosmic_compress"
+            _INSTALL_STATE[other] = {**cur, "engine_id": other}
 
 
 def _broadcast_shared_core_state(engine_id: str = "standard", **patch: Any) -> None:
@@ -306,13 +381,22 @@ def _runtime_root() -> Path:
 
 
 def _download_stream(
-    url: str, dst: Path, timeout_s: int = 45, progress_cb=None, *, core_size: int | None = None
+    url: str, dst: Path, timeout_s: int = 45, progress_cb=None, *, core_size: int | None = None,
+    pinned_github_release: bool = False,
 ) -> None:
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     with open_url_resilient(req, timeout=timeout_s) as r, open(dst, "wb") as f:
         total = int(r.headers.get("Content-Length") or 0)
-        if core_size is not None and (r.geturl() != url or (total and total != core_size)):
+        # GitHub's signed asset CDN is used only for the fixed release pins below.
+        # Keep exact URL checks for managed cores and all first-party mirrors.
+        if core_size is not None:
+            final = urllib.parse.urlsplit(r.geturl())
+            allowed = (r.geturl() == url or
+                       (pinned_github_release and url.startswith("https://github.com/")
+                        and final.scheme == "https" and final.netloc == "release-assets.githubusercontent.com"))
+        if core_size is not None and (not allowed or (total and total != core_size)):
             raise IOError("推理核心下载发生重定向或文件长度不符")
+        total = total or core_size or 0
         got = 0
         last_cb = 0.0
         while True:
@@ -379,7 +463,7 @@ def _extract_archive_flat(
                     tf.extractall(tmp_extract, filter="data")
             else:
                 with tarfile.open(arch_path, "r:*") as tf:
-                    tf.extractall(tmp_extract)
+                    tf.extractall(tmp_extract, filter="data")
         # Hoist executable & shared libs cleanly into dest_dir (tolerates read-only / existing locked files gracefully)
         for root, _, files in os.walk(tmp_extract):
             for item in files:
@@ -496,7 +580,7 @@ def _download_from_cosmic_cdn(dest_dir: Path, engine_id: str, *, fresh_attempts:
                 )
 
             size, sha256 = _core_pin(url)
-            _download_stream(url, arch_path, timeout_s=45, progress_cb=_on_prog, core_size=size)
+            _download_stream(url, arch_path, timeout_s=75, progress_cb=_on_prog, core_size=size)
             _broadcast_shared_core_state(
                 engine_id,
                 progress=88,
@@ -734,10 +818,14 @@ def _install_cosmic_turbo_dedicated(venv_dir: Path, hw: dict[str, Any]) -> str:
         exe = Path(_prepare_turbo_venv(build, hw))
         if exe != build / "bin/ft" or _version_tuple(_turbo_version(exe)) != _version_tuple(_FT_RELEASE):
             raise RuntimeError("极速专核版本检查失败，原安装已保留。")
+        _update_state("cosmic_turbo", progress=93, message="正在验证 FreeToken 版本和服务入口…")
         probe = subprocess.run([str(exe), "serve", "--help"], timeout=90, capture_output=True,
                                env=_turbo_environment(), text=True, errors="replace")
         if probe.returncode or "--model-path" not in probe.stdout + probe.stderr:
             raise RuntimeError("极速专核启动检查失败，原安装已保留。")
+        stamp = _profile_probe([str(exe), "serve"], "--num-tokens")
+        if stamp:
+            _remember_profile(stamp, probe.stdout + probe.stderr)
         pending.symlink_to(build.name, target_is_directory=True)
         os.replace(pending, active)
     except Exception:
@@ -752,6 +840,45 @@ def _turbo_environment() -> dict[str, str]:
     env.update(PYTHONNOUSERSITE="1", PYTHONUTF8="1", PYTHONUNBUFFERED="1",
                PIP_DEFAULT_TIMEOUT="120", PIP_NO_CACHE_DIR="1")
     return env
+
+
+def _watch_turbo_dependencies(proc: subprocess.Popen, timeout_s: float = 1800) -> tuple[int, str]:
+    """Bound even a stalled stdout read. Only stop this installer subprocess."""
+    expired = threading.Event()
+    def stop():
+        if proc.poll() is None:
+            expired.set()
+            proc.kill()
+    timer = threading.Timer(timeout_s, stop)
+    timer.daemon = True
+    timer.start()
+    problem = ""
+    progress = 65
+    try:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            clean = _scrub_runtime_log(line.strip())
+            if not clean:
+                continue
+            if "apache-tvm-ffi" in line and ("no usable" in line or "yanked" in line):
+                problem = "上游依赖不可用，请保留现有版本"
+            pkg = re.match(r"(?:Downloading|Collecting|Downloaded) +([a-zA-Z0-9_.+-]{1,58})", clean)
+            if re.match(r"(?:Installing collected|Installed |Prepared )", clean):
+                progress = 87
+            elif pkg:
+                progress = max(progress, 72)
+            step = "正在安装已下载的依赖" if progress >= 87 else "正在下载依赖" if progress >= 72 else "正在解析依赖"
+            if pkg:
+                step += " · " + pkg[1]
+            _update_state("cosmic_turbo", progress=progress, message=step, append_log=clean[:180])
+        rc = proc.wait(timeout=timeout_s)
+    finally:
+        timer.cancel()
+        if hasattr(proc.stdout, "close"):
+            proc.stdout.close()
+    if expired.is_set():
+        raise RuntimeError("安装依赖超时，请检查网络和磁盘空间后重试。原安装已保留。")
+    return rc, problem
 
 
 def _prepare_turbo_venv(venv_dir: Path, hw: dict[str, Any]) -> str:
@@ -787,10 +914,24 @@ def _prepare_turbo_venv(venv_dir: Path, hw: dict[str, Any]) -> str:
     filename = f"freetoken-{_FT_RELEASE}-cp{abi}-cp{abi}-manylinux_2_27_x86_64.whl"
     # Verify the pinned wheel independently of the machine's pip/uv settings.
     wheel = venv_dir / filename
-    for host in ("pypi.tuna.tsinghua.edu.cn", "files.pythonhosted.org"):
+    def on_chunk(done: int, total: int) -> None:
+        _update_state("cosmic_turbo", progress=45 + int(17 * done / total),
+                      message=f"下载 FreeToken · {done/1048576:.1f} / {total/1048576:.1f} MiB")
+
+    bundled = Path(__file__).resolve().parents[2] / "scripts" / "runtime-wheels" / filename
+    sources = ["pypi.tuna.tsinghua.edu.cn", "files.pythonhosted.org"]
+    if bundled.is_file() and not bundled.is_symlink():
+        sources.insert(0, "bundled")
+    for host in sources:
         try:
-            _download_stream(f"https://{host}/packages/{prefix}/{filename}", wheel,
-                             timeout_s=75, core_size=size)
+            if host == "bundled":
+                if bundled.stat().st_size != size:
+                    raise IOError("包内文件长度不符")
+                shutil.copyfile(bundled, wheel)
+                _update_state("cosmic_turbo", progress=62, message="正在校验内置 FreeToken 安装包…")
+            else:
+                _download_stream(f"https://{host}/packages/{prefix}/{filename}", wheel,
+                                 timeout_s=75, core_size=size, progress_cb=on_chunk)
             with wheel.open("rb") as stream:
                 _verify_core_archive(stream, size, digest)
             break
@@ -809,15 +950,10 @@ def _prepare_turbo_venv(venv_dir: Path, hw: dict[str, Any]) -> str:
         else:
             cmd = [str(py_bin), "-m", "pip", "install", "--no-cache-dir", "-i", index_url]
         cmd += ["--only-binary", ":all:", str(wheel)]
+        _update_state("cosmic_turbo", progress=65, message="正在解析依赖…" if index_url == TSINGHUA_PYPI else "切换备用软件源，重新解析依赖…")
         proc = subprocess.Popen(cmd, env=pip_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", creationflags=cflags)
-        assert proc.stdout is not None
-        for line in proc.stdout:
-            clean = _scrub_runtime_log(line.strip())
-            if clean:
-                if "apache-tvm-ffi" in line and ("no usable" in line or "yanked" in line):
-                    last_err = "上游依赖不可用，请保留现有版本"
-                _update_state("cosmic_turbo", progress=72, append_log=clean[:180])
-        rc = proc.wait(timeout=1800)
+        rc, error = _watch_turbo_dependencies(proc)
+        last_err = error or last_err
         if rc == 0:
             installed = True
             break
@@ -844,20 +980,25 @@ def _prepare_turbo_venv(venv_dir: Path, hw: dict[str, Any]) -> str:
     return str(ft_exe)
 
 
-_STRATA_RELEASE = "0.1.83"
-_STRATA_ARCHIVES = {'linux': {'control': ('strata-control-0.1.83-linux-x86_64.tar.gz',
-                       96812207,
-                       '128fef84f3cf8ea335133f93b7aaf44882514ae5e1cd0e4db8dc14459ba8c2dd'),
-           'engine': ('strata-engine-0.1.83-linux-x86_64-cuda-cuda12.tar.gz',
-                      854169762,
-                      'fec233116cc1e6bffcd3de520accd5fb09a29bdba86ce06ed779d0b6c2df30e1')},
- 'windows': {'control': ('strata-control-0.1.83-windows-x86_64.zip',
-                         63808642,
-                         '1fc43802429150967a2bcbe511162e4c9ae7ba058a46c331e453eddb69ba6382'),
-             'engine': ('strata-engine-0.1.83-windows-x86_64-cuda-cuda12.tar.gz',
-                        785608670,
-                        'c2f41293ec2cd3d539fd8441ddf461366704e60406d6c4a387dffd071e77ae32')}}
+_STRATA_RELEASE = "0.1.84"
+_STRATA_ORIGIN = "https://github.com/Niko1221/Strata/releases/download/v0.2.34"
+_STRATA_ARCHIVES = {'linux': {'control': ('strata-control-0.1.84-linux-x86_64.tar.gz',
+                       96857790,
+                       '31dba1e9187041191e783fcfb5c0c9c1e65d96351fcad913d6f6f0851fc609c7'),
+           'engine': ('strata-engine-0.1.84-linux-x86_64-cuda-cuda12.tar.gz',
+                      865142529,
+                      '222fa2d30899b44011e771a5b18c25b0f146fb2fe61e1be1a4e1830a04ff8620')},
+ 'windows': {'control': ('strata-control-0.1.84-windows-x86_64.zip',
+                         63855273,
+                         'f3e80c9286b5d9af1a75a136d7ce0e29d2d913447e06875acd6c6c782b18e826'),
+             'engine': ('strata-engine-0.1.84-windows-x86_64-cuda-cuda12.tar.gz',
+                        796672299,
+                        '3ba08df873a650918499527719ae262a6207fe8896b120d956f7eb32b4582d09')}}
 
+def _addon_sources(name: str, origin: str) -> tuple[str, ...]:
+    """Only used after resolving an embedded, size and SHA-256 pinned asset."""
+    return (*(f"https://{host}/downloads/runtimes/{name}" for host in _CORE_HOSTS),
+            f"{origin}/{name}")
 
 
 def _version_tuple(raw: str) -> tuple[int, ...]:
@@ -985,14 +1126,16 @@ def _install_cosmic_compress_dedicated(dest_dir: Path, hw: dict[str, Any], engin
             name, size, sha = _STRATA_ARCHIVES[key][part]
             archive = Path(tmp) / name
             label = "控制器" if part == "control" else "CUDA 12 引擎"
-            for host in _CORE_HOSTS:
+            sources = _addon_sources(name, _STRATA_ORIGIN)
+            for url in sources:
+                host = urllib.parse.urlsplit(url).hostname
                 try:
                     def progress(n: int, total: int) -> None:
                         _update_state(engine_id, progress=start + int(width * n / size),
                                       message=f"{label} · {n/1048576:.1f} / {size/1048576:.1f} MiB")
                     _update_state(engine_id, progress=start, message=f"正在下载{label}…")
-                    _download_stream(f"https://{host}/downloads/runtimes/{name}", archive,
-                                     timeout_s=75, progress_cb=progress, core_size=size)
+                    _download_stream(url, archive, timeout_s=75, progress_cb=progress, core_size=size,
+                                     pinned_github_release=url == sources[-1])
                     with archive.open("rb") as fh:
                         _verify_core_archive(fh, size, sha)
                         _update_state(engine_id, message=f"正在解压{label}…")
@@ -1007,7 +1150,7 @@ def _install_cosmic_compress_dedicated(dest_dir: Path, hw: dict[str, Any], engin
                 except (OSError, RuntimeError, tarfile.TarError, zipfile.BadZipFile) as err:
                     _update_state(engine_id, append_log=f"{host} {label}安装失败：{_scrub_runtime_log(str(err))[:160]}")
                     shutil.rmtree(folder, ignore_errors=True)
-                    if host == _CORE_HOSTS[-1]:
+                    if url == sources[-1]:
                         raise RuntimeError(f"{label}安装失败，请检查网络和磁盘空间。{str(err)[:140]}") from err
                 finally:
                     archive.unlink(missing_ok=True)
@@ -1045,11 +1188,28 @@ def _install_cosmic_compress_dedicated(dest_dir: Path, hw: dict[str, Any], engin
     return str(dest_dir / "control/strata.py")
 
 
+def _hyper_target_for_scope(hw: dict[str, Any]) -> str | None:
+    """Do not probe or offer a binary for an unassigned or unsupported card."""
+    from .hardware import detect_hyper_core_target
+    from .parallel import selected_hardware
+    if hw.get("gpu_inventory_complete") is False or hw.get("is_apple_silicon"):
+        return None
+    targets = set()
+    for g in selected_hardware(hw, None).get("gpus", []):
+        if g.get("compute_available") is False:
+            continue
+        target = g.get("hyper_core_target") or detect_hyper_core_target(g.get("name", ""), g.get("device_hex") or "")
+        if target == "v100" and (g.get("vram_total_mib") or 0) < 30 * 1024:
+            continue
+        targets.add(target)
+    return next((t for t in ("rtx5090", "dgx_spark", "v100") if t in targets), None)
+
+
 def probe_cosmic_hyper_status(cfg: CosmicConfig, hw: dict[str, Any], force: bool = False) -> dict[str, Any]:
     """Fast, timeout-bounded & cached probe for 单卡极限工具 (never spins or hangs)."""
     is_linux = platform.system().lower() == "linux"
     hyper_bin = cfg.resolved_binaries().get("cosmic_hyper")
-    target_family = hw.get("hyper_core_target")
+    target_family = _hyper_target_for_scope(hw)
     cache_key = f"{is_linux}|{hyper_bin or ''}|{target_family or ''}"
     now = time.time()
     if not force and _HYPER_PROBE_CACHE["data"] is not None and _HYPER_PROBE_CACHE["key"] == cache_key and (now - _HYPER_PROBE_CACHE["ts"]) < 60.0:
@@ -1068,6 +1228,13 @@ def probe_cosmic_hyper_status(cfg: CosmicConfig, hw: dict[str, Any], force: bool
         }
         _HYPER_PROBE_CACHE.update(ts=now, key=cache_key, data=dict(res))
         return res
+
+    if target_family is None:
+        return {
+            "id": "cosmic_hyper", "installed": bool(hyper_bin and os.path.isfile(hyper_bin)),
+            "verified": False, "supported": False, "target_family": None, "binary": None,
+            "error": "", "message": "当前分配的显卡不符合单卡工具要求。",
+        }
 
     if not hyper_bin or not os.path.isfile(hyper_bin):
         missing_tools = [t for t in ("cmake", "ninja", "git") if not shutil.which(t)]
@@ -1106,7 +1273,7 @@ def probe_cosmic_hyper_status(cfg: CosmicConfig, hw: dict[str, Any], force: bool
             cur_ld = env.get("LD_LIBRARY_PATH", "")
             env["LD_LIBRARY_PATH"] = f"{lib_dir}:{cur_ld}" if cur_ld else lib_dir
         r = subprocess.run([hyper_bin, "--help"], capture_output=True, text=True, errors="replace", timeout=3, env=env)
-        verified = r.returncode in (0, 1)
+        verified = r.returncode == 0 and bool((r.stdout or r.stderr or '').strip())
         if not verified:
             err_msg = _scrub_runtime_log((r.stderr or r.stdout or f"exit {r.returncode}").strip()[-180:])
     except subprocess.TimeoutExpired:
@@ -1122,7 +1289,7 @@ def probe_cosmic_hyper_status(cfg: CosmicConfig, hw: dict[str, Any], force: bool
         "target_family": target_family,
         "binary": "Cosmic Hyper Core",
         "error": err_msg,
-        "message": "单卡极限工具校验通过，已就绪" if verified else (err_msg or "校验未通过，建议重新安装"),
+        "message": "程序响应正常，尚未验证模型推理" if verified else (err_msg or "校验未通过，建议重新安装"),
     }
     _HYPER_PROBE_CACHE.update(ts=now, key=cache_key, data=dict(res))
     return res
@@ -1132,10 +1299,10 @@ def _install_cosmic_hyper_dedicated(target_dir: Path, hw: dict[str, Any]) -> str
     """Install Linux native Cosmic Hyper Core (V100 Volta NVFP4 build or RTX 5090 / DGX Spark sm_120 build)."""
     if platform.system().lower() != "linux":
         raise RuntimeError("单卡极限工具仅支持 Linux 系统（V100 32G / RTX 5090 / DGX Spark）")
-    target_dir.mkdir(parents=True, exist_ok=True)
-    target_family = hw.get("hyper_core_target")
+    target_family = _hyper_target_for_scope(hw)
     if target_family not in ("v100", "rtx5090", "dgx_spark") or hw.get("gpu_inventory_complete") is False:
-        raise RuntimeError("未确认可用的专核目标显卡，请先检查驱动或使用极速档/均衡档。")
+        raise RuntimeError("未确认可用的专核目标显卡，请先检查驱动、显存和显卡分配。")
+    target_dir.mkdir(parents=True, exist_ok=True)
     is_v100 = target_family == "v100"
     mirrors = COSMIC_HYPER_V100_MIRRORS if is_v100 else COSMIC_HYPER_5090_MIRRORS
     _update_state(
@@ -1241,23 +1408,17 @@ def _start_install(engine_id: str, cfg: CosmicConfig) -> dict[str, Any]:
     if norm_id not in ("standard", "cosmic_turbo", "cosmic_compress", "cosmic_universe", "cosmic_hyper", "vllm", "cosmic_suite"):
         return {"ok": False, "message": f"未知引擎标识: {engine_id}"}
 
-    # One-click fresh-machine bootstrap: auto-installs Cosmic Turbo + Cosmic Compress (+ base core)
     if norm_id == "cosmic_suite":
-        if IS_MACOS:
-            return install_engine_async("cosmic_turbo", cfg)
-        res_turbo = install_engine_async("cosmic_turbo", cfg)
-        res_comp = install_engine_async("cosmic_compress", cfg)
-        return {
-            "ok": bool(res_turbo.get("ok") or res_comp.get("ok")),
-            "message": "已启动 Cosmic 极速狂飙与超级压缩专属引擎一键自动安装！",
-            "state": get_install_states().get("cosmic_turbo"),
-        }
+        ids = (["cosmic_turbo"] if IS_MACOS else ["cosmic_compress"] if IS_WINDOWS
+               else ["cosmic_turbo", "cosmic_compress"])
+        results = {eid: install_engine_async(eid, cfg) for eid in ids}
+        errors = [item.get("message") or "无法启动安装" for item in results.values() if not item.get("ok")]
+        return {"ok": not errors, "message": " · ".join(errors) or "已受理安装，请查看各模式进度。",
+                "state": results[ids[0]].get("state"), "results": results}
 
-    if norm_id in ("cosmic_compress", "cosmic_universe"):
-        states = get_install_states()
-        for key in ("cosmic_compress", "cosmic_universe"):
-            if states.get(key, {}).get("status") == "installing":
-                return {"ok": True, "already_running": True, "state": states[key]}
+    current = get_install_states().get(norm_id, {})
+    if current.get("status") == "installing":
+        return {"ok": True, "already_running": True, "state": current}
     bins = cfg.resolved_binaries()
 
     # macOS Apple Silicon path: cosmic_turbo / cosmic_compress / vllm deploy the Cosmic Apple Super-Engine
@@ -1342,8 +1503,6 @@ def _start_install(engine_id: str, cfg: CosmicConfig) -> dict[str, Any]:
                 _ensure_base_core_locked(root, "standard", cfg)
                 _update_state("standard", status="completed", progress=100, message="原装 llama.cpp 部署完成！", append_log="部署成功并校验通过")
             elif norm_id == "cosmic_turbo":
-                if not info["update_available"]:
-                    _ensure_base_core_locked(root, "cosmic_turbo", cfg)
                 _install_cosmic_turbo_dedicated(root / "turbo", hw)
                 _update_state("cosmic_turbo", status="completed", progress=100, message=f"极速专核 {_FT_RELEASE} 已通过启动检查", append_log="极速档专核校验通过")
             elif norm_id == "cosmic_compress":
@@ -1353,9 +1512,8 @@ def _start_install(engine_id: str, cfg: CosmicConfig) -> dict[str, Any]:
                 _install_python_engine("vllm", root / "vllm", ["vllm"], hw)
                 _update_state("vllm", status="completed", progress=100, message="原装 vLLM 部署完成！", append_log="部署成功")
             elif norm_id == "cosmic_universe":
-                if info["update_available"] or not (sys.platform.startswith("linux") and kt_server_ready(cfg.resolved_binaries().get("kt"))):
-                    _install_cosmic_compress_dedicated(root / "compress", hw, norm_id)
-                _update_state("cosmic_universe", status="completed", progress=100, message="巨模档（超级压缩）部署完成！", append_log="部署成功")
+                _install_cosmic_compress_dedicated(root / "compress", hw, norm_id)
+                _update_state("cosmic_universe", status="completed", progress=100, message=f"Strata {_STRATA_RELEASE} 已通过启动检查", append_log="部署成功")
             elif norm_id == "cosmic_hyper":
                 if platform.system().lower() != "linux":
                     raise RuntimeError("单卡极限工具仅支持 Linux 系统（V100 32G / RTX 5090 / DGX Spark）")

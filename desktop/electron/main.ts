@@ -1,3 +1,7 @@
+import { randomBytes } from "node:crypto";
+import { ownedGateway, chooseGatewayPort } from "./gateway-start";
+import { authorizeDesktopLogin } from "./login-launch";
+import { pathToFileURL } from "node:url";
 import { verifyFile, verifyMacPublisher, verifyWindowsPublisher } from "./update-trust";
 import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, shell, Tray } from "electron";
 import { ChildProcess, spawn, spawnSync } from "node:child_process";
@@ -7,6 +11,8 @@ import { delimiter, dirname, join, resolve } from "node:path";
 
 const factoryName = () => /^zh(?:-|$)/i.test(app.getLocale()) ? "奇点工厂" : "Cosmic Factory";
 const APP_VERSION = app.getVersion();
+const launchId = randomBytes(16).toString("hex");
+const desktopHeader = randomBytes(32).toString("hex");
 const IS_DEV = !app.isPackaged;
 const DEFAULT_GATEWAY_PORT = Number(process.env.COSMICVLLM_PORT || "1234");
 const START_HIDDEN = process.argv.includes("--hidden") || (process.platform === "darwin" && app.isPackaged && app.getLoginItemSettings().wasOpenedAtLogin);
@@ -26,6 +32,12 @@ if (process.platform === "win32") {
 if (process.platform === "linux") {
   app.commandLine.appendSwitch("ozone-platform-hint", "auto");
   app.commandLine.appendSwitch("enable-font-antialiasing");
+}
+// On Windows & Linux workstations, disabling Electron GPU compositing prevents
+// CUDA inference (V100/3080/4070/4090/5090 high-VRAM allocations) from crashing
+// Chromium's GPU process into a permanent black window. Set COSMICVLLM_ENABLE_GPU_UI=1 to opt out.
+if ((process.platform === "win32" || process.platform === "linux") && process.env.COSMICVLLM_ENABLE_GPU_UI !== "1") {
+  app.disableHardwareAcceleration();
 }
 
 // Single-instance guard: double-clicking the desktop shortcut focuses the open window
@@ -251,15 +263,11 @@ function createTray(): void {
 
 function registerDesktopIpc(): void {
   ipcMain.handle("cosmic:open-login", async (event, url: string) => {
-    const target = new URL(url);
-    if (event.sender !== mainWindow?.webContents ||
-        !["https://xn--api-o99fw79b.com", "https://cosmicapi.online"].includes(target.origin) ||
-        target.username || target.password || target.hash || target.pathname !== "/sign-in" ||
-        target.searchParams.get("mode") !== "login" || [...target.searchParams].length !== 2 ||
-        !/^\/desktop-auth\/complete\?state=[\w-]{43}$/.test(target.searchParams.get("redirect") || "")) {
-      throw new Error("登录地址无效");
-    }
-    await shell.openExternal(target.href);
+    const frame = event.senderFrame;
+    const trusted = () => !!frame && !!mainWindow && !mainWindow.isDestroyed() &&
+      event.sender === mainWindow.webContents && frame === mainWindow.webContents.mainFrame;
+    const target = await authorizeDesktopLogin(url, activeGatewayPort, trusted);
+    await shell.openExternal(target);
   });
 
   ipcMain.removeHandler("cosmic:get-desktop-prefs");
@@ -579,6 +587,8 @@ function closeSplashWindow(): void {
 function buildBackendEnv(isolatedBundled: boolean, pythonCmd?: string): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {
     ...process.env,
+    COSMICVLLM_DESKTOP_LAUNCH_ID: launchId,
+    COSMICVLLM_DESKTOP_HEADER: desktopHeader,
     PYTHONUNBUFFERED: "1",
     PYTHONUTF8: "1",
     PYTHONIOENCODING: "utf-8",
@@ -837,13 +847,10 @@ function bootstrapManagedVenv(): string | null {
 
 async function isBackendAlive(port: number): Promise<boolean> {
   try {
-    const controller = new AbortController();
-    const t = setTimeout(() => controller.abort(), 1500);
-    const res = await fetch(`http://127.0.0.1:${port}/api/health`, { signal: controller.signal });
-    clearTimeout(t);
-    if (!res.ok) return false;
-    const data = (await res.json().catch(() => null)) as { product?: string; ok?: boolean } | null;
-    return Boolean(data && data.ok && data.product === "CosmicVLLM");
+    const response = await fetch(`http://127.0.0.1:${port}/api/health`, {
+      signal: AbortSignal.timeout(1500), redirect: "error", cache: "no-store",
+    });
+    return response.ok && ownedGateway(await response.json(), APP_VERSION, launchId);
   } catch {
     return false;
   }
@@ -863,21 +870,6 @@ function canBindHost(port: number, host: string): Promise<boolean> {
 
 async function isTcpPortFree(port: number): Promise<boolean> {
   return canBindHost(port, "127.0.0.1");
-}
-
-async function resolveGatewayPort(preferred: number): Promise<{ port: number; alreadyRunning: boolean }> {
-  if (await isBackendAlive(preferred)) {
-    return { port: preferred, alreadyRunning: true };
-  }
-  for (let p = preferred; p < preferred + 20; p += 1) {
-    if (await isBackendAlive(p)) {
-      return { port: p, alreadyRunning: true };
-    }
-    if (await isTcpPortFree(p)) {
-      return { port: p, alreadyRunning: false };
-    }
-  }
-  return { port: preferred, alreadyRunning: false };
 }
 
 function getBackendLogPath(env: NodeJS.ProcessEnv): string {
@@ -938,12 +930,7 @@ function spawnBackendProcess(
 
 async function ensureBackend(preferredPort: number): Promise<number> {
   updateSplashStatus("正在检查本地超算网关端口...");
-  const resolved = await resolveGatewayPort(preferredPort);
-  const port = resolved.port;
-  if (resolved.alreadyRunning) {
-    updateSplashStatus("检测到运行中的超算网关，正在接入...");
-    return port;
-  }
+  const port = await chooseGatewayPort(preferredPort, isTcpPortFree);
 
   const cwd = IS_DEV ? findProjectRoot() : join(process.resourcesPath, "backend");
   const errors: string[] = [];
@@ -1121,11 +1108,40 @@ function createWindow(port: number): void {
     }
   });
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
-    if (url.startsWith("http://") || url.startsWith("https://")) void shell.openExternal(url);
+    // Wallet and plugin links may open normally. Desktop sign-in uses the
+    // dedicated, flow-bound IPC above, including the old API path.
+    try {
+      const t = new URL(url);
+      const login = (t.hostname === "cosmicagi.cn" && t.pathname.startsWith("/connect/desktop")) ||
+        (["cosmicapi.online", "xn--api-o99fw79b.com", "cosmicapi.cn"].includes(t.hostname) &&
+         (t.pathname === "/sign-in" || t.pathname.includes("/desktop-auth/")));
+      if (!login && !t.username && !t.password && ["http:", "https:"].includes(t.protocol)) {
+        void shell.openExternal(t.href);
+      }
+    } catch { /* Malformed popup. */ }
     return { action: "deny" };
   });
 
   const current = mainWindow;
+  // Only the trusted top-level app can mark an opaque file:// renderer as local.
+  // Browser JS cannot attach a Sec-* request header.
+  const uiEntry = pathToFileURL(join(__dirname, "..", "renderer", "index.html")).href;
+  const devEntry = IS_DEV ? process.env.COSMICVLLM_DEV_SERVER : undefined;
+  const gateway = `http://127.0.0.1:${port}`;
+  current.webContents.on("will-navigate", (event, url) => {
+    if (url.split(/[?#]/, 1)[0] !== uiEntry && !(devEntry && new URL(url).origin === new URL(devEntry).origin)) {
+      event.preventDefault();
+    }
+  });
+  current.webContents.session.webRequest.onBeforeSendHeaders({ urls: ["http://127.0.0.1/*"] }, (details, callback) => {
+    const headers = details.requestHeaders;
+    if (!current.isDestroyed() && details.webContentsId === current.webContents.id &&
+        details.url.startsWith(gateway + "/") && details.frame === current.webContents.mainFrame &&
+        details.frame.url.split(/[?#]/, 1)[0] === uiEntry) {
+      headers["Sec-Cosmic-Desktop"] = desktopHeader;
+    }
+    callback({ requestHeaders: headers });
+  });
   let lastRecovery = 0;
   current.webContents.on("render-process-gone", (_event, details) => {
     if (isQuitting || current.isDestroyed() || details.reason === "clean-exit") return;
@@ -1145,7 +1161,7 @@ function createWindow(port: number): void {
       else current.destroy();
     });
   });
-  const devUrl = process.env.COSMICVLLM_DEV_SERVER;
+  const devUrl = devEntry;
   if (devUrl) {
     void mainWindow.loadURL(devUrl);
   } else {
@@ -1192,6 +1208,13 @@ if (gotSingleInstanceLock) {
       createWindow(activeGatewayPort);
     } else if (mainWindow && !mainWindow.isDestroyed()) {
       showMainWindow();
+    }
+  });
+
+  app.on("child-process-gone", (_event, details) => {
+    if (isQuitting || details.type !== "GPU") return;
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.reload();
     }
   });
 

@@ -13,7 +13,7 @@ export function loadDuration(seconds: number): string {
 export function remainingLabel(r: Timing, compact = false): string {
   const left = r.load_remaining_s;
   if (left != null && Number.isFinite(left) && left > 0) {
-    const step = ["cold", "jit", "experts"].includes(r.load_eta_source || "") && left > 60 ? 10 : 1;
+    const step = ["cold", "jit", "experts", "compile"].includes(r.load_eta_source || "") && left > 60 ? 10 : 1;
     return (compact ? "约 " : "预计还需 ") + loadDuration(Math.ceil(left / step) * step);
   }
   if (r.load_eta_source === "overdue") return compact ? "超出预计时间" : "已超出预估，仍在加载";
@@ -27,6 +27,7 @@ export function timingDetail(r: Timing): string {
   const hint = source === "history" ? "依据本机加载记录"
     : source === "cold" ? "首次粗估，受硬盘与缓存影响"
     : source === "jit" ? "含首次 CUDA 编译粗估"
+    : source === "compile" ? "按本次 GPU 编译进度估算"
     : source === "experts" ? "专家缓存构建粗估"
     : source === "warmup" ? "预热阶段粗估"
     : source === "transfer" ? "依据当前读取速度"

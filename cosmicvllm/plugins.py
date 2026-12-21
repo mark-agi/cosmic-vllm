@@ -15,19 +15,24 @@ from pathlib import Path
 from typing import Any
 
 from .config import IS_WINDOWS, CosmicConfig, default_data_dir, default_runtimes_dir, has_multi_turboquant
+from .parallel import selected_hardware
+from .volta_install import install_volta
 from .drivers import driver_ready, open_module_blocked, plan_driver
 from .engines.adapters import resolve_edition
 from .hardware import (
     _CUDA_ENV_CACHE,
+    GPU_UNLOCK_SUPPORTED_IDS,
+    VOLTA_REVIVE_SUPPORTED_IDS,
     check_v100_driver_compatibility,
     detect_cuda_environment,
     detect_volta_gpu,
     get_hardware_snapshot,
     parse_driver_num,
 )
-from .runtimes import gguf_core_ready, dedicated_ready, _restore_linux_sonames, _scrub_runtime_log, clear_runtime_caches, install_engine_async, probe_cosmic_hyper_status
+from . import gpu_diagnostic_addons as diagnostics
+from .runtimes import dedicated_ready, _restore_linux_sonames, _scrub_runtime_log, clear_runtime_caches, probe_cosmic_hyper_status
 
-TODESK_LINUX_DEB_URL = "https://dl.todesk.com/linux/todesk-v4.7.2.0-amd64.deb"
+TODESK_LINUX_URL = "https://www.todesk.com/linux.html?product=remote&type=individual"
 TODESK_WINDOWS_URL = "https://dl.todesk.com/windows/ToDesk_Setup.exe"
 
 
@@ -81,6 +86,8 @@ class AddonTaskManager:
 
 ADDON_TASKS = AddonTaskManager()
 _DRIVER_LOCK = threading.Lock()
+_VOLTA_LOCK = threading.Lock()
+_GPU_DIAG_LOCK = threading.Lock()
 
 
 def _detect_todesk(edition: str) -> dict[str, Any]:
@@ -125,7 +132,7 @@ def _detect_todesk(edition: str) -> dict[str, Any]:
         "note": (
             f"ToDesk 已安装且服务运行中 ({found})，可直接远控本机桌面。"
             if (found and running)
-            else ("ToDesk 已安装。" if found else "未安装 ToDesk：一键自动下载官方 .deb 并安装，开箱即可远程操控 Ubuntu 桌面。")
+            else ("ToDesk 已安装。" if found else "下载适合本机发行版的 ToDesk 远程桌面客户端。")
         ),
     }
 
@@ -288,11 +295,47 @@ def _check_linux_glibc_version() -> tuple[str, bool]:
         lib, ver = platform.libc_ver()
         if ver:
             parts = [int(x) for x in ver.split(".")[:2] if x.isdigit()]
-            ok = (parts[0], parts[1]) >= (2, 34) if len(parts) >= 2 else False
+            ok = lib == "glibc" and len(parts) >= 2 and tuple(parts) >= (2, 34)
             return f"{lib} {ver}".strip(), ok
     except Exception:
         pass
     return "", False
+
+
+def _assigned_cards(hw: dict[str, Any]) -> list[dict]:
+    return [c for c in selected_hardware(hw, None).get("gpus", [])
+            if c.get("compute_available") is not False and not c.get("unified_memory")]
+
+
+def _is_v100(card: dict) -> bool:
+    device = str(card.get("device_hex", "")).upper()
+    expected = VOLTA_REVIVE_SUPPORTED_IDS.get(device, ("", ""))[1]
+    return "V100" in expected and bool(re.search(r"\bV100S?\b", str(card.get("name", "")), re.I))
+
+
+def _volta_plan(hw: dict, cfg: CosmicConfig | None, driver_ok: bool, glibc_ok: bool) -> tuple[str, str]:
+    cards = _assigned_cards(hw)
+    if not any(_is_v100(c) for c in cards):
+        return "", "当前没有可用的 V100。"
+    if platform.system() != "Linux" or platform.machine() != "x86_64":
+        return "", "此组件支持 Linux x86_64。"
+    if not hw.get("gpu_inventory_complete") or not driver_ok or hw.get("nvidia_kernel_flavor") != "proprietary":
+        return "", "请核对所有显卡，并使用兼容的 R580 专有驱动。"
+    if not glibc_ok:
+        return "", "需要 glibc 2.34 或更新版本。"
+    if not os.geteuid() or not os.getuid():
+        return "", "请使用普通用户安装。"
+    if cfg is None or not cfg.volta_revive_enabled or cfg.volta_vf_bin:
+        return "", "已停用组件或设置了自定义路径，保留当前配置。"
+    if os.path.lexists(default_runtimes_dir() / "volta"):
+        return "", "已有组件目录，请核对原安装。"
+    def identity(group: list[dict]) -> list:
+        fields = ("index", "gpu_uuid", "pci_bus_id", "device_hex", "name")
+        return [[c.get(k) for k in fields] for c in group]
+
+    key = json.dumps(["vf-0.1.7", hw.get("driver_version"), identity(cards),
+                      identity(hw.get("bare_gpus") or hw.get("gpus") or [])])
+    return hashlib.sha256(key.encode()).hexdigest(), "让 V100 运行部分需要 CUDA 13 的推理程序。仅安装到当前用户目录。"
 
 
 def get_volta_revive_status(
@@ -324,20 +367,27 @@ def get_volta_revive_status(
         if cand.is_file():
             vf_bin = str(cand)
     installed = bool(vf_bin and os.path.isfile(vf_bin))
-    active = bool(is_linux and has_volta and installed and driver_ok)
+    enabled = cfg is None or cfg.volta_revive_enabled
+    active = bool(is_linux and has_volta and installed and driver_ok and enabled and glibc_ok)
+    plan_id, reason = "", "当前没有可用的 V100。" if is_linux else "仅 Linux 可用。"
+    if is_linux and has_volta and not installed:
+        plan_id, reason = _volta_plan(hw, cfg, driver_ok, glibc_ok)
     needs_driver_upgrade = bool(is_linux and has_volta and not driver_ok)
-    primary_name = volta_gpus[0]["name"] if volta_gpus else (gpus[0]["name"] if gpus else "未检测到 V100 显卡")
+    primary = next((c for c in _assigned_cards(hw) if _is_v100(c)), None)
+    primary_name = (primary or (volta_gpus[0] if volta_gpus else {})).get("name") or "未检测到 V100 显卡"
 
     return {
         "id": "volta_revive",
-        "name": "Cosmic Volta 兼容组件",
+        "name": "Volta Forever",
         "platform": "Linux" if is_linux else platform.system(),
         "platform_supported": is_linux,
         "hardware_supported": has_volta,
         "required": False,
-        "can_install": False,
+        "can_install": bool(plan_id),
+        "plan_id": plan_id,
+        "recommendation": "recommended" if plan_id else "",
         "can_rollback": False,
-        "action_label": "已安装" if installed else "暂不提供安装",
+        "action_label": "已安装" if installed else "安装 Volta Forever" if plan_id else "查看要求",
         "installed": installed,
         "active": active,
         "driver_version": drv_ver or None,
@@ -352,7 +402,7 @@ def get_volta_revive_status(
             "已检测到本地 Volta 兼容组件和适用驱动。" if active else
             f"已检测到本地组件，请核对 {primary_name} 的 R580 专有驱动。" if installed and needs_driver_upgrade else
             "已检测到本地组件，当前环境不适用。" if installed else
-            "Linux Volta 可选组件，暂不提供新安装。"
+            reason
         ),
     }
 
@@ -397,8 +447,19 @@ def get_gpu_unlock_status(hw: dict[str, Any], edition: str | None = None) -> dic
     installed = is_active or pending_reboot
     can_rollback = bool(is_linux and real_os.lower() == "linux" and installed and _rollback_configured())
 
-    supported_gpus = [g for g in gpus if g.get("gpu_unlock_supported")]
+    assigned = _assigned_cards(hw)
+    supported_gpus = [g for g in assigned if g.get("gpu_unlock_supported") and
+                      str(g.get("device_hex", "")).upper() in GPU_UNLOCK_SUPPORTED_IDS]
     open_blocked = open_module_blocked(hw) or (is_linux and hw.get("nvidia_kernel_flavor") != "open")
+    # This kernel module is host-wide. Never suggest changing the boot configuration
+    # on a host with unassigned, incompatible or incompletely identified boards.
+    eligible = (is_linux and real_os == "Linux" and not installed and not open_blocked
+                and bool(supported_gpus) and len(supported_gpus) == len(gpus)
+                and hw.get("gpu_inventory_complete") and driver_ready(hw, ed))
+    tier = ""
+    if eligible:
+        tier = ("recommended" if all(GPU_UNLOCK_SUPPORTED_IDS[g["device_hex"].upper()][2] == "Stable"
+                                      for g in supported_gpus) else "experimental")
     primary = supported_gpus[0] if supported_gpus else (gpus[0] if gpus else None)
 
     return {
@@ -408,7 +469,8 @@ def get_gpu_unlock_status(hw: dict[str, Any], edition: str | None = None) -> dic
         "required": False,
         "can_install": False,
         "can_rollback": can_rollback,
-        "action_label": "本机回滚" if can_rollback else "已安装" if installed else "暂不提供安装",
+        "recommendation": tier,
+        "action_label": "本机回滚" if can_rollback else "已安装" if installed else "查看安装指南" if tier else "查看要求",
         "repo": "",
         "platform": "Linux" if is_linux else real_os,
         "platform_supported": is_linux,
@@ -426,7 +488,12 @@ def get_gpu_unlock_status(hw: dict[str, Any], edition: str | None = None) -> dic
             "本机回滚会备份启动设置，重启后禁用 GPU Unlock，保留组件文件。" if can_rollback else
             "GPU Unlock 模块已加载。" if is_active else
             "检测到本地 GPU Unlock 文件，模块未加载。" if installed else
-            "Linux 可选组件，暂不提供新安装。"
+            "可改善部分张量运算。需要修改内核和启动项，安装前请阅读风险与回滚说明。" if tier == "recommended" else
+            "实验性支持，需修改内核和启动项。建议先在测试机验证。" if tier else
+            "V100 不支持 GPU Unlock，请使用 Volta Forever。" if hw.get("has_volta_gpu") or any(_is_v100(g) for g in gpus) else
+            "RTX 50 系列暂不在项目支持清单中。" if any(re.search(r"RTX\s*50\d\d", str(g.get("name")), re.I) for g in gpus) else
+            "请先确认全部显卡和驱动状态。" if not hw.get("gpu_inventory_complete") else
+            "需要受支持的 Linux 显卡和开放内核驱动，混插时请核对全部显卡。"
         ),
     }
 
@@ -461,8 +528,13 @@ def get_doctor_report(cfg: CosmicConfig, hw: dict[str, Any], edition: str | None
     is_mac = ed == "macos" or bool(hw.get("is_apple_silicon"))
 
     if is_mac:
-        if gpus:
-            g0 = gpus[0]
+        # An edition preview can run on a CUDA host. Never relabel its cards as Apple GPUs.
+        apple_gpu = next((g for g in gpus if g.get("is_apple_silicon") or g.get("pci_device_id") == "APPLE_SILICON"), None)
+        metal = str((apple_gpu or {}).get("driver_version") or "")
+        if "metal" not in metal.lower():
+            metal = "macOS Metal"
+        if apple_gpu:
+            g0 = apple_gpu
             checks.append({
                 "id": "gpu",
                 "title": "Apple Silicon 统一内存 GPU",
@@ -475,14 +547,14 @@ def get_doctor_report(cfg: CosmicConfig, hw: dict[str, Any], edition: str | None
                 "id": "gpu",
                 "title": "macOS 图形加速设备",
                 "status": "ok",
-                "value": "macOS Metal 就绪（推荐使用 Apple Silicon M 系列芯片获得更低内存占用与更快出字）",
+                "value": "macOS Metal · 在 Apple 芯片 Mac 上检测统一内存",
                 "action": None,
             })
         checks.append({
             "id": "driver",
             "title": "macOS Metal 图形引擎（免驱）",
             "status": "ok",
-            "value": f"{drv_str or 'macOS Metal'} · 原生统一内存直连，零驱动配置",
+            "value": f"{metal} · 原生统一内存直连，零驱动配置" if apple_gpu else "macOS Metal · 无需单独安装驱动",
             "action": None,
         })
         ram_tot = ram.get("total_gib", 0)
@@ -609,7 +681,18 @@ def get_doctor_report(cfg: CosmicConfig, hw: dict[str, Any], edition: str | None
     }
 
 
-def get_addons(cfg: CosmicConfig, hw: dict[str, Any], edition: str | None = None) -> list[dict[str, Any]]:
+def _default_core_ready(bins: dict, edition: str) -> bool:
+    keys = ("cosmic_mlx",) if edition == "macos" else ("freetoken", "strata")
+    return any(dedicated_ready(bins.get(key)) for key in keys)
+
+
+def _gpu_tools(hw: dict, cuda: dict) -> list[dict]:
+    return diagnostics.catalog(hw, cuda, default_runtimes_dir(), ready=driver_ready(hw, "linux"),
+                               assigned=_assigned_cards(hw))
+
+
+def get_addons(cfg: CosmicConfig, hw: dict[str, Any], edition: str | None = None, *,
+               hardware_components: tuple[dict, dict] | None = None) -> list[dict[str, Any]]:
     """Add-on software, drivers & remote access installers available in Hardware & Plugins tab."""
     ed = resolve_edition(edition)
     bins = cfg.resolved_binaries()
@@ -618,12 +701,14 @@ def get_addons(cfg: CosmicConfig, hw: dict[str, Any], edition: str | None = None
     drv_ok = driver_ready(hw, ed)
     bare = hw.get("bare_gpus") or []
     ts = get_tailscale_status(cfg)
-    gu = get_gpu_unlock_status(hw, edition=ed)
-    vr = get_volta_revive_status(hw, cfg=cfg, edition=ed)
+    gu, vr = hardware_components or (
+        get_gpu_unlock_status(hw, edition=ed),
+        get_volta_revive_status(hw, cfg=cfg, edition=ed),
+    )
     td = _detect_todesk(ed)
 
     if ed == "macos":
-        mlx_ready = bool(bins.get("cosmic_mlx"))
+        mlx_ready = _default_core_ready(bins, ed)
         metal_ready = bool(bins.get("llamacpp"))
         tq_ready = bool(mlx_ready or metal_ready)
         return [
@@ -697,8 +782,9 @@ def get_addons(cfg: CosmicConfig, hw: dict[str, Any], edition: str | None = None
             },
         ]
 
-    core_ready = bool(bins.get("freetoken") or bins.get("strata") or bins.get("llamacpp"))
-    tq_ready = bool(tq_installed or core_ready)
+    # Optional compatibility engines may provide attention kernels without satisfying the default.
+    attention_ready = _default_core_ready(bins, ed) or bool(bins.get("llamacpp"))
+    tq_ready = bool(tq_installed or attention_ready)
     cuda_env = detect_cuda_environment(cfg=cfg, hw=hw, edition=ed)
     addons: list[dict[str, Any]] = [
         {
@@ -708,7 +794,10 @@ def get_addons(cfg: CosmicConfig, hw: dict[str, Any], edition: str | None = None
             "installed": component["installed"] if ed == "linux" else False,
             "active": component["active"] if ed == "linux" else False,
             "required": False,
-            "can_install": False,
+            "can_install": component["can_install"],
+            "recommendation": component["recommendation"],
+            "plan_id": component.get("plan_id", ""),
+            "gpu_name": component["gpu_name"],
             "can_rollback": component["can_rollback"],
             "available_on_edition": ed == "linux",
             "linux_only": True,
@@ -719,6 +808,10 @@ def get_addons(cfg: CosmicConfig, hw: dict[str, Any], edition: str | None = None
             "download_url": "",
         } for component in (vr, gu)
     ]
+    if ed == "linux":
+        for addon in _gpu_tools(hw, cuda_env):
+            addon.pop("_variant", None)
+            addons.append(addon)
     addons += [
         {
             "id": "nvidia_driver",
@@ -760,11 +853,11 @@ def get_addons(cfg: CosmicConfig, hw: dict[str, Any], edition: str | None = None
             "installed": td["installed"],
             "available_on_edition": True,
             "linux_only": False,
-            "requires_sudo": ed == "linux",
+            "requires_sudo": False,
             "summary": td["note"],
-            "action_label": "已安装（运行中）" if td.get("running") else ("已安装 · 重新校准" if td["installed"] else "一键自动下载安装 ToDesk"),
+            "action_label": "已安装" if td["installed"] else ("官方下载" if ed == "linux" else "安装 ToDesk"),
             "command": "",
-            "download_url": "https://www.todesk.com/download.html",
+            "download_url": TODESK_LINUX_URL if ed == "linux" else "https://www.todesk.com/download.html",
         },
         {
             "id": "turboquant",
@@ -784,13 +877,13 @@ def get_addons(cfg: CosmicConfig, hw: dict[str, Any], edition: str | None = None
             "id": "flash_attention",
             "name": "Cosmic 极速响应加速",
             "category": "推理加速附加包",
-            "installed": core_ready,
-            "builtin_ready": core_ready,
+            "installed": attention_ready,
+            "builtin_ready": attention_ready,
             "available_on_edition": True,
             "linux_only": False,
             "requires_sudo": False,
             "summary": "已内置于 Cosmic 推理引擎，自动降低长文本首字等待时间与显存峰值，让对话更跟手。",
-            "action_label": "已安装 · 自动就绪" if core_ready else "随 Cosmic 核心自动安装",
+            "action_label": "已安装 · 自动就绪" if attention_ready else "随 Cosmic 核心自动安装",
             "command": "",
             "download_url": "",
         },
@@ -829,6 +922,161 @@ def _rollback_source() -> str | None:
     return data.decode("utf-8")
 
 
+def _install_volta_local(cfg: CosmicConfig, plan: str) -> dict[str, Any]:
+    def recheck() -> None:
+        current = get_volta_revive_status(get_hardware_snapshot(force=True), cfg, "linux")
+        if not current.get("can_install") or current.get("plan_id") != plan:
+            raise ValueError("显卡或安装条件已变化，请刷新后确认。")
+
+    if not _VOLTA_LOCK.acquire(blocking=False):
+        return {"ok": False, "can_install": False, "message": "正在安装 Volta Forever。"}
+    try:
+        recheck()
+        task = ADDON_TASKS.create("volta_revive", "Volta Forever")
+
+        def progress(percent: int, message: str) -> None:
+            ADDON_TASKS.update(task["id"], progress=percent, message=message, append_log=message)
+
+        def worker() -> None:
+            try:
+                install_volta(default_runtimes_dir(), progress, recheck)
+                clear_runtime_caches()
+                ADDON_TASKS.update(task["id"], status="completed", progress=100,
+                                   message="Volta Forever 已安装，下次加载 V100 模型时使用。")
+            except ValueError as exc:
+                ADDON_TASKS.update(task["id"], status="failed", message=str(exc))
+            except Exception:
+                ADDON_TASKS.update(task["id"], status="failed", message="安装未完成，请刷新组件状态。")
+            finally:
+                _VOLTA_LOCK.release()
+
+        threading.Thread(target=worker, name="addon-volta-forever", daemon=True).start()
+    except Exception:
+        if "task" in locals():
+            ADDON_TASKS.update(task["id"], status="failed", message="无法启动安装任务。")
+        _VOLTA_LOCK.release()
+        return {"ok": False, "can_install": False, "message": "安装条件已变化，请刷新显卡和组件状态。"}
+    return {"ok": True, "message": "正在安装 Volta Forever。", "task": task}
+
+
+def _verify_sudo_password(pwd: str) -> bool:
+    if not pwd or not shutil.which("sudo"):
+        return False
+    try:
+        proc = subprocess.run(
+            ["sudo", "-S", "-k", "-p", "", "true"],
+            input=pwd + "\n",
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        return proc.returncode == 0
+    except Exception:
+        return False
+
+
+def _install_gpu_tool(addon_id: str, cfg: CosmicConfig, plan: str, *, sudo_password: str = "") -> dict[str, Any]:
+    pwd = sudo_password or ""
+    sudo_password = ""
+
+    def current():
+        hw = get_hardware_snapshot(force=True)
+        cuda = detect_cuda_environment(cfg=cfg, hw=hw, edition="linux")
+        addon = next(row for row in _gpu_tools(hw, cuda) if row["id"] == addon_id)
+        cards = _assigned_cards(hw)
+        identity = (hw.get("driver_version"), hw.get("cuda_version"),
+                    [(c.get("gpu_uuid"), c.get("device_hex"), c.get("name")) for c in cards])
+        return addon, cards, identity
+
+    # Pre-check whether privileged APT needs a sudo password prompt (e.g., ToDesk/RustDesk/no polkit agent).
+    try:
+        preview_addon, _, _ = current()
+    except Exception:
+        preview_addon = None
+    needs_priv_install = bool(
+        preview_addon
+        and preview_addon.get("can_install")
+        and preview_addon.get("plan_id") == plan
+        and preview_addon.get("requires_sudo")
+    )
+    if needs_priv_install and not _can_sudo_nopasswd():
+        if pwd:
+            if not _verify_sudo_password(pwd):
+                pwd = ""
+                return {
+                    "ok": False,
+                    "needs_sudo_password": True,
+                    "addon_id": addon_id,
+                    "message": "管理员 sudo 密码不正确，请重新输入。",
+                }
+        elif not diagnostics._has_polkit_agent():
+            title = diagnostics.NAMES[addon_id]
+            return {
+                "ok": False,
+                "needs_sudo_password": True,
+                "addon_id": addon_id,
+                "message": f"安装 {title} 需要本机管理员授权，请输入 sudo 密码。",
+            }
+
+    if not _GPU_DIAG_LOCK.acquire(blocking=False):
+        pwd = ""
+        return {"ok": False, "message": "另一项显卡工具正在安装或检查。"}
+    try:
+        title = diagnostics.NAMES[addon_id]
+        task = ADDON_TASKS.create(addon_id, title)
+
+        def progress(percent: int, message: str) -> None:
+            ADDON_TASKS.update(task["id"], progress=percent, message=message, append_log=message)
+
+        def worker() -> None:
+            nonlocal pwd
+            changed = "显卡或安装条件已变化，请刷新后确认。"
+            installed_now = False
+            try:
+                addon, cards, original = current()
+
+                def recheck(*, after_setup: bool = False) -> None:
+                    item, _, identity = current()
+                    # Installing missing compilers changes only the toolchain part of the plan.
+                    if (identity != original or not item["can_install"]
+                            or (item["requires_sudo"] if after_setup else item["plan_id"] != plan)):
+                        raise diagnostics.InstallError(changed)
+
+                if addon["can_install"] and addon["plan_id"] == plan:
+                    variant = addon["_variant"]
+                    if addon_id == "gpu_burn":
+                        diagnostics.install_burn(default_runtimes_dir(), variant, recheck, progress, sudo_password=pwd)
+                    else:
+                        diagnostics.install_dcgm(variant, recheck, progress, sudo_password=pwd)
+                    addon, cards, identity = current()
+                    if identity != original or not addon.get("check_plan_id"):
+                        raise diagnostics.InstallError("安装后未能确认组件或显卡状态，请刷新并重新检查。")
+                    installed_now = True
+                elif not plan or addon.get("check_plan_id") != plan:
+                    raise diagnostics.InstallError(changed)
+                progress(98 if installed_now else 50, f"检查 {title} 可用性，不运行压测")
+                diagnostics.check_available(addon_id, default_runtimes_dir(), addon["check_plan_id"], cards)
+                ADDON_TASKS.update(task["id"], status="completed", progress=100,
+                                   message=f"{title} {'已安装，' if installed_now else ''}可用性检查通过。未启动测试。")
+            except diagnostics.InstallError as exc:
+                message = (f"{title} 已安装，检查未通过。" if installed_now else "") + str(exc)
+                ADDON_TASKS.update(task["id"], status="failed", message=message, append_log=message)
+            except Exception:
+                ADDON_TASKS.update(task["id"], status="failed", message=f"{title} 操作未完成，请刷新后检查运行环境。")
+            finally:
+                pwd = ""
+                _GPU_DIAG_LOCK.release()
+
+        threading.Thread(target=worker, name="addon-" + addon_id, daemon=True).start()
+    except Exception:
+        pwd = ""
+        _GPU_DIAG_LOCK.release()
+        if "task" in locals():
+            ADDON_TASKS.update(task["id"], status="failed", message="无法启动安装任务。")
+        return {"ok": False, "message": "无法启动安装任务。"}
+    return {"ok": True, "message": task["message"], "task": task}
+
+
 def install_addon(
     addon_id: str,
     cfg: CosmicConfig,
@@ -845,8 +1093,17 @@ def install_addon(
     def _needs_auth() -> bool:
         return real_os == "linux" and not _can_sudo_nopasswd() and not pwd and not _can_pkexec_local(is_remote)
 
-    if addon_id in {"volta_revive", "gpu_unlock"}:
-        return {"ok": False, "can_install": False, "message": "此可选组件暂不提供新安装，已安装的组件仍可识别。"}
+    if addon_id in diagnostics.NAMES:
+        if is_remote or ed != "linux" or real_os != "linux" or not driver_plan:
+            pwd = ""
+            return {"ok": False, "message": "请在 Linux 本机确认安装。"}
+        return _install_gpu_tool(addon_id, cfg, driver_plan, sudo_password=pwd)
+    if addon_id == "volta_revive":
+        if is_remote or ed != "linux" or real_os != "linux" or not driver_plan or pwd:
+            return {"ok": False, "can_install": False, "message": "请在 Linux 本机确认安装，无需管理员密码。"}
+        return _install_volta_local(cfg, driver_plan)
+    if addon_id == "gpu_unlock":
+        return {"ok": False, "can_install": False, "message": "内核组件需手动核对安装说明。"}
 
     if addon_id == "gpu_unlock_rollback":
         if is_remote or ed != "linux" or real_os != "linux":
@@ -940,44 +1197,11 @@ def install_addon(
             "message": "已为你打开 NVIDIA Windows 官方驱动检测下载页面，安装包完成后刷新遥测即可。",
         }
 
+    if addon_id in ("todesk", "todesk_addon") and ed == "linux":
+        # Direct .deb URLs can return a 200 HTML challenge. Never feed this to apt.
+        return {"ok": True, "open_url": TODESK_LINUX_URL, "message": "请在 ToDesk 官方页选择 Linux 安装包。"}
+
     if addon_id == "todesk_addon":
-        if ed == "linux" and real_os == "linux":
-            if _needs_auth():
-                return {
-                    "ok": False,
-                    "needs_sudo_password": True,
-                    "addon_id": addon_id,
-                    "message": "需要本机管理员密码来一键安装官方 ToDesk 远程客户端。",
-                }
-            task = ADDON_TASKS.create("todesk_addon", "ToDesk 远程客户端一键安装")
-
-            def _td_linux() -> None:
-                nonlocal pwd
-                local_pwd = pwd
-                pwd = ""
-                try:
-                    tmp_dir = default_data_dir() / "tmp"
-                    tmp_dir.mkdir(parents=True, exist_ok=True)
-                    deb_path = tmp_dir / "todesk-amd64.deb"
-                    ADDON_TASKS.update(task["id"], progress=25, message="正在下载 ToDesk 官方 Linux 安装包...", append_log=f"下载 {TODESK_LINUX_DEB_URL}")
-                    req = urllib.request.Request(TODESK_LINUX_DEB_URL, headers={"User-Agent": "CosmicVLLM/3.1.0"})
-                    with urllib.request.urlopen(req, timeout=180) as r, open(deb_path, "wb") as f:
-                        shutil.copyfileobj(r, f)
-                    ADDON_TASKS.update(task["id"], progress=65, message="正在自动安装 ToDesk .deb 与后台服务...", append_log="apt-get install -y todesk-amd64.deb")
-                    rc = _run_privileged_stream(["apt-get", "install", "-y", str(deb_path)], task["id"], sudo_password=local_pwd, is_remote=is_remote, timeout_s=300)
-                    local_pwd = ""
-                    deb_path.unlink(missing_ok=True)
-                    if rc == 0:
-                        _run_privileged_stream(["systemctl", "enable", "--now", "todeskd.service"], task["id"], is_remote=is_remote, timeout_s=30)
-                        ADDON_TASKS.update(task["id"], status="completed", progress=100, message="ToDesk 安装并启动成功，现在可以直接用 ToDesk 远控这台 Ubuntu 机器！")
-                    else:
-                        ADDON_TASKS.update(task["id"], status="failed", progress=0, message=f"ToDesk 安装失败 (code {rc})")
-                except Exception as e:
-                    ADDON_TASKS.update(task["id"], status="failed", progress=0, message=str(e), append_log=f"异常: {e}")
-
-            threading.Thread(target=_td_linux, name="addon-todesk", daemon=True).start()
-            return {"ok": True, "task": task, "message": task["message"]}
-
         # Windows ToDesk installer
         if ed == "windows" and real_os == "windows":
             task = ADDON_TASKS.create("todesk_addon", "ToDesk Windows 客户端安装")
@@ -1144,24 +1368,13 @@ def execute_env_action(
                 ),
             }
         if act == "install":
-            # Deploy Cosmic bundled CUDA runtime via standard runtime OR open official Toolkit download
-            bins = cfg.resolved_binaries()
-            if not bins.get("llamacpp"):
-                res = install_engine_async("standard", cfg)
-                _CUDA_ENV_CACHE.update(ts=0.0, key="", data=None)
-                return {
-                    "ok": bool(res.get("ok")),
-                    "target": tgt,
-                    "action": act,
-                    "message": "已开始自动部署内置 CUDA 推理运行库（无需手动配置环境变量）。",
-                    "open_url": "https://developer.nvidia.com/cuda-downloads",
-                }
+            # A toolkit request must never silently install a model server.
             return {
                 "ok": True,
                 "target": tgt,
                 "action": act,
                 "open_url": "https://developer.nvidia.com/cuda-downloads",
-                "message": "内置 CUDA 推理运行库已就绪；如需完整 nvcc 编译器，已为你打开官方 CUDA Toolkit 下载页。",
+                "message": "请在 NVIDIA 官网选择对应系统的 CUDA Toolkit，安装后点击「检测/修复」。",
             }
         if act == "uninstall":
             removed = False
@@ -1281,9 +1494,9 @@ def get_companion_tools(cfg: CosmicConfig, edition: str | None = None) -> list[d
             "installed": bool(td.get("installed")),
             "binary": td.get("binary"),
             "summary": str(td.get("note") or "远程桌面控制工具，方便随时维护算力机。"),
-            "action_label": "已安装" if td.get("installed") else "一键安装",
-            "download_url": TODESK_WINDOWS_URL if ed == "windows" else (TODESK_LINUX_DEB_URL if ed == "linux" else "https://www.todesk.com/download.html"),
-            "can_auto_install": ed in ("windows", "linux"),
+            "action_label": "已安装" if td.get("installed") else "官方下载",
+            "download_url": TODESK_LINUX_URL if ed == "linux" else "https://www.todesk.com/download.html",
+            "can_auto_install": False,
         },
         {
             "id": "tailscale",
@@ -1304,7 +1517,8 @@ def install_companion_tool(tool_id: str, cfg: CosmicConfig, edition: str | None 
     ed = resolve_edition(edition)
     tid = (tool_id or "").strip().lower()
     if tid == "todesk":
-        return install_addon("todesk", cfg, edition=ed, sudo_password=sudo_password, is_remote=is_remote)
+        return {"ok": True, "tool_id": tid, "message": "请在 ToDesk 官方页选择安装包。",
+                "open_url": TODESK_LINUX_URL if ed == "linux" else "https://www.todesk.com/download.html"}
 
     tools = {t["id"]: t for t in get_companion_tools(cfg, ed)}
     item = tools.get(tid)
@@ -1364,13 +1578,13 @@ def get_all_plugins(cfg: CosmicConfig, hw: dict[str, Any], edition: str | None =
     ed = resolve_edition(edition)
     bins = cfg.resolved_binaries()
     vllm_py = bins.get("vllm_python")
-    core_ready = gguf_core_ready(bins.get("llamacpp")) or any(dedicated_ready(bins.get(key)) for key in ("cosmic_mlx", "freetoken", "strata", "kt"))
+    core_ready = _default_core_ready(bins, ed)
     tq_installed = bool(has_multi_turboquant(vllm_py) or core_ready)
     doctor = get_doctor_report(cfg, hw, edition=ed)
     gu = get_gpu_unlock_status(hw, edition=ed)
     vr = get_volta_revive_status(hw, cfg=cfg, edition=ed)
     td = _detect_todesk(ed)
-    addons = get_addons(cfg, hw, edition=ed)
+    addons = get_addons(cfg, hw, edition=ed, hardware_components=(gu, vr))
     cuda_env = detect_cuda_environment(cfg=cfg, hw=hw, edition=ed)
     v100_compat = check_v100_driver_compatibility(hw, edition=ed)
     hyper_probe = probe_cosmic_hyper_status(cfg, hw, force=False)
@@ -1413,9 +1627,9 @@ def get_all_plugins(cfg: CosmicConfig, hw: dict[str, Any], edition: str | None =
     else:
         if not core_ready:
             pending_items.append({
-                "id": "cosmic_core",
-                "name": "基础推理核心",
-                "reason": "一键部署推理引擎即可加载本地模型",
+                "id": "cosmic_turbo",
+                "name": "极速模式",
+                "reason": "优先安装极速模式，也可选择中档或极致模式。",
             })
         has_nvidia_hw = bool(hw.get("bare_gpus") or hw.get("gpus"))
         # Only flag driver missing when NVIDIA GPU exists AND driver is genuinely NOT installed or card unavailable

@@ -54,7 +54,17 @@ def _make_mock_app(tmp_path: Path):
 # ─────────────────────────────────────────────────────────────────────────────
 # Requirement 1: Explicit Multi-GPU Selection & Mixed Heterogeneous GPU Testing
 # ─────────────────────────────────────────────────────────────────────────────
-def test_req1_mixed_heterogeneous_v100_plus_3080_and_dual_b100_split():
+def test_req1_mixed_heterogeneous_v100_plus_3080_and_dual_b100_split(monkeypatch):
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1")
+    from cosmicvllm import parallel
+    from types import SimpleNamespace
+    def smi(argv, **kw):
+        assert argv[:3] == ["test-smi", "-i", "0,1"]
+        return SimpleNamespace(returncode=0, stdout="1, GPU-22222222-aaaa-bbbb-cccc-111111111111, 9728\n"
+                              "0, GPU-11111111-aaaa-bbbb-cccc-000000000000, 31744\n")
+    monkeypatch.setattr("cosmicvllm.hardware._resolve_nvidia_smi", lambda: "test-smi")
+    monkeypatch.setattr(parallel, "subprocess", SimpleNamespace(run=smi, CREATE_NO_WINDOW=0))
+
     from cosmicvllm.parallel import compute_heterogeneous_split, is_heterogeneous_gpus, test_multi_gpu_configuration
 
     v100 = {
@@ -143,9 +153,9 @@ def test_req2_three_tiers_two_baselines_and_fast_hyper_probe(tmp_path: Path):
         plugins_g = [e for e in data["engines"] if e.get("group") == "hardware_plugin"]
 
         assert [e["id"] for e in tiers] == ["cosmic_turbo", "cosmic_compress", "cosmic_universe"]
-        assert tiers[0]["name"] == "超极速模式"
-        assert tiers[1]["name"] == "适中模式"
-        assert tiers[2]["name"] == "超级压缩模式"
+        assert tiers[0]["name"] == "极速模式"
+        assert tiers[1]["name"] == "中档模式"
+        assert tiers[2]["name"] == "极致模式"
         assert [e["id"] for e in baselines] == ["standard", "vllm"]
         assert baselines[0]["name"] == "llama.cpp 官方推理"
         assert baselines[1]["name"] == "vLLM 官方推理"
@@ -615,24 +625,26 @@ def test_req7_telemetry_processes_clear_vram_and_uninstall_runtime(tmp_path: Pat
         assert r_procs.status_code == 200
         pdata = r_procs.json()
         by_pid = {p["pid"]: p for p in pdata["processes"]}
-        assert by_pid[42420]["killable"] is True
+        assert by_pid[42420]["killable"] is False
+        assert by_pid[42420]["cmdline"] == ""
         assert by_pid[42420]["category"] == "vllm"
         assert by_pid[42421]["protected"] is True
         assert by_pid[42421]["killable"] is False
         assert by_pid[my_pid]["protected"] is True
 
-        # Safe clear-vram kills ONLY killable 42420, skips protected Xorg & self, returns freed VRAM
-        killed: list[int] = []
-        with mock.patch.object(system_ops, "_kill_pid", side_effect=lambda pid: (killed.append(pid) or True)):
-            r_clr = client.post("/api/system/clear-vram", json={})
-            assert r_clr.status_code == 200
-            cdata = r_clr.json()
-            assert cdata["ok"] is True
-            assert killed == [42420]
-            assert my_pid not in killed and 42421 not in killed
-            assert cdata["freed_vram_mib"] >= 14336.0
+        # Even a real vLLM command line does not prove that we started it.
+        r_clr = client.post("/api/system/clear-vram", json={})
+        assert r_clr.status_code == 200
+        cdata = r_clr.json()
+        assert cdata["ok"] is True
+        assert cdata["killed_pids"] == []
+        assert {my_pid, 42420, 42421} <= set(cdata["skipped_pids"])
+        assert cdata["freed_vram_mib"] == 0
+        for data in ({"pids": []}, {"pids": [42420]}, {"pids": [42420], "slot_id": "not-ours"}):
+            assert client.post("/api/system/clear-vram", json=data).status_code == 400
+        assert client.post("/api/system/uninstall-runtime", json={}).status_code == 422
 
-    # 3. /api/system/uninstall-runtime stops background vLLM + deletes managed runtime directory from disk
+    # 3. Remove only a managed vLLM directory
     fake_rt_root = tmp_path / "runtimes"
     vllm_venv = fake_rt_root / "vllm-venv"
     (vllm_venv / "bin").mkdir(parents=True)

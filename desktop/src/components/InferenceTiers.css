@@ -1,0 +1,90 @@
+.tier-install {
+  container-type: inline-size;
+  display: grid;
+  gap: 10px;
+}
+.tier-install .section-heading { flex-wrap: wrap; gap: 4px 12px; }
+.tier-install .tier-note, .tier-text, .tier-unavailable, .tier-progress-action {
+  font-size: 12px;
+  color: var(--ink-secondary);
+}
+.tier-install .tier-deck {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  padding: 18px 0;
+}
+.tier-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 0 clamp(14px, 2.1cqi, 24px);
+}
+.tier-panel + .tier-panel { border-left: 1px solid var(--line); }
+.tier-title, .tier-done, .tier-progress-action {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.tier-title > svg { color: var(--accent); }
+.tier-title h3 { margin: 0; font-size: 15px; font-weight: 650; }
+.tier-rec {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--accent);
+}
+.tier-panel p, .tier-warning {
+  margin: 0;
+  overflow-wrap: anywhere;
+  line-height: 1.5;
+  font-size: 12px;
+}
+.tier-stage { display: grid; gap: 6px; }
+.tier-stage .progress-track { height: 5px; }
+.tier-stage p + p:not(.tier-warning) { color: var(--ink-secondary); }
+.tier-progress-action {
+  border: 0;
+  width: 100%;
+  background: var(--surface-subtle);
+  font: inherit;
+  font-size: 12px;
+  padding: 7px 10px;
+  border-radius: 10px;
+  cursor: pointer;
+  font-variant-numeric: tabular-nums;
+  flex-wrap: wrap;
+}
+.tier-progress-action:hover { background: var(--surface-pill); }
+.tier-progress-action strong { color: var(--ink); }
+.tier-progress-action span:last-child { margin-left: auto; color: var(--accent); }
+.tier-bottom { margin-top: auto; padding-top: 3px; }
+.tier-bottom > .btn { width: 100%; }
+.tier-done, .tier-unavailable {
+  display: flex;
+  align-items: center;
+  min-height: 30px;
+  font-size: 12px;
+  font-weight: 550;
+}
+.tier-done { color: var(--ok); }
+.tier-error { color: var(--danger); }
+.tier-warning { color: var(--warn); }
+.tier-install button:focus-visible, .tier-baselines summary:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+}
+.tier-baselines > summary {
+  color: var(--ink-secondary);
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 600;
+  padding: 8px 0;
+}
+.tier-baselines[open] > summary { margin-bottom: 6px; }
+@container (max-width: 620px) {
+  .tier-install .tier-deck { grid-template-columns: 1fr; padding: 0 16px; }
+  .tier-panel { padding: 14px 0; gap: 6px; }
+  .tier-panel + .tier-panel { border-left: 0; border-top: 1px solid var(--line); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .tier-stage .progress-fill { transition: none; }
+}

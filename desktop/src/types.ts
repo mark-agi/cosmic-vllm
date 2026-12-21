@@ -35,6 +35,9 @@ export interface GpuInfo extends GpuIdentity {
   vram_free_mib: number;
   utilization_pct: number;
   temperature_c: number;
+  sm_clock_mhz?: number | null;
+  thermal_slowdown?: boolean | null;
+  sw_power_cap?: boolean | null;
   power_draw_w: number;
   power_limit_w: number;
   pcie_gen: number;
@@ -71,6 +74,7 @@ export interface HardwareSnapshot {
   gpu_count?: number;
   compute_gpu_count?: number;
   gpus: GpuInfo[];
+  launch_gpu_indices?: number[];
   unavailable_gpus?: (GpuIdentity & { index: number; reason?: string })[];
   bare_gpus?: (GpuIdentity & { index: number; gpu_unlock_supported?: boolean })[];
   total_vram_gib: number;
@@ -191,6 +195,8 @@ export interface BenchmarkResult {
   engine_id: string;
   engine_label: string;
   context_length: number;
+  tps_source: "engine" | "end_to_end";
+  gpu_indices: number[];
   tps: number;
   ttft_ms: number;
   completion_tokens: number;
@@ -256,6 +262,7 @@ export interface EngineInstallState {
   message: string;
   logs: string[];
   updated_at?: number;
+  started_at?: number;
 }
 
 export interface EngineInfo {
@@ -328,11 +335,30 @@ export interface RuntimeSlot {
   load_elapsed_s?: number | null;
   load_remaining_s?: number | null;
   load_timeout_remaining_s?: number | null;
-  load_eta_source?: "history" | "cold" | "transfer" | "jit" | "experts" | "warmup" | "overdue" | "unknown" | "beyond_timeout";
+  load_eta_source?: "history" | "cold" | "transfer" | "jit" | "experts" | "compile" | "warmup" | "overdue" | "unknown" | "beyond_timeout";
   backend_name?: string | null;
   started_at: number | null;
   ready_at: number | null;
   load_seconds: number | null;
+}
+
+export interface QuickChoice {
+  choice_id: string;
+  mode: PerformanceModeId;
+  label: string;
+  note: string;
+  model_id: string;
+  name: string;
+  size_gib: number;
+  params: string;
+  context_length: number;
+  device: string;
+  placement: string;
+  gpu_ids: string;
+  single_user: boolean;
+  cpu: boolean;
+  compatibility?: boolean;
+  runtime_label?: string;
 }
 
 export interface RuntimeStatus {
@@ -360,7 +386,7 @@ export interface RuntimeStatus {
   load_elapsed_s?: number | null;
   load_remaining_s?: number | null;
   load_timeout_remaining_s?: number | null;
-  load_eta_source?: "history" | "cold" | "transfer" | "jit" | "experts" | "warmup" | "overdue" | "unknown" | "beyond_timeout";
+  load_eta_source?: "history" | "cold" | "transfer" | "jit" | "experts" | "compile" | "warmup" | "overdue" | "unknown" | "beyond_timeout";
   backend_name?: string | null;
   started_at: number | null;
   ready_at: number | null;
@@ -430,6 +456,7 @@ export interface FeaturedModel {
 }
 
 export interface DownloadTask {
+  blocked_reason?: string;
   id: string;
   source: string;
   repo_id: string;
@@ -446,6 +473,14 @@ export interface DownloadTask {
 }
 
 export interface AddonItem {
+  check_plan_id?: string;
+  diagnostic_ready?: boolean;
+  setup_url?: string;
+  setup_hint?: string;
+  recommendation?: "recommended" | "experimental" | "";
+  plan_id?: string;
+  gpu_name?: string;
+
   id: string;
   name: string;
   category: string;
@@ -672,6 +707,7 @@ export interface GpuProcessItem {
   gpu_uuids: string[];
   protected: boolean;
   killable: boolean;
+  slot_id?: string | null;
 }
 
 export interface InstalledRuntimeItem {
@@ -725,6 +761,7 @@ export interface MultiGpuTestResult {
   cuda_visible_devices: string;
   tensor_split: string;
   tensor_split_ratios?: number[];
+  tensor_split_percent?: number[];
   max_memory: Record<string, string>;
   recommended_strategy: string;
   checks: { name: string; ok: boolean; detail: string }[];
@@ -773,6 +810,7 @@ export interface CompanionToolItem {
 }
 
 export interface PluginsPayload {
+  tasks?: AddonTask[];
   edition?: AppEdition;
   doctor: {
     overall: string;
@@ -801,6 +839,7 @@ export interface PluginsPayload {
     platform: string;
     platform_supported: boolean;
     hardware_supported: boolean;
+    installed_pending_reboot?: boolean;
     active: boolean;
     gpu_name: string;
     pci_device_id: string | null;
@@ -856,22 +895,15 @@ export interface TunnelStatus {
   requests_proxied: number;
 }
 
-export interface CloudChannel {
-  device_id: string;
-  machine_name: string;
-  site: string;
-  account_id: string;
-  username: string;
-  channel_name: string;
-  dashboard_url: string;
-  base_url: string;
-  api_key: string;
-  models: string[];
-  active_model: string;
-  tunnel_id: string;
-  gpu_summary: string;
-  updated_at: string;
+export interface OwnerChannelStatus {
+  disconnecting?: boolean;
+  disconnect_unconfirmed?: boolean;
+  enabled: boolean;
+  ready: boolean;
   online: boolean;
+  label: string;
+  url: string;
+  reason: string;
 }
 
 export interface BoundAccountPublic {
@@ -886,6 +918,7 @@ export interface CosmicAccountStatus {
   logged_in: boolean;
   is_remote?: boolean;
   remote_unlocked?: boolean;
+  dashboard_auth?: "pin" | "password";
   dashboard_pin?: string;
   device_id: string;
   account: {
@@ -901,16 +934,15 @@ export interface CosmicAccountStatus {
     email?: string;
     token_verified?: boolean;
     channel_bound?: boolean;
-    channel?: CloudChannel;
     channel_synced_at?: number;
   };
-  channels: CloudChannel[];
 }
 
 export interface GateInfo {
   logged_in: boolean;
   is_remote?: boolean;
   remote_unlocked?: boolean;
+  dashboard_auth?: "pin" | "password";
   bound_account?: BoundAccountPublic | null;
   version: string;
   edition: AppEdition;
@@ -1007,7 +1039,7 @@ export interface CosmicProfilePayload {
   } | null;
   sync_note: string;
   channel_bound: boolean;
-  channel?: CloudChannel | null;
+  channel_label?: string;
   tunnel_connected: boolean;
   tunnel_dashboard_url: string;
   device_id: string;
@@ -1221,6 +1253,8 @@ export interface ChatMessage {
   tokens?: number;
   tps?: number;
   ttftMs?: number;
+  failure?: string;
+  metricsSource?: "engine";
   engine?: string;
   ts: number;
 }
@@ -1237,6 +1271,14 @@ export interface AppUpdateCheckResult {
   current_version: string;
   latest_version: string;
   has_update: boolean;
+  manual_update?: {
+    version: string;
+    url: string;
+    filename: string;
+    sha256: string;
+    publisher_signature: string;
+    notarized: boolean;
+  } | null;
   edition: AppEdition;
   release_notes: string;
   published_at: string;
@@ -1260,6 +1302,7 @@ export interface AppUpdateStatus {
   file_path: string;
   filename: string;
   sha256_verified: boolean;
+  sha256?: string;
   error: string;
 }
 

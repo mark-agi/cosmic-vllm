@@ -103,12 +103,16 @@ class CosmicVLLMV2Tests(unittest.TestCase):
         self.assertEqual(r_block.status_code, 401)
         self.assertEqual(r_block.json()["detail"], "REMOTE_UNLOCK_REQUIRED")
 
-        # Gate-info exposes locked bound account identity safely
+        # Remote gate does not disclose the user or local machine before unlock
         gi = self.client.get("/api/account/gate-info", headers=hdrs).json()
         self.assertTrue(gi["is_remote"])
         self.assertTrue(gi["logged_in"])
         self.assertFalse(gi["remote_unlocked"])
-        self.assertEqual(gi["bound_account"]["username"], "test-user")
+        self.assertIsNone(gi["bound_account"])
+        self.assertNotIn("test-user", str(gi))
+        self.assertEqual(gi["gpu_count"], 0)
+        self.assertEqual(gi["hostname"], "CosmicVLLM")
+        self.assertEqual(self.client.get("/api/account/status", headers=hdrs).json()["account"], {})
 
         # Remote browser CANNOT hijack/replace host account via login-password
         hijack = self.client.post(
@@ -134,13 +138,13 @@ class CosmicVLLMV2Tests(unittest.TestCase):
         self.assertTrue(bool(cookie_val))
 
         # Subsequent remote request with cookie succeeds!
-        r_ok = self.client.get("/api/engines", headers=hdrs, cookies={"cvllm_remote_session": cookie_val})
+        r_ok = self.client.get("/api/engines", headers={**hdrs, "cookie": f"cvllm_remote_session={cookie_val}"})
         self.assertEqual(r_ok.status_code, 200)
 
         # Updating PIN on host immediately invalidates old remote cookie
         upd = self.client.post("/api/account/dashboard-pin", json={"pin": "246810"})
         self.assertEqual(upd.status_code, 200)
-        r_revoked = self.client.get("/api/engines", headers=hdrs, cookies={"cvllm_remote_session": cookie_val})
+        r_revoked = self.client.get("/api/engines", headers={**hdrs, "cookie": f"cvllm_remote_session={cookie_val}"})
         self.assertEqual(r_revoked.status_code, 401)
         self.assertEqual(r_revoked.json()["detail"], "REMOTE_UNLOCK_REQUIRED")
 
@@ -211,7 +215,7 @@ class CosmicVLLMV2Tests(unittest.TestCase):
             self.assertNotIn("ktransformers", blob)
             self.assertNotIn("3080 20g 实测", blob)
 
-    def test_calculator_44_gpus_05b_to_3000b_and_concurrency(self):
+    def test_calculator_gpu_catalog_05b_to_3000b_and_concurrency(self):
         r = self.client.post(
             "/api/calculator/estimate",
             json={
@@ -231,7 +235,14 @@ class CosmicVLLMV2Tests(unittest.TestCase):
             },
         ).json()
 
-        self.assertEqual(len(r["catalog"]["gpus"]), 54)
+        profiles = r["catalog"]["gpus"]
+        self.assertEqual(len(profiles), 60)
+        self.assertEqual(len({g["id"] for g in profiles}), 60)
+        added = {"apple_m1_8g": 8, "apple_m2_8g": 8, "apple_m2_16g": 16,
+                 "apple_m3_8g": 8, "apple_m3_16g": 16, "apple_m4_32g": 32}
+        self.assertEqual({g["id"]: g["vram_gib"] for g in profiles
+                          if g["unified_memory"] and g["id"] in added}, added)
+        self.assertEqual(len([g for g in profiles if g["id"] not in added]), 54)
         params = [m["params_b"] for m in r["models"]]
         self.assertEqual(len(params), 26)
         self.assertEqual(params[0], 0.5)
@@ -678,6 +689,17 @@ class CosmicVLLMV2Tests(unittest.TestCase):
                 srv.server_close()
 
     def test_remote_account_endpoints_locked_and_pin_bruteforce_rate_limited(self):
+        # Rate limiting belongs to a host, not to user-supplied forwarding headers.
+        # Keep the intentional lockout isolated from other tests sharing cls.app.
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        (root / "config.json").write_text(json.dumps({
+            "cosmic_account": {"logged_in": True, "account_id": "limit-only"},
+            "dashboard_pin": "453671",
+        }))
+        client = TestClient(create_app(data_dir=root), client=("127.0.0.1", 50301))
+        self.addCleanup(client.close)
         hdrs = {
             "x-cosmic-tunnel-prefix": "/vllm-tunnel/deadbeef01",
             "x-forwarded-for": "203.0.113.77",
@@ -689,17 +711,17 @@ class CosmicVLLMV2Tests(unittest.TestCase):
             ("/api/account/bind-channel", {"channel_name": "evil"}),
             ("/api/account/oauth/start", {"site": "cn"}),
         ):
-            r = self.client.post(path, headers=hdrs, json=payload)
+            r = client.post(path, headers=hdrs, json=payload)
             self.assertEqual(r.status_code, 401, f"{path} must block locked remote caller")
             self.assertEqual(r.json()["detail"], "REMOTE_UNLOCK_REQUIRED")
 
         # 5 wrong PIN attempts from same IP must trigger 429 lockout
         for i in range(4):
-            r_bad = self.client.post("/api/account/remote-unlock", headers=hdrs, json={"method": "pin", "pin": "000001"})
+            r_bad = client.post("/api/account/remote-unlock", headers=hdrs, json={"method": "pin", "pin": "000001"})
             self.assertEqual(r_bad.status_code, 400, f"attempt {i + 1} expected 400")
-        r_lock = self.client.post("/api/account/remote-unlock", headers=hdrs, json={"method": "pin", "pin": "000001"})
+        r_lock = client.post("/api/account/remote-unlock", headers=hdrs, json={"method": "pin", "pin": "000001"})
         self.assertEqual(r_lock.status_code, 429)
-        r_still_locked = self.client.post("/api/account/remote-unlock", headers=hdrs, json={"method": "pin", "pin": "000001"})
+        r_still_locked = client.post("/api/account/remote-unlock", headers=hdrs, json={"method": "pin", "pin": "000001"})
         self.assertEqual(r_still_locked.status_code, 429)
 
     def test_import_to_local_cosmic_bot_writes_native_config_instance(self):
@@ -1223,7 +1245,7 @@ class CosmicVLLMV2Tests(unittest.TestCase):
         mac_ids = [e["id"] for e in mac_eng["engines"]]
         self.assertEqual(mac_ids, ["cosmic_turbo", "cosmic_compress", "cosmic_universe", "standard", "vllm"])
         turbo = next(e for e in mac_eng["engines"] if e["id"] == "cosmic_turbo")
-        self.assertIn("超极速模式", turbo["name"])
+        self.assertIn("极速模式", turbo["name"])
         self.assertTrue(turbo["supports_anthropic"])
 
         mac_plg = self.client.get("/api/plugins?edition=macos").json()
@@ -1651,7 +1673,7 @@ class CosmicVLLMV2Tests(unittest.TestCase):
         from cosmicvllm.api import _estimate_messages_prompt_tokens, _parse_semver
 
         # 1. Current version and semver comparison
-        self.assertEqual(__version__, "4.1.3")
+        self.assertEqual(__version__, "4.1.7")
         self.assertGreater(_parse_semver("4.1.1"), _parse_semver("4.1.0"))
         self.assertEqual(_parse_semver("v4.0.0"), (4, 0, 0))
 

@@ -42,7 +42,9 @@ def test_missing_turbo_no_native_disguise(config):
     plan = a.preview_load_plan(Q36, config, {"gpus": [RTX, V100], "total_vram_gib": 44},
                                engine_override="cosmic_turbo")
     assert plan["available"] is False and "未安装" in plan["launch_error"]
-    spec = a.resolve_launch_spec(Q36, config, 18080, engine_override="auto")
+    with pytest.raises(RuntimeError, match="V100"):
+        a.resolve_launch_spec(Q36, config, 18080, engine_override="auto")
+    spec = a.resolve_launch_spec(Q36, config, 18080, engine_override="standard")
     assert (spec.engine_id, spec.internal_driver) == ("standard", "native_cuda_core")
     assert spec.resolved_options["heterogeneous_gpus"] and "--tensor-split" in spec.command
     assert "--dtype" not in spec.command and "--attention-backend" not in spec.command
@@ -52,7 +54,9 @@ def test_volta_guards_follow_selected_cards(config):
     config.resolved_binaries()["freetoken"] = "ft"
     with pytest.raises(ValueError, match="V100"):
         a.resolve_launch_spec(Q36, config, 18080, engine_override="cosmic_turbo")
-    assert a.resolve_launch_spec(Q36, config, 18080).engine_id == "standard"
+    with pytest.raises(RuntimeError, match="Volta"):
+        a.resolve_launch_spec(Q36, config, 18080)
+    assert a.resolve_launch_spec(Q36, config, 18080, engine_override="standard").engine_id == "standard"
     rtx_only = dict(Q36, host_has_volta_gpu=True, host_cards=[RTX])
     assert not a._uses_volta(rtx_only)
     assert a.resolve_launch_spec(rtx_only, config, 18080, engine_override="cosmic_turbo").engine_id == "cosmic_turbo"
@@ -89,7 +93,9 @@ def test_unsupported_strata_never_displaces_working_native_core(config):
                   dict(Q36, host_cards=[RTX, V100, dict(V100, index=2, gpu_uuid="GPU-c")])):
         with pytest.raises(ValueError, match="不支持|只支持"):
             a.resolve_launch_spec(model, config, 18080, engine_override="cosmic_compress")
-        assert a.resolve_launch_spec(model, config, 18080, engine_override="auto").engine_id == "standard"
+        with pytest.raises(RuntimeError, match="V100"):
+            a.resolve_launch_spec(model, config, 18080, engine_override="auto")
+        assert a.resolve_launch_spec(model, config, 18080, engine_override="standard").engine_id == "standard"
 
 
 def test_volta_vllm_precision_and_attention_normalization(config, monkeypatch):

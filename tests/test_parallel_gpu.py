@@ -149,16 +149,15 @@ def test_turbo_tp_or_unsupported():
             adapters.resolve_launch_spec(twin,cfg,18167)
 
 
-def test_turbo_toolkit_fallback():
+def test_missing_turbo_toolkit_requires_explicit_compatibility_choice():
     cfg=CosmicConfig()
     with mock.patch.object(cfg,"resolved_binaries",return_value={"freetoken":"ft","llamacpp":"server"}), \
          mock.patch.object(adapters,"pick_engine_for_model",return_value="cosmic_turbo"), \
          mock.patch.object(adapters,"turbo_compiler_missing",return_value=True), \
          mock.patch.object(adapters,"gguf_core_ready",return_value=True), \
          mock.patch.object(adapters,"probe_llama_server_caps",return_value=SPLIT):
-        spec=adapters.resolve_launch_spec(MODEL,cfg,18167)
-        assert spec.internal_driver=="native_cuda_core"
-        assert "GGUF" in spec.resolved_options["fallback_reason"]
+        with pytest.raises(ValueError, match="CUDA"):
+            adapters.resolve_launch_spec(MODEL,cfg,18167)
         with pytest.raises(ValueError):
             adapters.resolve_launch_spec(dict(MODEL,format="safetensors"),cfg,18168)
 

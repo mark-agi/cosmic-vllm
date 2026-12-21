@@ -1,6 +1,6 @@
 {
   "name": "cosmicvllm-desktop",
-  "version": "4.1.3",
+  "version": "4.1.7",
   "description": "Cosmic Factory - Minimalist Local LLM Inference Workstation",
   "main": "dist/electron/main.js",
   "scripts": {

@@ -17,6 +17,7 @@ from typing import Any
 from pathlib import Path
 
 from .config import CosmicConfig
+from .kernel_progress import KernelProgress, kernel_progress, needs_gguf_build
 from .load_timing import LoadHistory, LoadTiming, empty_cuda_cache, timing_key
 from .parallel import auto_gpu_order, parse_selection
 from .engines.adapters import EngineLaunchSpec, engine_display_name, resolve_launch_spec
@@ -190,7 +191,13 @@ def diagnose_load_failure(
         r"error|failed|not supported|unsupported|only supported|cannot|minimum capability|requires|fatal|exception|incompatible|not found|invalid|unknown|out of memory", line
     )]
     blob = "\n".join(failures or diagnostics)
-    if any(k in blob for k in (
+    shard = next((re.search(r"(\d{5})-of-(\d{5})\.gguf", line)
+                  for line in diagnostics if re.search(r"\d{5}-of-\d{5}\.gguf", line)
+                  and any(x in line for x in ("no such file", "not found", "missing"))), None)
+    if shard:
+        advice = (f"缺少第 {int(shard[1])}/{int(shard[2])} 片模型文件。"
+                  "请在「模型库」点「修复分片」，保留已有文件，校验后只补缺片。")
+    elif any(k in blob for k in (
         "invalid argument:", "unrecognized argument", "unknown argument", "no such option",
         "unknown option", "unrecognized option", "unexpected argument", "invalid choice:",
     )):
@@ -236,14 +243,14 @@ def diagnose_load_failure(
         advice = (
             "未检测到可用 GPU/CUDA 运行库：请前往「引擎与硬件」分别检查 NVIDIA 显卡驱动与 CUDA 计算环境。"
         )
-    elif any(k in blob for k in (
-        "unknown model architecture", "failed to load model", "invalid gguf",
-        "corrupt", "no such file or directory", "cannot open file", "incomplete",
-    )):
-        advice = (
-            "模型权重读取失败（文件损坏、分片缺失或当前引擎不支持该架构）："
-            "请核对模型文件完整性，或切换原装 llama.cpp / vLLM。"
-        )
+    elif any(k in blob for k in ("unknown model architecture", "unsupported architecture", "unsupported model")):
+        advice = f"{engine_label} 暂不支持当前模型架构，请检查引擎版本和模型格式。"
+    elif any(k in blob for k in ("no such file or directory", "cannot open file", "permission denied")):
+        advice = "无法打开文件，请核对路径、读取权限和分片是否齐全。"
+    elif any(k in blob for k in ("invalid gguf", "bad magic", "corrupt", "truncated", "unexpected end of file", "incomplete")):
+        advice = "模型权重格式或完整性校验失败，请先核对文件大小、分片和校验值。"
+    elif "failed to load model" in blob:
+        advice = f"{engine_label} 加载失败，现有日志不足以判定文件损坏。请查看具体错误并核对模型兼容性。"
     else:
         rc_txt = f" (code {returncode})" if returncode is not None else ""
         advice = f"{engine_label} 启动失败并退出{rc_txt}，模型未真正加载成功。"
@@ -356,8 +363,30 @@ def update_loading_health(slot: ModelSlot, details: dict, elapsed: float) -> Non
             slot.load_progress_pct = max(slot.load_progress_pct, 14 + int(68 * done / total))
             slot.load_stage = f"正在读取权重 {done / 2**30:.1f} / {total / 2**30:.1f} GiB…"
     if details.get("phase") in ("warmup", "warming_up", "graph_capture"):
-        slot.load_progress_pct = max(slot.load_progress_pct, 90)
-        slot.load_stage = "正在预热推理引擎…"
+        if slot.timing.cold_gguf and slot.timing.source in ("jit", "history", "compile"):
+            slot.load_stage = "首次启动，正在准备 GPU 算子编译…"
+        else:
+            slot.load_progress_pct = max(slot.load_progress_pct, 90)
+            slot.load_stage = "正在预热推理引擎…"
+
+
+def update_kernel_progress(slot: ModelSlot, progress: KernelProgress) -> None:
+    if slot.status != "loading" or slot.spec.internal_driver != "turbo_core":
+        return
+    # Anchor to the actual last write. Repeated health polls never extend an ETA.
+    slot.timing.total = progress.last_write - slot.started_at + progress.seconds_left
+    slot.timing.source = "compile"
+    slot.timing.live_total = None
+    # A cache can contain binaries for another toolchain. Current build
+    # evidence overrides the guessed warm-up percentage and history bucket.
+    slot.timing.cold_gguf = True
+    if slot.build_timing_key:
+        slot.timing_key = slot.build_timing_key
+    slot.load_progress_pct = 20 + int(75 * progress.done / progress.total)
+    if progress.done < progress.total:
+        slot.load_stage = f"正在编译 GPU 算子 {progress.done} / {progress.total}…"
+    else:
+        slot.load_stage = "GPU 算子已编译，正在预热并检查模型…"
 
 
 class ModelSlot:
@@ -395,6 +424,7 @@ class ModelSlot:
         self.load_stage: str = f"正在启动 {engine_display_name(spec.engine_id)} 并校验权重文件…"
         self.request: tuple = ()
         self.timing_key = ""
+        self.build_timing_key = ""
         self.timing = timing or LoadTiming(spec.internal_driver, float(model.get("size_gib") or 0))
         self.loaded_gib: float = 0.0
         self.target_gib: float = round(max(0.2, float(model.get("size_gib") or 0.0)), 2)
@@ -686,9 +716,23 @@ class RuntimeSupervisor:
         with self._lock:
             slot.logs.append(f"[{time.strftime('%H:%M:%S')}] {clean}")
 
-    def eject(self, slot_id: str | None = None) -> dict[str, Any]:
+    def managed_slot_pids(self) -> dict[int, str]:
+        """Only a live child handle proves ownership. Matches on name or memory do not."""
+        with self._lock:
+            return {
+                slot.proc.pid: slot.slot_id
+                for slot in self._slots.values()
+                if slot.proc is not None and slot.proc.poll() is None
+            }
+
+    def eject(self, slot_id: str | None = None, *, expected_pid: int | None = None) -> dict[str, Any]:
         to_kill: list[tuple[subprocess.Popen | None, EngineLaunchSpec]] = []
         with self._lock:
+            if expected_pid is not None:
+                current = self._slots.get(slot_id) if slot_id else None
+                if (current is None or current.proc is None or current.proc.pid != expected_pid
+                        or current.proc.poll() is not None):
+                    raise ValueError("模型进程已改变，请刷新后再试。")
             self._load_gen += 1
             if slot_id:
                 slot = self._slots.pop(slot_id, None)
@@ -708,7 +752,7 @@ class RuntimeSupervisor:
 
         with self._lock:
             self._idle_logs.append(
-                f"[{time.strftime('%H:%M:%S')}] {'指定并发槽位已卸载。' if slot_id else '全部模型已卸载，GPU 显存已完全释放。'}"
+                f"[{time.strftime('%H:%M:%S')}] {'指定并发槽位已卸载。' if slot_id else '工厂托管的模型已卸载，显存占用以硬件读数为准。'}"
             )
             next_state = "ready" if any(s.status == "ready" for s in self._slots.values()) else "idle"
 
@@ -736,6 +780,8 @@ class RuntimeSupervisor:
         gpu_ids: str | None = None,
         allow_cpu_fallback: bool = False,
     ) -> dict[str, Any]:
+        from .library import check_model_launch
+        check_model_launch(model)
         clean_gpu_ids = ",".join(map(str, parse_selection(gpu_ids)))
         request = (mode, context_length, kv_cache, speculative,
                    json.dumps(engine_config or {}, sort_keys=True), allow_cpu_fallback)
@@ -796,8 +842,14 @@ class RuntimeSupervisor:
                     raise ValueError("该压缩引擎一次仅能运行一个实例，请先卸载正在使用的模型。")
         cold_volta = bool(spec.internal_driver == "native_cuda_core" and
                           spec.resolved_options.get("volta_revive_active") and empty_cuda_cache(spec.env))
+        gguf_build = bool(spec.internal_driver == "turbo_core"
+                          and str(model.get("format") or "gguf").lower() == "gguf"
+                          and spec.env.get("TVM_FFI_CACHE_DIR"))
+        cold_gguf = gguf_build and needs_gguf_build(spec.env["TVM_FFI_CACHE_DIR"])
+        # Pre-split histories can contain both a 40s warm startup and a 12min cold build.
+        profile = (*request, cold_volta, "gguf-compile" if cold_gguf else "gguf-warm") if gguf_build else (*request, cold_volta)
         key = timing_key(model, spec.internal_driver, spec.engine_id, clean_gpu_ids,
-                         spec.resolved_options, (*request, cold_volta))
+                         spec.resolved_options, profile)
         previous = self._history.lookup(key)
         # Validate the complete plan before interrupting a working model.
         if not keep_existing:
@@ -807,11 +859,16 @@ class RuntimeSupervisor:
             self._load_gen += 1
             gen = self._load_gen
             self._last_mode = mode
-            timing = LoadTiming(spec.internal_driver, float(model.get("size_gib") or 0), previous, cold_volta=cold_volta)
+            timing = LoadTiming(spec.internal_driver, float(model.get("size_gib") or 0), previous,
+                                cold_volta=cold_volta, cold_gguf=cold_gguf)
             slot = ModelSlot(slot_id=slot_id, spec=spec, model=model, mode=mode,
                              gpu_ids=clean_gpu_ids, gen=gen, timing=timing)
             slot.request = request
             slot.timing_key = key
+            if gguf_build:
+                slot.build_timing_key = key if cold_gguf else timing_key(
+                    model, spec.internal_driver, spec.engine_id, clean_gpu_ids,
+                    spec.resolved_options, (*request, cold_volta, "gguf-compile"))
             self._slots[slot_id] = slot
             self._primary_slot_id = slot_id
 
@@ -857,11 +914,22 @@ class RuntimeSupervisor:
             self._fail_slot(slot, None, override_msg=detail)
             raise RuntimeError(detail) from exc
         pump_t = threading.Thread(target=self._pump_logs, args=(slot, proc), daemon=True)
+        # A cancel can arrive while the OS is creating the process. Never
+        # attach an orphan or leave it running until a readiness timeout.
         with self._lock:
-            slot.proc = proc
-            slot.pump_thread = pump_t
-            slot.load_progress_pct = 10
-            slot.load_stage = "推理进程已拉起，正在读取模型结构与分配显存…"
+            attached = self._slots.get(slot_id) is slot
+            if attached:
+                slot.proc = proc
+                slot.pump_thread = pump_t
+                slot.load_progress_pct = 10
+                slot.load_stage = "推理进程已拉起，正在读取模型结构与分配显存…"
+        if not attached:
+            try:
+                _terminate_slot_process(proc, spec)
+            finally:
+                if proc.stdout is not None:
+                    proc.stdout.close()
+            return self.status()
 
         pump_t.start()
         threading.Thread(target=self._wait_ready, args=(slot, proc), daemon=True).start()
@@ -892,6 +960,8 @@ class RuntimeSupervisor:
                     slot.logs.append(clean)
         except Exception:
             pass
+        finally:
+            proc.stdout.close()
 
     def _fail_slot(self, slot: ModelSlot, returncode: int | None, override_msg: str = "") -> None:
         if slot.pump_thread is not None and slot.pump_thread.is_alive():
@@ -963,7 +1033,9 @@ class RuntimeSupervisor:
                                 detail_txt = f"（{' + '.join(detail_parts)}）" if detail_parts else ""
                                 # RSS and VRAM can include JIT, KV and shared buffers.
                                 # They do not measure bytes read from the weight files.
-                                if slot.timing.source == "jit" and slot.loaded_gib < target_gib * .15:
+                                if slot.timing.cold_gguf and slot.timing.source in ("jit", "history", "compile"):
+                                    slot.load_stage = "首次启动，正在准备 GPU 算子编译…"
+                                elif slot.timing.source == "jit" and slot.loaded_gib < target_gib * .15:
                                     slot.load_stage = "首次启动可能需要编译 CUDA 内核，正在准备 V100…"
                                 elif slot.timing.sample is None and slot.load_progress_pct not in (12, 18):
                                     slot.load_stage = f"正在初始化模型{detail_txt}…"
@@ -974,9 +1046,13 @@ class RuntimeSupervisor:
                 details: dict[str, Any] = {}
                 health_state = _probe_http_health(spec.base_url, details)
                 if health_state == "loading":
+                    progress = (kernel_progress(spec.env.get("TVM_FFI_CACHE_DIR"), slot.started_at, time.time())
+                                if spec.internal_driver == "turbo_core" else None)
                     with self._lock:
                         if self._slots.get(slot.slot_id) is slot and slot.status == "loading":
                             update_loading_health(slot, details, time.time() - slot.started_at)
+                            if progress:
+                                update_kernel_progress(slot, progress)
                     time.sleep(0.75)
                     continue
 

@@ -52,10 +52,16 @@ GPU_PROFILES: dict[str, dict[str, Any]] = {
     "h200_141g": {"name": "NVIDIA H200 141G", "group": "数据中心 / 企业级", "vram_gib": 141, "bw_gbs": 4800, "tflops": 989, "gpu_unlock": False},
     "b200_192g": {"name": "NVIDIA B200 192G", "group": "数据中心 / 企业级", "vram_gib": 192, "bw_gbs": 8000, "tflops": 2250, "gpu_unlock": False},
     # --- Apple Silicon Unified Memory (macOS arm64 · Metal) ---
+    "apple_m1_8g": {"name": "Apple M1 8G 统一内存", "group": "Apple Silicon (统一内存)", "vram_gib": 8, "bw_gbs": 68, "tflops": 2.6, "gpu_unlock": False, "unified_memory": True, "note": "CPU 和 GPU 共享统一内存，实际速度受核心数和后台负载影响"},
     "apple_m1_16g": {"name": "Apple M1 16G 统一内存", "group": "Apple Silicon (统一内存)", "vram_gib": 16, "bw_gbs": 68, "tflops": 2.6, "gpu_unlock": False, "unified_memory": True, "note": "Apple M1 · 68 GB/s 带宽 · 支持 Cosmic 苹果极速模式"},
+    "apple_m2_8g": {"name": "Apple M2 8G 统一内存", "group": "Apple Silicon (统一内存)", "vram_gib": 8, "bw_gbs": 100, "tflops": 3.6, "gpu_unlock": False, "unified_memory": True, "note": "CPU 和 GPU 共享统一内存，实际速度受核心数和后台负载影响"},
+    "apple_m2_16g": {"name": "Apple M2 16G 统一内存", "group": "Apple Silicon (统一内存)", "vram_gib": 16, "bw_gbs": 100, "tflops": 3.6, "gpu_unlock": False, "unified_memory": True, "note": "CPU 和 GPU 共享统一内存，实际速度受核心数和后台负载影响"},
     "apple_m2_24g": {"name": "Apple M2 24G 统一内存", "group": "Apple Silicon (统一内存)", "vram_gib": 24, "bw_gbs": 100, "tflops": 3.6, "gpu_unlock": False, "unified_memory": True, "note": "Apple M2 · 100 GB/s 带宽 · 支持 Cosmic 苹果极速模式"},
+    "apple_m3_8g": {"name": "Apple M3 8G 统一内存", "group": "Apple Silicon (统一内存)", "vram_gib": 8, "bw_gbs": 100, "tflops": 4.1, "gpu_unlock": False, "unified_memory": True, "note": "CPU 和 GPU 共享统一内存，实际速度受核心数和后台负载影响"},
+    "apple_m3_16g": {"name": "Apple M3 16G 统一内存", "group": "Apple Silicon (统一内存)", "vram_gib": 16, "bw_gbs": 100, "tflops": 4.1, "gpu_unlock": False, "unified_memory": True, "note": "CPU 和 GPU 共享统一内存，实际速度受核心数和后台负载影响"},
     "apple_m3_24g": {"name": "Apple M3 24G 统一内存", "group": "Apple Silicon (统一内存)", "vram_gib": 24, "bw_gbs": 100, "tflops": 4.1, "gpu_unlock": False, "unified_memory": True, "note": "Apple M3 · 100 GB/s 带宽 · 支持 Cosmic 苹果极速模式"},
     "apple_m4_16g": {"name": "Apple M4 16G 统一内存", "group": "Apple Silicon (统一内存)", "vram_gib": 16, "bw_gbs": 120, "tflops": 4.6, "gpu_unlock": False, "unified_memory": True, "note": "Apple M4 · 120 GB/s 带宽 · 推荐 1.5B–8B 4-bit 苹果极速模式"},
+    "apple_m4_32g": {"name": "Apple M4 32G 统一内存", "group": "Apple Silicon (统一内存)", "vram_gib": 32, "bw_gbs": 120, "tflops": 4.6, "gpu_unlock": False, "unified_memory": True, "note": "CPU 和 GPU 共享统一内存，实际速度受核心数和后台负载影响"},
     "apple_m4_24g": {"name": "Apple M4 24G 统一内存", "group": "Apple Silicon (统一内存)", "vram_gib": 24, "bw_gbs": 120, "tflops": 4.6, "gpu_unlock": False, "unified_memory": True, "note": "Apple M4 24G · 120 GB/s 带宽 · 流畅运行 8B–30B 4-bit 稀疏模型"},
     "apple_m4_pro_48g": {"name": "Apple M4 Pro 48G 统一内存", "group": "Apple Silicon (统一内存)", "vram_gib": 48, "bw_gbs": 273, "tflops": 9.2, "gpu_unlock": False, "unified_memory": True, "note": "273 GB/s 高带宽统一内存 · 35B MoE 极速满血推理"},
     "apple_m4_max_64g": {"name": "Apple M4 Max 64G 统一内存", "group": "Apple Silicon (统一内存)", "vram_gib": 64, "bw_gbs": 410, "tflops": 15.0, "gpu_unlock": False, "unified_memory": True, "note": "410 GB/s 超宽统一内存 · 可全量驻留 72B 4-bit 大模型"},
@@ -120,7 +126,7 @@ MODEL_SPECS: list[dict[str, Any]] = [
 _REFERENCE_WEIGHTS = {
     ("m-1.5b", "q4"): ("Qwen2.5-1.5B Instruct Q4_K_M", 1_117_320_736),
     ("m-27b", "q4"): ("Qwen3.6-27B Q4_K_M", 16_547_398_784),
-    ("m-35b-moe", "q4"): ("Qwen3.6-35B-A3B UD-Q4_K_XL", 22_853_663_008),
+    ("m-35b-moe", "q4"): ("Qwen3.6-35B-A3B UD-Q4_K_XL", 22_360_456_160),
     ("m-125b-moe", "q2"): ("Qwen3.8-Flash-Next GSQ-RCO Q2_0", 66_423_878_624),
 }
 

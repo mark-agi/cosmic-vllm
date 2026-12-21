@@ -1,4 +1,5 @@
-import { factoryName } from "./lib/brand";
+import { factoryName, isChinese } from "./lib/brand";
+import { resumeLocalLogin } from "./lib/browserLogin";
 import React from "react";
 import ReactDOM from "react-dom/client";
 import "./styles/theme.css";
@@ -6,6 +7,12 @@ import { App } from "./App";
 import { version as buildVersion } from "../package.json";
 
 document.title = `${factoryName} v${buildVersion}`;
+
+document.documentElement.lang = isChinese ? "zh-CN" : "en";
+resumeLocalLogin();
+window.addEventListener("pageshow", event => {
+  if (event.persisted) resumeLocalLogin();
+});
 
 class WorkspaceBoundary extends React.Component<React.PropsWithChildren, { failed: boolean }> {
   state = { failed: false };

@@ -1,3 +1,4 @@
+import { inTrainingGroup, trainingSelection, type TrainingGroup } from "../lib/trainingGroup";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import gsap from "gsap";
 import { useGSAP } from "@gsap/react";
@@ -240,7 +241,7 @@ export const FinetuneView: React.FC<Props> = ({ edition, runtime, models, onEjec
   const isAppleMode = edition === "macos" || status?.backend === "apple_mlx";
 
   // Paradigm selection (ZERO simplification — all RL/alignment/SFT/VLM modes exposed)
-  const [paradigmGroup, setParadigmGroup] = useState<"all" | "sft" | "rl_online" | "rl_offline">("all");
+  const [paradigmGroup, setParadigmGroup] = useState<TrainingGroup>("all");
   const [paradigm, setParadigm] = useState<string>("sft");
 
   // Eligible local models
@@ -303,13 +304,6 @@ export const FinetuneView: React.FC<Props> = ({ edition, runtime, models, onEjec
     [status?.reward_options],
   );
 
-  // Ensure selected paradigm is valid when switching edition
-  useEffect(() => {
-    if (!paradigms.some((p) => p.id === paradigm)) {
-      setParadigm("sft");
-    }
-  }, [paradigms, paradigm]);
-
   useEffect(() => {
     if (!selectedModelPath && eligibleModels.length > 0) {
       setSelectedModelPath(eligibleModels[0].path);
@@ -365,13 +359,10 @@ export const FinetuneView: React.FC<Props> = ({ edition, runtime, models, onEjec
   const isVlm = paradigm === "vlm";
   const activeParadigm = paradigms.find((p) => p.id === paradigm) || paradigms[0];
 
-  const visibleParadigms = useMemo(() => {
-    if (paradigmGroup === "all") return paradigms;
-    if (paradigmGroup === "sft") return paradigms.filter((p) => p.group === "sft" || p.group === "vlm");
-    return paradigms.filter((p) => p.group === paradigmGroup);
-  }, [paradigms, paradigmGroup]);
+  const visibleParadigms = inTrainingGroup(paradigms, paradigmGroup);
+  const selectionValid = visibleParadigms.some(p => p.id === paradigm);
 
-  const handleSelectParadigm = (nextId: string) => {
+  const handleSelectParadigm = useCallback((nextId: string) => {
     setParadigm(nextId);
     if (ONLINE_RL_SET.has(nextId)) {
       setLearningRate("0.000005");
@@ -382,7 +373,21 @@ export const FinetuneView: React.FC<Props> = ({ edition, runtime, models, onEjec
     } else {
       setLearningRate("0.0001");
     }
+  }, []);
+
+  const selectGroup = (group: TrainingGroup) => {
+    const next = trainingSelection(paradigms, group, paradigm);
+    if (!next || status?.running || busy) return;
+    setParadigmGroup(group);
+    if (next !== paradigm) handleSelectParadigm(next);
   };
+
+  useEffect(() => {
+    if (selectionValid || status?.running || busy) return;
+    const next = trainingSelection(paradigms, paradigmGroup, paradigm);
+    if (next) handleSelectParadigm(next);
+    else setParadigmGroup("all");
+  }, [busy, handleSelectParadigm, paradigm, paradigmGroup, paradigms, selectionValid, status?.running]);
 
   const handleInstall = async (upgradeExtras = false) => {
     setBusy(true);
@@ -393,7 +398,7 @@ export const FinetuneView: React.FC<Props> = ({ edition, runtime, models, onEjec
       setStatus(res.status);
       setToast({
         ok: true,
-        message: upgradeExtras ? "正在自动补齐强化学习与多模态微调组件…" : "已启动一键零坑自动安装，请查看下方进度日志",
+        message: upgradeExtras ? "正在自动补齐强化学习与多模态微调组件…" : "已开始安装，可在下方查看日志",
       });
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e));
@@ -474,6 +479,7 @@ export const FinetuneView: React.FC<Props> = ({ edition, runtime, models, onEjec
   };
 
   const handleStartTrain = async () => {
+    if (!selectionValid) return;
     const resolvedModelPath = (customModelPath.trim() || selectedModelPath).trim();
     if (!resolvedModelPath) {
       setErr(
@@ -601,7 +607,7 @@ export const FinetuneView: React.FC<Props> = ({ edition, runtime, models, onEjec
   const appleJob = status?.apple_job;
   const winJob = status?.job;
   const isModelLoaded = runtime?.status === "ready" && Boolean(runtime.model);
-  const canTrain = Boolean(status?.installed) && !status?.running && !status?.fusing && !status?.installing;
+  const canTrain = selectionValid && Boolean(status?.installed) && !status?.running && !status?.fusing && !status?.installing;
   const logs = (status?.installing ? status.install_logs : status?.runtime_logs) || status?.install_logs || [];
 
   const chartPoints: MetricPoint[] = useMemo(() => {
@@ -675,8 +681,8 @@ export const FinetuneView: React.FC<Props> = ({ edition, runtime, models, onEjec
               {status?.installing
                 ? `一键安装中 ${status.install_progress}%…`
                 : isAppleMode
-                  ? "一键零坑安装苹果微调环境"
-                  : "一键零坑安装微调与强化学习环境"}
+                  ? "安装 Apple 微调环境"
+                  : "安装微调与强化学习环境"}
             </button>
           )}
           {missingAppleExtras && !status?.installing && (
@@ -771,7 +777,8 @@ export const FinetuneView: React.FC<Props> = ({ edition, runtime, models, onEjec
                 role="tab"
                 aria-selected={paradigmGroup === g.id}
                 className={`seg-btn ${paradigmGroup === g.id ? "active" : ""}`}
-                onClick={() => setParadigmGroup(g.id as typeof paradigmGroup)}
+                disabled={busy || Boolean(status?.running) || !inTrainingGroup(paradigms, g.id as TrainingGroup).length}
+                onClick={() => selectGroup(g.id as TrainingGroup)}
               >
                 {g.label}
               </button>
@@ -787,7 +794,8 @@ export const FinetuneView: React.FC<Props> = ({ edition, runtime, models, onEjec
               <button
                 key={p.id}
                 type="button"
-                disabled={Boolean(status?.running)}
+                disabled={busy || Boolean(status?.running)}
+                aria-pressed={active}
                 onClick={() => handleSelectParadigm(p.id)}
                 className="btn btn-sm"
                 style={{

@@ -1,0 +1,68 @@
+.gpu-tools {
+  padding: 18px 20px 6px;
+  container-type: inline-size;
+}
+
+.gpu-tools h2 {
+  margin: 0 0 3px;
+  font-size: 14px;
+}
+
+.gpu-tool {
+  display: grid;
+  grid-template-columns: 32px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px 12px;
+  padding: 13px 0;
+  font-size: 13px;
+}
+
+.gpu-tool + .gpu-tool {
+  border-top: 1px solid color-mix(in srgb, var(--ink-secondary) 16%, transparent);
+}
+
+.gpu-tool-icon {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 10px;
+  background: var(--surface-subtle);
+}
+
+.gpu-tool-info p {
+  margin: 3px 0 0;
+  color: var(--ink-secondary);
+  line-height: 1.45;
+  font-size: 12px;
+}
+
+.gpu-tool-actions, .gpu-todesk-links {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.gpu-todesk-links { margin-top: auto; }
+.gpu-todesk-links > a { flex: 1 0 auto; }
+.gpu-todesk-links input { width: 100%; }
+.gpu-todesk-links a, .gpu-tool-actions a { text-decoration: none; }
+
+@container (max-width: 480px) {
+  .gpu-tool { grid-template-columns: 32px minmax(0, 1fr); }
+  .gpu-tool-actions { grid-column: 2; }
+}
+
+.gpu-help { margin-top: 5px; font-size: 12px; }
+.gpu-help summary { cursor: pointer; color: var(--ink-secondary); }
+.gpu-help a { display: inline-block; margin-top: 4px; color: var(--ink); }
+.gpu-run { display: grid; gap: 12px; padding-top: 12px; font-size: 13px; }
+.gpu-run p { color: var(--ink-secondary); margin: 0; line-height: 1.6; }
+.gpu-run > div { display: flex; gap: 8px; flex-wrap: wrap; }
+.gpu-run select { flex: 1 1 220px; max-width: 100%; min-width: 0; }
+.gpu-tool-actions { justify-content: flex-end; }
+@container (max-width: 700px) {
+  .gpu-tool { grid-template-columns: 32px minmax(0, 1fr); }
+  .gpu-tool-actions { grid-column: 2; justify-content: start; }
+}

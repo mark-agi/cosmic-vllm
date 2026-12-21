@@ -133,12 +133,17 @@ def test_config_dump_and_early_http_do_not_jump_past_the_expert_stage():
         "INFO: Uvicorn running on http://127.0.0.1",
         "INFO Resolved config: moe_strategy='offload', speculative=False",
     ]
-    mgr._pump_logs(slot, Mock(stdout=startup))
+    def read_log(lines):
+        pipe = io.StringIO("\n".join(lines))
+        mgr._pump_logs(slot, Mock(stdout=pipe))
+        assert pipe.closed
+
+    read_log(startup)
     assert slot.load_progress_pct < 15 and not slot.raw_ready_seen
-    mgr._pump_logs(slot, Mock(stdout=["expert banks: slow path (serial build)"]))
+    read_log(["expert banks: slow path (serial build)"])
     assert slot.load_progress_pct == 35 and "专家缓存" in slot.load_stage
     assert slot.to_dict()["load_eta_source"] == "experts"
-    mgr._pump_logs(slot, Mock(stdout=["GGUF expert banks: 40 layers", "Start capturing CUDA graphs"]))
+    read_log(["GGUF expert banks: 40 layers", "Start capturing CUDA graphs"])
     assert slot.load_progress_pct == 90 and not slot.raw_ready_seen
     assert slot.to_dict()["load_eta_source"] == "warmup"
 

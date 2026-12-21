@@ -141,7 +141,7 @@ def test_preview_distinguishes_engine_managed_kv_from_requested_argument(rig):
     explicit = a.preview_load_plan(Q36, cfg, {}, engine_override="cosmic_universe")
     assert explicit["backend_driver"] == "compress_core" and explicit["kv_managed_by_engine"]
     assert explicit["mode_estimates"]["cosmic_turbo"]["backend_driver"] == "turbo_core"
-    assert explicit["recommended_engine"] == "cosmic_turbo"
+    assert explicit["recommended_engine"] == "cosmic_compress"
     flash = dict(Q36, name="Qwen3.8-Flash-Next-GSQ-RCO-Q2_0", architecture="qwen4exp")
     assert a.preview_load_plan(flash, cfg, {}, engine_override="cosmic_turbo")["recommended_engine"] == "cosmic_compress"
 
@@ -175,3 +175,85 @@ def test_apple_memory_tier_auto_kv_matches_preview(rig, tmp_path, monkeypatch):
     model = dict(Q36, format="mlx", name="Qwen", architecture="qwen3")
     spec = a.resolve_launch_spec(model, cfg, 18088, engine_override="cosmic_universe", kv_cache="auto")
     assert spec.command[spec.command.index("--kv-cache-dtype")+1] == "int4"
+
+
+@pytest.mark.parametrize("mode", ["balanced", "max_speed"])
+@pytest.mark.parametrize("total,free,expected", [
+    (12, 11.43, "cosmic_compress"),
+    (24, 11.43, "cosmic_compress"),  # other apps are using the rest
+    (24, 21, "cosmic_compress"),  # weights fit, KV and buffers do not
+    (48, 38, "cosmic_turbo"),
+])
+def test_auto_q36_selected_card_matches_process_and_preview(rig, mode, total, free, expected):
+    cfg, _ = rig
+    gpu = dict(index=1, name="NVIDIA GeForce RTX 4070", vram_total_mib=total * 1024, vram_free_mib=free * 1024)
+    hw = dict(gpus=[gpu], total_vram_gib=total, ram={"total_gib": 64, "available_gib": 48})
+    item = dict(Q36, size_gib=20.82, expert_count=256)
+    preview = a.preview_load_plan(item, cfg, hw, mode=mode, engine_override="auto", context_length=4096)
+    selected = dict(item, host_cards=[gpu], host_vram_gib=total, host_free_vram_gib=free, host_free_ram_gib=48)
+    spec = a.resolve_launch_spec(selected, cfg, 18088, mode=mode, context_length=4096)
+    if mode == "balanced":
+        expected = "cosmic_compress"  # prefer supported Strata even if fully resident
+    assert preview["available"] and preview["recommended_engine"] == expected
+    assert spec.engine_id == expected and preview["backend_driver"] == spec.internal_driver
+    manual = a.resolve_launch_spec(selected, cfg, 18088, mode=mode, engine_override="freetoken")
+    assert manual.engine_id == "cosmic_turbo"
+
+
+@pytest.mark.parametrize("case", ["unavailable", "unknown", "unsupported", "multi", "non_moe",
+                                  "missing_size", "low_memory_profile", "manual"])
+def test_partial_moe_rule_preserves_other_routes(rig, case):
+    cfg, bins = rig
+    gpu = dict(name="NVIDIA GeForce RTX 4070", vram_free_mib=11705, vram_total_mib=12282)
+    item = dict(Q36, size_gib=20.82, host_cards=[gpu])
+    if case == "unavailable":
+        bins["strata"] = None
+    if case == "unknown":
+        gpu.pop("vram_free_mib")
+    if case == "unsupported":
+        item["name"] = "Qwen3.6-35B-A3B-Q4_K_M"
+    if case == "multi":
+        item["host_cards"].append(dict(gpu))
+    if case == "non_moe":
+        item.update(name="Qwen2.5-1.5B", architecture="qwen2", is_moe=False, size_gib=1.05)
+    if case == "missing_size":
+        del item["size_gib"]
+    mode = "memory_tier" if case == "low_memory_profile" else "max_speed"
+    override = "freetoken" if case == "manual" else "auto"
+    available = {k: dict(available=True, formats=["gguf"]) for k in
+                 ("cosmic_turbo", "cosmic_compress", "standard", "cosmic_universe")}
+    route = a.pick_engine_for_model(item, mode, override, cfg, bins, available)
+    assert route == {"low_memory_profile": "cosmic_universe", "non_moe": "cosmic_turbo"}.get(case, "cosmic_turbo")
+
+@pytest.mark.parametrize("supports_gpu", [True, False])
+def test_q36_physical_card_one_is_pinned_in_preview_and_launch(rig, monkeypatch, supports_gpu):
+    cfg, _ = rig
+    monkeypatch.setattr(a, "supports_parallel_switch", lambda cmd, flag: supports_gpu and flag == "--gpu")
+    card = dict(index=1, name="NVIDIA GeForce RTX 4070", vram_total_mib=12288, vram_free_mib=11705)
+    hw = dict(gpus=[card], total_vram_gib=12, ram=dict(available_gib=48, total_gib=64))
+    m = dict(Q36, size_gib=20.82, explicit_gpu_ids=True)
+    selected = dict(m, host_cards=[card], host_vram_gib=12, host_free_ram_gib=48)
+    plan = a.preview_load_plan(m, cfg, hw, mode="max_speed", context_length=4096)
+    spec = a.resolve_launch_spec(selected, cfg, 18088, mode="max_speed", context_length=4096)
+    assert plan["available"] and plan["backend_driver"] == spec.internal_driver
+    if supports_gpu:
+        assert spec.engine_id == "cosmic_compress"
+        assert spec.command[spec.command.index("--gpu") + 1] == "1"
+    else:
+        assert spec.engine_id == "cosmic_turbo"
+        manual = a.preview_load_plan(m, cfg, hw, engine_override="strata")
+        assert not manual["available"] and "选卡" in manual["launch_error"]
+        with pytest.raises(ValueError, match="选卡"):
+            a.resolve_launch_spec(selected, cfg, 18088, engine_override="strata")
+
+
+@pytest.mark.parametrize("free_mib,ram", [(20, 48), (11705, 4)])
+def test_q36_auto_declines_when_no_offload_room(rig, free_mib, ram):
+    cfg, _ = rig
+    card = dict(index=1, name="NVIDIA GeForce RTX 4070", vram_total_mib=12288, vram_free_mib=free_mib)
+    hw = dict(gpus=[card], total_vram_gib=12, ram=dict(available_gib=ram, total_gib=64))
+    m = dict(Q36, size_gib=20.82)
+    preview = a.preview_load_plan(m, cfg, hw, context_length=4096)
+    assert not preview["available"] and not preview["recommended_engine"]
+    with pytest.raises(ValueError, match="显存"):
+        a.resolve_launch_spec(dict(m, host_cards=[card], host_free_ram_gib=ram), cfg, 18088, context_length=4096)

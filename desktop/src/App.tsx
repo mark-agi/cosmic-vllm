@@ -1,12 +1,14 @@
+import { gpuInventoryKey, hardwareOffer } from "./lib/gpuInventory";
+import { RemoteDashboard } from "./components/RemoteDashboard";
 import { remainingLabel } from "./lib/loadTiming";
 import { version as buildVersion } from "../package.json";
-import { factoryName } from "./lib/brand";
+import { factoryName, isChinese } from "./lib/brand";
+import { rememberSite } from "./lib/browserLogin";
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import gsap from "gsap";
 import { useGSAP } from "@gsap/react";
-import { api, formatEngineLabel, getApiBase } from "./lib/api";
+import { api, formatRunMode, getApiBase } from "./lib/api";
 import type {
-  AppEdition,
   AppUpdateCheckResult,
   CosmicAccountStatus,
   DownloadTask,
@@ -42,6 +44,7 @@ import {
   IconVideo,
 } from "./components/Icons";
 import { LoadModelModal } from "./components/LoadModelModal";
+import { AppUpdateDialog } from "./components/AppUpdateDialog";
 import { CosmicLoginGate } from "./components/CosmicLoginGate";
 import { ChatView } from "./views/ChatView";
 import { MediaStudioView, type MediaStudioSubTab } from "./views/MediaStudioView";
@@ -55,21 +58,10 @@ import { ProfileView } from "./views/ProfileView";
 
 gsap.registerPlugin(useGSAP);
 
-function initialEditionFromUrl(): AppEdition {
-  if (typeof window !== "undefined") {
-    const p = new URLSearchParams(window.location.search).get("edition")?.toLowerCase();
-    if (p === "linux" || p === "windows" || p === "macos") return p;
-    if (window.cosmic?.platform === "darwin") return "macos";
-    if (window.cosmic?.platform === "linux") return "linux";
-  }
-  return "windows";
-}
-
 export const App: React.FC = () => {
   const shellRef = useRef<HTMLDivElement | null>(null);
   const viewWrapRef = useRef<HTMLDivElement | null>(null);
 
-  const [edition, setEdition] = useState<AppEdition>(initialEditionFromUrl);
   const [theme, setTheme] = useState<"light" | "dark">(() => {
     if (typeof window !== "undefined") {
       try {
@@ -82,6 +74,27 @@ export const App: React.FC = () => {
     }
     return "light";
   });
+  const [navVisible, setNavVisible] = useState(false);
+  const menuToggle = useRef<HTMLButtonElement>(null);
+  const navigation = useRef<HTMLElement>(null);
+  const contentColumn = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!navVisible) return;
+    const wide = window.matchMedia("(min-width: 871px)");
+    const close = () => setNavVisible(false);
+    const key = (e: KeyboardEvent) => { if (e.key === "Escape") close(); };
+    const column = contentColumn.current;
+    if (column) column.inert = true;
+    navigation.current?.querySelector<HTMLButtonElement>(".nav-close")?.focus();
+    wide.addEventListener("change", close);
+    window.addEventListener("keydown", key);
+    return () => {
+      if (column) column.inert = false;
+      wide.removeEventListener("change", close);
+      window.removeEventListener("keydown", key);
+      if (!wide.matches) menuToggle.current?.focus({ preventScroll: true });
+    };
+  }, [navVisible]);
   const [tab, setTab] = useState<NavTab>("chat");
   const [mediaSubTab, setMediaSubTab] = useState<MediaStudioSubTab>("image");
   const openMediaTab = (sub: MediaStudioSubTab) => {
@@ -93,6 +106,10 @@ export const App: React.FC = () => {
   const [modes, setModes] = useState<PerformanceMode[]>([]);
   const [activeMode, setActiveMode] = useState<PerformanceModeId>("balanced");
   const [models, setModels] = useState<LocalModel[]>([]);
+  const [repairModel, setRepairModel] = useState<LocalModel | null>(null);
+  useEffect(() => {
+    if (tab !== "discover") setRepairModel(null);
+  }, [tab]);
   const [modelDirs, setModelDirs] = useState<string[]>([]);
   const [runtime, setRuntime] = useState<RuntimeStatus | null>(null);
   const [plugins, setPlugins] = useState<PluginsPayload | null>(null);
@@ -104,19 +121,25 @@ export const App: React.FC = () => {
   const [loadModalOpen, setLoadModalOpen] = useState(false);
   const [preselectModelId, setPreselectModelId] = useState<string | null>(null);
   const [updateInfo, setUpdateInfo] = useState<AppUpdateCheckResult | null>(null);
-  const [updateCheckNonce, setUpdateCheckNonce] = useState<number>(0);
+  const [updateOpen, setUpdateOpen] = useState(false);
 
+  // Resolve host identity in the same render that grants access. The browser
+  // may itself be on an entirely different OS from the connected machine.
+  const edition = gateInfo?.edition;
+  const hostReady = edition === "macos" || edition === "linux" || edition === "windows";
   const isRemote = Boolean(gateInfo?.is_remote || account?.is_remote);
   const isLoggedIn = Boolean(account?.logged_in);
   const isRemoteUnlocked = !isRemote || Boolean(gateInfo?.remote_unlocked ?? account?.remote_unlocked);
-  const canAccessWorkspace = isLoggedIn && isRemoteUnlocked;
-
+  const canAccessWorkspace = hostReady && isLoggedIn && Boolean(gateInfo?.logged_in) && isRemoteUnlocked && !isRemote;
+  // Persist the site confirmed by the local server, including a return from
+  // same-tab browser login. Remote viewers never overwrite desktop preferences.
   useEffect(() => {
-    const queryEd = typeof window !== "undefined" ? new URLSearchParams(window.location.search).get("edition")?.toLowerCase() : null;
-    if (!queryEd && gateInfo?.edition && (gateInfo.edition === "windows" || gateInfo.edition === "linux" || gateInfo.edition === "macos")) {
-      setEdition(gateInfo.edition);
-    }
-  }, [gateInfo?.edition]);
+    const site = account?.account?.site;
+    if (canAccessWorkspace && (site === "global" || site === "cn")) rememberSite(site);
+  }, [account?.account?.site, canAccessWorkspace]);
+  const gateSequence = useRef(0);
+
+  const staticRequest = useRef(0);
 
   useEffect(() => {
     if (typeof document !== "undefined") {
@@ -168,25 +191,47 @@ export const App: React.FC = () => {
   );
 
   const checkAccountGate = useCallback(() => {
-    Promise.allSettled([api.accountStatus(true), api.gateInfo()]).then(([accRes, gateRes]) => {
-      if (accRes.status === "fulfilled") setAccount(accRes.value);
-      if (gateRes.status === "fulfilled") setGateInfo(gateRes.value);
+    const sequence = ++gateSequence.current;
+    Promise.allSettled([api.accountStatus(true), api.gateInfo(undefined, true)]).then(([accRes, gateRes]) => {
+      if (sequence !== gateSequence.current) return;
+      setAccount(accRes.status === "fulfilled" ? accRes.value : null);
+      setGateInfo(gateRes.status === "fulfilled" ? gateRes.value : null);
       setAccountChecked(true);
     });
   }, []);
 
+  const expireRemote = useCallback(() => {
+    gateSequence.current++;
+    setGateInfo(prev => prev ? { ...prev, remote_unlocked: false } : null);
+    setAccount(prev => prev ? { ...prev, remote_unlocked: false } : null);
+    checkAccountGate();
+  }, [checkAccountGate]);
+  useEffect(() => {
+    if (!isRemote) return;
+    window.addEventListener("cosmic:remote-expired", expireRemote);
+    return () => window.removeEventListener("cosmic:remote-expired", expireRemote);
+  }, [isRemote, expireRemote]);
+
   const refreshStatic = useCallback(() => {
     if (!canAccessWorkspace) return;
-    api.engines(edition).then((r) => {
+    const run = ++staticRequest.current;
+    const accountRun = gateSequence.current;
+    api.engines(edition).then(r => {
+      if (run !== staticRequest.current || r.edition !== edition) return;
       setEngines(r.engines);
       setModes(r.modes);
     }).catch(() => {});
-    api.library().then((r) => {
+    api.library().then(r => {
+      if (run !== staticRequest.current) return;
       setModels(r.models);
       setModelDirs(r.model_dirs);
     }).catch(() => {});
-    api.plugins(edition).then(setPlugins).catch(() => {});
-    api.accountStatus().then(setAccount).catch(() => {});
+    api.plugins(edition).then(r => {
+      if (run === staticRequest.current && (!r.edition || r.edition === edition)) setPlugins(r);
+    }).catch(() => {});
+    api.accountStatus().then(r => {
+      if (run === staticRequest.current && accountRun === gateSequence.current) setAccount(r);
+    }).catch(() => {});
   }, [edition, canAccessWorkspace]);
 
   const refreshLive = useCallback(() => {
@@ -209,19 +254,48 @@ export const App: React.FC = () => {
     refreshStatic();
     refreshLive();
     const timer = window.setInterval(refreshLive, 3500);
-    return () => window.clearInterval(timer);
+    return () => {
+      staticRequest.current++;
+      window.clearInterval(timer);
+    };
   }, [canAccessWorkspace, refreshStatic, refreshLive]);
+
+  // Downloads finish outside the library view. Refresh once per newly
+  // completed batch so that a repaired card becomes loadable without restart.
+  const previousCompleted = useRef<Set<string> | null>(null);
+  useEffect(() => {
+    if (!canAccessWorkspace) {
+      previousCompleted.current = null;
+      return;
+    }
+    const completed = new Set(downloads.filter(t => t.status === "completed").map(t => t.id));
+    const previous = previousCompleted.current;
+    previousCompleted.current = completed;
+    if (previous && [...completed].some(id => !previous.has(id))) refreshStatic();
+  }, [canAccessWorkspace, downloads, refreshStatic]);
+
+  const pluginInventory = edition ? gpuInventoryKey(edition, hardware) : "";
+  const priorInventory = useRef("");
+  useEffect(() => {
+    if (!canAccessWorkspace || !pluginInventory) {
+      priorInventory.current = "";
+      return;
+    }
+    if (priorInventory.current && priorInventory.current !== pluginInventory) refreshStatic();
+    priorInventory.current = pluginInventory;
+  }, [canAccessWorkspace, pluginInventory, refreshStatic]);
 
   // Silent background check for new Cosmic Factory desktop releases
   useEffect(() => {
-    if (!canAccessWorkspace) return;
+    if (!canAccessWorkspace || updateOpen) return;
+    let cancelled = false;
     const t = window.setTimeout(() => {
       api.appUpdateCheck(edition).then((res) => {
-        setUpdateInfo(res);
+        if (!cancelled) setUpdateInfo(res);
       }).catch(() => {});
     }, 3200);
-    return () => window.clearTimeout(t);
-  }, [canAccessWorkspace, edition]);
+    return () => { cancelled = true; window.clearTimeout(t); };
+  }, [canAccessWorkspace, edition, updateOpen]);
 
   // Sync live model + tunnel status to OS system tray tooltip & menu
   useEffect(() => {
@@ -236,10 +310,8 @@ export const App: React.FC = () => {
   useEffect(() => {
     const offNav = window.cosmic?.onNavigate?.((payload) => {
       if (payload?.tab === "profile") {
-        setTab("profile");
-        if (payload.action === "check-update") {
-          setUpdateCheckNonce((n) => n + 1);
-        }
+        if (payload.action === "check-update") setUpdateOpen(true);
+        else setTab("profile");
       }
     });
     const offPrefs = window.cosmic?.onPrefsChanged?.((prefs) => {
@@ -334,8 +406,9 @@ export const App: React.FC = () => {
       .filter((d) => ["queued", "downloading", "verifying"].includes(d.status))
       .map((d) => `${d.source || "hub"}::${d.repo_id || d.id}`),
   ).size;
+  const recommendedPlugin = edition && hardwareOffer(edition, hardware, plugins?.addons);
   const pendingComponentsCount = plugins?.pending_required_count || 0;
-  const runtimeModeLabel = runtime?.engine_label || formatEngineLabel(runtime?.engine_id, edition);
+  const runtimeModeLabel = formatRunMode(runtime?.mode);
   const isModelLoaded = runtime?.status === "ready" && Boolean(runtime.model);
   const accountDisplayName = account?.account?.display_name || account?.account?.username || "Cosmic 用户";
   const accountInitial = (accountDisplayName.trim()[0] || "C").toUpperCase();
@@ -346,22 +419,45 @@ export const App: React.FC = () => {
     : "";
 
   if (!accountChecked) {
-    return <div className="signin-screen" role="status" aria-label="正在连接"><CosmicLogo size={80} /></div>;
+    return <div className="signin-screen" role="status" aria-label={isChinese ? "正在连接" : "Connecting"}><CosmicLogo size={80} /></div>;
   }
 
+  if (!edition || !hostReady || !account || (isLoggedIn && !gateInfo?.logged_in)) {
+    return <main className="signin-screen">
+      <div role="alert" style={{ display: "grid", justifyItems: "center", gap: 16 }}>
+        <CosmicLogo size={80} />
+        <span>{isChinese ? "未能确认主机信息或登录状态。" : "Could not confirm the host or sign-in status."}</span>
+        <button type="button" className="btn btn-primary" onClick={() => {
+          setAccountChecked(false);
+          checkAccountGate();
+        }}>{isChinese ? "重新连接" : "Reconnect"}</button>
+      </div>
+    </main>;
+  }
+
+  if (isRemote && isLoggedIn && isRemoteUnlocked) {
+    return <RemoteDashboard onExpired={expireRemote} />;
+  }
+
+  // The tray can check for a login fix before sign-in, on the host only.
+  const updateDialog = !isRemote && updateOpen
+    ? <AppUpdateDialog edition={edition} onInfo={setUpdateInfo} onClose={() => setUpdateOpen(false)} />
+    : null;
   if (!canAccessWorkspace) {
-    return (
-      <CosmicLoginGate
-        gateInfo={gateInfo}
-        onAuthenticated={checkAccountGate}
-      />
-    );
+    return <>
+      <CosmicLoginGate gateInfo={gateInfo} onAuthenticated={checkAccountGate} />
+      {updateDialog}
+    </>;
   }
 
   return (
     <div ref={shellRef} className="app-shell">
       {/* Claude × Apple Tahoe Floating Frosted Left Sidebar */}
-      <aside className="app-sidebar scroll-area" aria-label="主导航栏">
+      {navVisible && <button type="button" className="nav-backdrop" tabIndex={-1} aria-label="收起导航" onClick={() => setNavVisible(false)} />}
+      <aside ref={navigation} id="factory-navigation" className={"app-sidebar scroll-area" + (navVisible ? " nav-visible" : "")}
+        onClick={event => { if (navVisible && (event.target as Element).closest("button")) setNavVisible(false); }}
+        aria-label="主导航栏">
+        <button type="button" className="nav-close icon-btn" aria-label="关闭导航" onClick={() => setNavVisible(false)}>×</button>
         <div className="sidebar-brand">
           <button
             type="button"
@@ -372,7 +468,7 @@ export const App: React.FC = () => {
             <CosmicLogo size={26} />
             <span className="sidebar-wordmark">{factoryName}</span>
           </button>
-          <span className="brand-version">4.1</span>
+          <span className="brand-version">{buildVersion}</span>
         </div>
 
         <div className="sidebar-group-label">工作台</div>
@@ -421,6 +517,9 @@ export const App: React.FC = () => {
                 {item.id === "developer" && tunnel?.connected && (
                   <span className="dock-live-dot" title="内网穿透在线" />
                 )}
+                {item.id === "plugins" && !pendingComponentsCount && recommendedPlugin?.recommendation === "recommended" && (
+                  <span className="dock-badge accent" title={recommendedPlugin.name}>推荐</span>
+                )}
                 {item.id === "plugins" && pendingComponentsCount > 0 && (
                   <span className="dock-badge danger" title={`有 ${pendingComponentsCount} 项必装基础组件尚未安装`}>
                     {pendingComponentsCount}
@@ -460,8 +559,14 @@ export const App: React.FC = () => {
       </aside>
 
       {/* Main Column: Whisper-Quiet Topbar + Airy Workspace + Slim Telemetry Bar */}
-      <div className="main-col">
+      <div className="main-col" ref={contentColumn}>
         <header className="topbar">
+          <button ref={menuToggle} className="nav-trigger icon-btn" type="button"
+            aria-controls="factory-navigation" aria-expanded={navVisible} aria-label="打开导航" onClick={() => setNavVisible(true)}>
+            <svg width="21" height="21" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <path d="M4 6h16M4 12h16M4 18h11" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round"/>
+            </svg>
+          </button>
           <div className="topbar-pill-cluster no-drag">
             <button
               type="button"
@@ -527,15 +632,15 @@ export const App: React.FC = () => {
               </button>
             )}
 
-            {updateInfo?.has_update && (
+            {(updateInfo?.has_update || updateInfo?.manual_update) && (
               <button
                 type="button"
                 className="topbar-update-pill"
-                onClick={() => setTab("profile")}
-                title={`发现新版本 v${updateInfo.latest_version}，点击前往一键更新`}
+                onClick={() => setUpdateOpen(true)}
+                title="查看软件更新"
               >
                 <IconDownload size={12} />
-                <span>新版 v{updateInfo.latest_version}</span>
+                <span>{updateInfo.has_update ? `新版 v${updateInfo.latest_version}` : `手动下载 v${updateInfo.manual_update?.version}`}</span>
               </button>
             )}
 
@@ -569,6 +674,7 @@ export const App: React.FC = () => {
               <ChatView
                 runtime={runtime}
                 activeMode={activeMode}
+                onStarted={(status, mode) => { setActiveMode(mode); setRuntime(status); refreshLive(); }}
                 edition={edition}
                 apiKey={tunnel?.api_key || ""}
                 onOpenLoadModal={() => handleOpenLoadModal()}
@@ -612,11 +718,15 @@ export const App: React.FC = () => {
                 onLoadModelClick={(id) => handleOpenLoadModal(id)}
                 onEject={handleEject}
                 onOpenMediaTab={openMediaTab}
-                onNavigateDiscover={() => setTab("discover")}
+                onNavigateDiscover={(model) => {
+                  setRepairModel(model ?? null);
+                  setTab("discover");
+                }}
               />
             )}
             {tab === "discover" && (
               <DiscoverView
+                repairModel={repairModel}
                 edition={edition}
                 downloads={downloads}
                 onOpenMediaTab={openMediaTab}
@@ -667,8 +777,7 @@ export const App: React.FC = () => {
                 isRemote={isRemote}
                 theme={theme}
                 initialUpdateInfo={updateInfo}
-                autoCheckUpdateNonce={updateCheckNonce}
-                onUpdateInfoChange={setUpdateInfo}
+                onCheckUpdate={() => setUpdateOpen(true)}
                 onToggleTheme={toggleTheme}
                 onRefreshAll={() => {
                   checkAccountGate();
@@ -712,7 +821,7 @@ export const App: React.FC = () => {
                       <div style={{ width: `${vramPct}%` }} />
                     </span>
                   </span>
-                  {hardware?.gpus.map(g => <span key={g.index} title={g.name}>GPU {g.index} · {g.utilization_pct}% · {g.temperature_c}°C</span>)}
+                  {hardware?.gpus.map(g => <span key={g.index} title={g.name}>GPU {g.index} · {g.utilization_pct}% · {g.temperature_c > 0 ? g.temperature_c + "°C" : "—"}{g.thermal_slowdown === true && " · 温度降频"}</span>)}
                 </>
               )
             ) : (
@@ -756,6 +865,7 @@ export const App: React.FC = () => {
         </footer>
       </div>
 
+      {updateDialog}
       <LoadModelModal
         open={loadModalOpen}
         onClose={() => setLoadModalOpen(false)}

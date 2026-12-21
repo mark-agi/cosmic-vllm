@@ -9,6 +9,10 @@ const path = require("node:path");
  * native rcedit handles PE resources; we still verify/normalize VersionInfo safely.
  */
 module.exports = async function afterPack(context) {
+  require("./channelRuntime.cjs").stageChannelRuntime(context);
+  if (context.electronPlatformName === "linux") {
+    require("./stageTurbo.cjs").stageTurbo(context.appOutDir);
+  }
   if (context.electronPlatformName === "darwin") {
     const appPath = path.join(context.appOutDir, `${context.packager.appInfo.productFilename}.app`);
     const resDir = path.join(appPath, "Contents", "Resources");

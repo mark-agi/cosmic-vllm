@@ -3,8 +3,8 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import gsap from "gsap";
 import { useGSAP } from "@gsap/react";
 import { loginInBrowser } from "../lib/browserLogin";
-import { api, fmtBytes, getApiBase } from "../lib/api";
-import type { AppEdition, AppUpdateCheckResult, AppUpdateStatus, CosmicProfilePayload, NavTab } from "../types";
+import { api, getApiBase } from "../lib/api";
+import type { AppEdition, AppUpdateCheckResult, CosmicProfilePayload, NavTab } from "../types";
 import {
   IconAlertTriangle,
   IconBolt,
@@ -28,8 +28,7 @@ interface Props {
   isRemote: boolean;
   theme: "light" | "dark";
   initialUpdateInfo?: AppUpdateCheckResult | null;
-  autoCheckUpdateNonce?: number;
-  onUpdateInfoChange?: (info: AppUpdateCheckResult | null) => void;
+  onCheckUpdate: () => void;
   onToggleTheme: () => void;
   onRefreshAll: () => void;
   onLogout: () => void;
@@ -40,9 +39,8 @@ export const ProfileView: React.FC<Props> = ({
   edition,
   isRemote,
   theme,
-  initialUpdateInfo = null,
-  autoCheckUpdateNonce = 0,
-  onUpdateInfoChange,
+  initialUpdateInfo: updateInfo = null,
+  onCheckUpdate,
   onToggleTheme,
   onRefreshAll,
   onLogout,
@@ -81,13 +79,6 @@ export const ProfileView: React.FC<Props> = ({
   const [autoRestoreModel, setAutoRestoreModel] = useState<boolean>(true);
   const [lastLoadedName, setLastLoadedName] = useState<string>("");
   const [savingPref, setSavingPref] = useState<string>("");
-  const [updateInfo, setUpdateInfo] = useState<AppUpdateCheckResult | null>(initialUpdateInfo);
-  const [updateChecking, setUpdateChecking] = useState<boolean>(false);
-  const [updateStatus, setUpdateStatus] = useState<AppUpdateStatus | null>(null);
-  const [updateMsg, setUpdateMsg] = useState<string>("");
-  const [autoInstallAfterDownload, setAutoInstallAfterDownload] = useState<boolean>(false);
-  const autoInstallTriggeredRef = useRef<boolean>(false);
-
   const hasDesktopBridge = typeof window !== "undefined" && Boolean(window.cosmic?.getDesktopPrefs);
 
   const loadDesktopPrefs = useCallback(async () => {
@@ -110,66 +101,7 @@ export const ProfileView: React.FC<Props> = ({
     } catch {
       /* noop */
     }
-    try {
-      const st = await api.appUpdateStatus();
-      if (st && st.status !== "idle") setUpdateStatus(st);
-    } catch {
-      /* noop */
-    }
   }, []);
-
-  const handleCheckUpdate = useCallback(async () => {
-    setUpdateChecking(true);
-    setUpdateMsg("");
-    try {
-      const res = await api.appUpdateCheck(edition);
-      setUpdateInfo(res);
-      onUpdateInfoChange?.(res);
-      setUpdateMsg(res.message || (res.has_update ? `发现新版本 v${res.latest_version}` : `当前已是最新版本 v${res.current_version}`));
-    } catch (e) {
-      setUpdateMsg(`检查更新失败：${e instanceof Error ? e.message : String(e)}`);
-    } finally {
-      setUpdateChecking(false);
-    }
-  }, [edition, onUpdateInfoChange]);
-
-  const handleDownloadUpdate = async () => {
-    if (!updateInfo?.download_url) {
-      setUpdateMsg("当前更新源未提供直链安装包，请稍后重试检查更新。");
-      return;
-    }
-    setUpdateMsg("正在下载并校验更新包，验证成功后将启动安装流程…");
-    autoInstallTriggeredRef.current = false;
-    setAutoInstallAfterDownload(true);
-    try {
-      const st = await api.appUpdateDownload({
-        download_url: updateInfo.download_url,
-        mirrors: updateInfo.mirrors || [],
-        version: updateInfo.latest_version,
-        filename: updateInfo.filename,
-        sha256: updateInfo.sha256,
-      });
-      setUpdateStatus(st);
-    } catch (e) {
-      setAutoInstallAfterDownload(false);
-      setUpdateMsg(`启动下载失败：${e instanceof Error ? e.message : String(e)}`);
-    }
-  };
-
-  const handleInstallDownloadedUpdate = useCallback(async () => {
-    if (!updateStatus?.file_path || !updateStatus.sha256_verified) return;
-    if (window.cosmic?.openUpdateInstaller) {
-      setUpdateMsg("正在复核安装包，请稍候…");
-      const res = await window.cosmic.openUpdateInstaller(updateStatus.file_path);
-      if (!res.ok) {
-        setUpdateMsg(`应用更新失败：${res.error || "未知错误"}`);
-      } else {
-        setUpdateMsg("已启动安装流程，请按系统提示完成更新。");
-      }
-    } else {
-      setUpdateMsg(`安装包已就绪：${updateStatus.file_path}`);
-    }
-  }, [updateStatus?.file_path, updateStatus?.sha256_verified]);
 
   const handleToggleDesktopPref = async (key: "close_to_tray" | "auto_start" | "auto_restore_last_model", nextVal: boolean) => {
     setSavingPref(key);
@@ -226,40 +158,6 @@ export const ProfileView: React.FC<Props> = ({
     void loadProfile();
     void loadDesktopPrefs();
   }, [loadProfile, loadDesktopPrefs]);
-
-  useEffect(() => {
-    if (initialUpdateInfo) setUpdateInfo(initialUpdateInfo);
-  }, [initialUpdateInfo]);
-
-  useEffect(() => {
-    if (autoCheckUpdateNonce > 0) {
-      void handleCheckUpdate();
-    }
-  }, [autoCheckUpdateNonce, handleCheckUpdate]);
-
-  useEffect(() => {
-    if (updateStatus?.status !== "downloading") return;
-    const t = window.setInterval(() => {
-      api.appUpdateStatus().then(setUpdateStatus).catch(() => {});
-    }, 700);
-    return () => window.clearInterval(t);
-  }, [updateStatus?.status]);
-
-  // True 1-click flow: once verified download finishes, trigger in-place upgrade & relaunch automatically
-  useEffect(() => {
-    if (
-      autoInstallAfterDownload &&
-      !autoInstallTriggeredRef.current &&
-      updateStatus?.status === "ready" &&
-      updateStatus.sha256_verified &&
-      updateStatus.file_path &&
-      window.cosmic?.openUpdateInstaller
-    ) {
-      autoInstallTriggeredRef.current = true;
-      setAutoInstallAfterDownload(false);
-      void handleInstallDownloadedUpdate();
-    }
-  }, [autoInstallAfterDownload, updateStatus?.status, updateStatus?.file_path, handleInstallDownloadedUpdate]);
 
   useGSAP(
     () => {
@@ -337,8 +235,8 @@ export const ProfileView: React.FC<Props> = ({
     else setReauthBusy(true);
     setToast(null);
     try {
-      await loginInBrowser(site, task.signal, switching);
-      if (task.signal.aborted) return;
+      const done = await loginInBrowser(site, task.signal, switching);
+      if (!done || task.signal.aborted) return;
       setToast({ ok: true, msg: switching ? "已切换到" + (site === "cn" ? "牛来 API" : "CosmicAPI") : "已重新授权" });
       onRefreshAll();
       void loadProfile();
@@ -560,9 +458,9 @@ export const ProfileView: React.FC<Props> = ({
               </div>
             </div>
             <div className="kpi-tile" style={{ padding: "10px 12px" }}>
-              <div className="kpi-label">算力绑定</div>
+              <div className="kpi-label">设备连接</div>
               <div style={{ fontWeight: 600, fontSize: 13.5, marginTop: 3, color: profile?.channel_bound ? "var(--ok)" : "var(--warn)" }}>
-                {profile?.channel_bound ? "已绑定云端" : "未绑定"}
+                {profile?.channel_bound ? "在线" : "未连接"}
               </div>
             </div>
           </div>
@@ -981,14 +879,14 @@ export const ProfileView: React.FC<Props> = ({
           <div>
             <div style={{ fontWeight: 600, fontSize: 15, display: "flex", alignItems: "center", gap: 7 }}>
               <IconDownload size={16} />
-              后台运行、自启动与自动更新
+              后台运行与软件更新
             </div>
             <div style={{ fontSize: 12.5, color: "var(--ink-muted)", marginTop: 2 }}>
-              关窗不中断本地 API 与内网穿透，支持开机后台自启、模型自动恢复与客户端一键热更新
+              关窗后保留本地服务，可设置开机启动和模型恢复。
             </div>
           </div>
           <span className="tag" style={{ fontFamily: "var(--font-mono)" }}>
-            v{updateInfo?.current_version || buildVersion} · {edition === "macos" ? "macOS" : edition === "linux" ? "Linux" : "Windows"}
+            v{buildVersion} · {edition === "macos" ? "macOS" : edition === "linux" ? "Linux" : "Windows"}
           </span>
         </div>
 
@@ -1065,103 +963,16 @@ export const ProfileView: React.FC<Props> = ({
           </div>
         </div>
 
-        {/* In-App Update Bar */}
-        <div
-          className="glass-card-subtle"
-          style={{
-            padding: "14px 16px",
-            display: "flex",
-            flexDirection: "column",
-            gap: 10,
-            borderColor: updateInfo?.has_update ? "var(--accent-border)" : undefined,
-          }}
-        >
-          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
-            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-              <span style={{ fontWeight: 600, fontSize: 13.5, color: "var(--ink)" }}>客户端热更新</span>
-              {updateInfo?.has_update ? (
-                <span className="tag cyan">发现新版本 v{updateInfo.latest_version}</span>
-              ) : (
-                <span className="tag">当前 v{updateInfo?.current_version || buildVersion}</span>
-              )}
-              {updateMsg && (
-                <span style={{ fontSize: 12, color: updateInfo?.has_update ? "var(--accent)" : "var(--ink-secondary)" }}>
-                  {updateMsg}
-                </span>
-              )}
-            </div>
-
-            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-              <button
-                type="button"
-                className="btn btn-sm"
-                disabled={updateChecking}
-                onClick={() => void handleCheckUpdate()}
-              >
-                <IconRefresh size={13} />
-                {updateChecking ? "正在检查…" : "检查更新"}
-              </button>
-
-              {updateInfo?.has_update && updateStatus?.status !== "downloading" && updateStatus?.status !== "ready" && (
-                <button type="button" className="btn btn-primary btn-sm" onClick={() => void handleDownloadUpdate()}>
-                  <IconDownload size={13} />
-                  一键更新到 v{updateInfo.latest_version}
-                </button>
-              )}
-
-              {updateStatus?.status === "ready" && (
-                <button type="button" className="btn btn-primary btn-sm" onClick={() => void handleInstallDownloadedUpdate()}>
-                  <IconCheck size={13} />
-                  立即原地重启更新
-                </button>
-              )}
-
-              {hasDesktopBridge && (
-                <button type="button" className="btn btn-sm" onClick={() => window.cosmic?.hideToTray?.()}>
-                  最小化到托盘
-                </button>
-              )}
-            </div>
-          </div>
-
-          {updateInfo?.has_update && updateInfo.release_notes && (
-            <div
-              style={{
-                fontSize: 12.5,
-                lineHeight: 1.6,
-                color: "var(--ink-secondary)",
-                whiteSpace: "pre-wrap",
-                padding: "8px 10px",
-                borderRadius: 10,
-                background: "var(--surface-panel)",
-                border: "1px solid var(--line)",
-              }}
-            >
-              {updateInfo.release_notes}
-            </div>
-          )}
-
-          {updateStatus && (updateStatus.status === "downloading" || updateStatus.status === "error" || updateStatus.status === "ready") && (
-            <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-              <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12, fontFamily: "var(--font-mono)", color: "var(--ink-secondary)" }}>
-                <span>
-                  {updateStatus.status === "downloading"
-                    ? `正在下载 ${updateStatus.filename || "更新包"}…`
-                    : updateStatus.status === "ready"
-                      ? `更新包已就绪：${updateStatus.filename}`
-                      : updateStatus.error}
-                </span>
-                <span>
-                  {updateStatus.progress}%
-                  {updateStatus.speed_bps > 0 && updateStatus.status === "downloading"
-                    ? ` · ${fmtBytes(updateStatus.speed_bps)}/s`
-                    : ""}
-                </span>
-              </div>
-              <div className="progress-track">
-                <div className="progress-fill" style={{ width: `${Math.max(4, Math.min(100, updateStatus.progress || 0))}%` }} />
-              </div>
-            </div>
+        <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
+          <button type="button" className="btn btn-sm" onClick={onCheckUpdate}>
+            <IconRefresh size={13} /> 检查更新
+          </button>
+          {updateInfo?.has_update && <span className="tag cyan">可更新至 v{updateInfo.latest_version}</span>}
+          {updateInfo?.manual_update && <span className="tag">手动下载 v{updateInfo.manual_update.version}</span>}
+          {hasDesktopBridge && (
+            <button type="button" className="btn btn-sm" onClick={() => window.cosmic?.hideToTray?.()}>
+              最小化到托盘
+            </button>
           )}
         </div>
       </section>
@@ -1222,7 +1033,7 @@ export const ProfileView: React.FC<Props> = ({
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
             <div style={{ fontWeight: 600, fontSize: 15, display: "flex", alignItems: "center", gap: 7 }}>
               <IconCloud size={16} />
-              当前算力节点绑定状态
+              远程管理
             </div>
             <span className={`tag ${profile?.tunnel_connected ? "ok" : "warn"}`}>
               {profile?.tunnel_connected ? "内网穿透在线" : "穿透未连接"}
@@ -1231,7 +1042,7 @@ export const ProfileView: React.FC<Props> = ({
 
           <div style={{ display: "flex", flexDirection: "column", gap: 6, fontSize: 12.5, color: "var(--ink-secondary)" }}>
             <div>
-              节点名称：<strong style={{ color: "var(--ink)" }}>{profile?.channel?.channel_name || "本机奇点工厂节点"}</strong>
+              节点名称：<strong style={{ color: "var(--ink)" }}>{profile?.channel_label || "奇点工厂"}</strong>
             </div>
             <div style={{ fontFamily: "var(--font-mono)", fontSize: 12 }}>
               设备标识：{profile?.device_id || "—"}
@@ -1246,7 +1057,7 @@ export const ProfileView: React.FC<Props> = ({
           <div style={{ marginTop: "auto", display: "flex", gap: 8, flexWrap: "wrap" }}>
             <button type="button" className="btn" onClick={() => onNavigate("developer")}>
               <IconLock size={14} />
-              管理网关密钥 / 远程 PIN 码
+              管理设备与密码
             </button>
             <button type="button" className="btn" onClick={() => onNavigate("plugins")}>
               <IconShield size={14} />

@@ -29,6 +29,7 @@ def probe(monkeypatch):
     monkeypatch.setattr(hw, "_NVSMI_DEGRADED", False)
     monkeypatch.setattr(hw, "_resolve_nvidia_smi", lambda: "nvidia-smi")
     monkeypatch.setattr(hw, "_kernel_flavor", lambda: state.kernel)
+    monkeypatch.setattr(hw, "_linux_proc_driver_version", lambda: None)
     monkeypatch.setattr(hw, "query_disks", lambda paths: [])
     monkeypatch.setattr(hw, "query_ram", lambda: {"total_gib": 64.0})
     monkeypatch.setattr(hw, "query_cpu_model", lambda: "test")
@@ -201,3 +202,15 @@ def test_malformed_bus_is_incomplete(probe):
     probe.smi = subprocess.CalledProcessError(9, "nvidia-smi")
     snap = hw.get_hardware_snapshot(force=True)
     assert not snap["gpu_inventory_complete"]
+
+
+def test_installed_module_without_working_smi_does_not_admit_a_gpu(probe, monkeypatch):
+    from cosmicvllm.drivers import driver_ready
+
+    monkeypatch.setattr(hw, "_linux_proc_driver_version", lambda: "580.196.07")
+    probe.smi = subprocess.CalledProcessError(9, "nvidia-smi")
+    snap = hw.get_hardware_snapshot(force=True)
+    assert snap["driver_installed"] and snap["driver_version"] == "580.196.07"
+    assert len(snap["unavailable_gpus"]) == 1 and not snap["gpus"]
+    assert not driver_ready(snap, "linux")
+    assert not snap["hyper_core_target"]

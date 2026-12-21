@@ -261,7 +261,7 @@ MULTIMODAL_MODELS: list[dict[str, Any]] = [
         "license": "Apache-2.0",
         "tags": ["MoE电影质感", "物理运镜天花板", "大显存/多卡推荐"],
         "summary": "开源视频生成画质与物理一致性天花板，开启显存自动分层后 24GB 显存/48GB Mac 可本地跑通。",
-        "modes": ["t2v", "i2v"],
+        "modes": ["t2v"],
         "default_size": "1280x720",
     },
     {
@@ -428,6 +428,14 @@ def _model_meta(model_id: str) -> dict[str, Any] | None:
         if m["id"].lower() == mid or m["name"].lower() == mid:
             return m
     return None
+
+
+def _video_frame_plan(model: str, seconds: int, requested_fps: int) -> tuple[int, int]:
+    """Respect the 121-frame budget and VAE stride. Trim padding on export."""
+    fps = min(requested_fps, 120 // seconds)
+    stride = 8 if model == "cosmic-video-ltx" else 4
+    frames = ((seconds * fps - 1 + stride - 1) // stride) * stride + 1
+    return fps, frames
 
 
 def _is_apple_silicon() -> bool:
@@ -679,7 +687,8 @@ class MediaStudioManager:
         if engine_id == "image":
             return bool({"mflux", "diffusers"} & existing)
         if engine_id == "video":
-            return bool(("mlx_video" in existing) or ("diffusers" in existing and "torch" in existing))
+            required = {"diffusers", "torch", "transformers", "accelerate", "pil", "imageio", "imageio_ffmpeg"}
+            return required.issubset(existing)
         if engine_id == "speech":
             return bool({"mlx_audio", "mlx_whisper", "kokoro_onnx", "faster_whisper", "qwen_tts"} & existing)
         if engine_id == "digital_human":
@@ -872,7 +881,7 @@ class MediaStudioManager:
                     pkgs = ["pillow", "numpy", "huggingface_hub", "torch", "diffusers>=0.32.0", "transformers", "accelerate", "sentencepiece", "safetensors"]
                     optional_accel_pkgs = ["nunchaku", "sageattention", "para-attn"]
             elif engine_id == "video":
-                pkgs = ["imageio-ffmpeg", "imageio", "pillow", "numpy", "huggingface_hub", "torch", "diffusers>=0.32.0", "transformers", "accelerate", "sentencepiece", "ftfy"]
+                pkgs = ["imageio-ffmpeg", "imageio", "pillow", "numpy", "huggingface_hub", "torch", "diffusers>=0.36.0", "transformers", "accelerate", "sentencepiece", "ftfy"]
                 if not is_mac:
                     optional_accel_pkgs = ["sageattention", "para-attn"]
             elif engine_id == "speech":
@@ -1838,18 +1847,23 @@ print("PROGRESS 100 图片生成完成！", flush=True)
         clean_prompt = (prompt or "").strip()
         if not clean_prompt:
             raise ValueError("视频提示词 prompt 不能为空")
-        meta = _model_meta(model) or _model_meta("cosmic-video-wan21-1.3b")
-        assert meta is not None
+        meta = _model_meta(model)
+        if not meta or meta["engine_id"] != "video":
+            raise ValueError("未找到指定的视频模型，请从视频模型列表选择。")
+        mode = "i2v" if image_base64 else "t2v"
+        if mode not in meta["modes"]:
+            raise ValueError("该模型只支持文生视频，请选择支持图生视频的模型。")
         task_id = f"vid_{uuid.uuid4().hex[:10]}"
         w, h = 832, 480
         m_sz = re.match(r"^\s*(\d+)\s*[xX×]\s*(\d+)\s*$", size or "")
         if m_sz:
-            w = max(256, min(1920, (int(m_sz.group(1)) // 16) * 16))
-            h = max(256, min(1080, (int(m_sz.group(2)) // 16) * 16))
+            multiple = 32 if meta["id"] in ("cosmic-video-ltx", "cosmic-video-wan22-5b") else 16
+            w = max(256, min(1920, int(m_sz.group(1)))) // multiple * multiple
+            h = max(256, min(1080, int(m_sz.group(2)))) // multiple * multiple
         sec_clamped = max(1, min(10, int(seconds or 3)))
-        fps_clamped = max(8, min(30, int(fps or 16)))
+        requested_fps = max(8, min(30, int(fps or 16)))
+        fps_clamped, num_frames = _video_frame_plan(meta["id"], sec_clamped, requested_fps)
         steps_clamped = max(4, min(60, int(steps or 24)))
-        mode = "i2v" if image_base64 else "t2v"
 
         task_dir = self.outputs_dir / task_id
         task_dir.mkdir(parents=True, exist_ok=True)
@@ -1870,7 +1884,9 @@ print("PROGRESS 100 图片生成完成！", flush=True)
             "width": w,
             "height": h,
             "seconds": sec_clamped,
+            "requested_fps": requested_fps,
             "fps": fps_clamped,
+            "num_frames": num_frames,
             "steps": steps_clamped,
             "guidance_scale": float(guidance_scale or 5.0),
             "seed": int(seed) if seed is not None else int(time.time()) % 1000000,
@@ -1917,13 +1933,6 @@ print("PROGRESS 100 图片生成完成！", flush=True)
             return
         try:
             self._update_task(task_id, status="in_progress", progress=5, stage="检查视频生成引擎环境…")
-            if auto_eject_llm and self._on_eject_llm:
-                try:
-                    self._on_eject_llm()
-                    self._update_task(task_id, log_line="已自动卸载文本推理模型以释放显存/统一内存")
-                except Exception:
-                    pass
-
             video_py = _venv_python(self._engine_venv("video"))
             if not video_py.is_file() or not self._is_engine_installed("video"):
                 raise RuntimeError("请先在「引擎与组件」或「多模态工坊」一键安装「Cosmic 视频生成引擎」。")
@@ -1931,15 +1940,21 @@ print("PROGRESS 100 图片生成完成！", flush=True)
             if not self._is_model_downloaded(meta):
                 raise RuntimeError(f"视频模型「{meta['name']}」尚未下载，请先在「模型广场」一键下载权重。")
 
+            if auto_eject_llm and self._on_eject_llm:
+                try:
+                    self._on_eject_llm()
+                    self._update_task(task_id, log_line="已自动卸载文本推理模型以释放显存/统一内存")
+                except Exception:
+                    pass
+
             out_mp4 = t["output_path"]
-            num_frames = max(17, min(121, int(t["seconds"]) * int(t["fps"]) + 1))
-            num_frames = ((num_frames - 1) // 4) * 4 + 1
+            num_frames = t["num_frames"]
             is_ltx = "ltx" in meta["id"].lower()
 
             runner_py = Path(out_mp4).parent / "run_video.py"
             runner_py.write_text(
                 f"""import os, sys, torch
-from PIL import Image
+from PIL import Image, ImageOps
 from diffusers.utils import export_to_video
 
 model_dir = {str(model_dir)!r}
@@ -2028,11 +2043,15 @@ kwargs = dict(
     callback_on_step_end=_cb,
 )
 if in_img:
-    kwargs["image"] = Image.open(in_img).convert("RGB").resize((w, h))
+    with Image.open(in_img) as source:
+        kwargs["image"] = ImageOps.fit(ImageOps.exif_transpose(source).convert("RGB"), (w, h), Image.Resampling.LANCZOS)
 
 print("PROGRESS 20 开始视频扩散渲染…", flush=True)
 result = pipe(**kwargs)
-frames = result.frames[0]
+target_frames = fps * {int(t['seconds'])}
+frames = result.frames[0][:target_frames]
+if len(frames) < target_frames:
+    raise RuntimeError("视频帧数不足，无法生成指定时长。")
 print("PROGRESS 94 正在编码导出 MP4…", flush=True)
 export_to_video(frames, out_mp4, fps=fps)
 print("PROGRESS 100 视频生成完成！", flush=True)
@@ -2347,6 +2366,8 @@ print("PROGRESS 100 视频生成完成！", flush=True)
             "prompt": t.get("prompt") or t.get("text") or "",
             "size": t.get("size") or "",
             "seconds": t.get("seconds") or t.get("duration_s") or 0,
+            **({"fps": t["fps"], "requested_fps": t.get("requested_fps", t["fps"])}
+               if t.get("kind") == "video" and "fps" in t else {}),
             "status": t.get("status") or "queued",
             "progress": int(t.get("progress") or 0),
             "stage": t.get("stage") or "",

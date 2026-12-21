@@ -5,13 +5,14 @@ import json
 import os
 import platform
 import re
-import struct
 import threading
 import time
 from pathlib import Path
 from typing import Any
 
 from .config import default_data_dir
+from .gguf import (AUXILIARY_MESSAGE, DFLASH_MESSAGE, has_dflash_header, is_dflash_architecture,
+                   is_gguf_sidecar, read_gguf_metadata)
 from .hardware import evaluate_model_fit
 from .hub import guess_is_moe, infer_model_vendor, parse_quant, resolve_official_avatar
 
@@ -31,165 +32,6 @@ _DRIVE_MODEL_HINTS: tuple[str, ...] = (
 
 SHARD_RE = re.compile(r"^(.+)-(\d{5})-of-(\d{5})\.gguf$", re.IGNORECASE)
 PARAM_RE = re.compile(r"(\d+(?:\.\d+)?)\s*[Bb](?:[-_ ]?A(\d+(?:\.\d+)?)[Bb])?", re.IGNORECASE)
-
-_GGUF_META_CACHE: dict[tuple[str, int, int], dict[str, Any]] = {}
-_GGUF_SCALAR_FMTS: dict[int, tuple[str, int]] = {
-    0: ("<B", 1),
-    1: ("<b", 1),
-    2: ("<H", 2),
-    3: ("<h", 2),
-    4: ("<I", 4),
-    5: ("<i", 4),
-    6: ("<f", 4),
-    7: ("<?", 1),
-    10: ("<Q", 8),
-    11: ("<q", 8),
-    12: ("<d", 8),
-}
-
-
-def read_gguf_metadata(path: str) -> dict[str, Any]:
-    """Fast (<3ms) pure-Python GGUF v2/v3 header reader for exact MoE/layer/KV/context planning."""
-    try:
-        st = os.stat(path)
-    except OSError:
-        return {}
-    key = (os.path.normcase(os.path.abspath(path)), int(st.st_mtime), int(st.st_size))
-    cached = _GGUF_META_CACHE.get(key)
-    if cached is not None:
-        return dict(cached)
-
-    meta: dict[str, Any] = {}
-    try:
-        with open(path, "rb") as f:
-            if f.read(4) != b"GGUF":
-                return {}
-            hdr = f.read(20)
-            if len(hdr) < 20:
-                return {}
-            version, _n_tensors, n_kv = struct.unpack("<IQQ", hdr)
-            if version not in (2, 3) or n_kv > 4096:
-                return {}
-
-            def _read_str() -> str:
-                raw_len = f.read(8)
-                if len(raw_len) < 8:
-                    raise EOFError
-                n = struct.unpack("<Q", raw_len)[0]
-                if n > 8 * 1024 * 1024:
-                    raise ValueError("gguf string too large")
-                return f.read(n).decode("utf-8", errors="replace")
-
-            def _skip_or_read(vt: int, keep: bool) -> Any:
-                if vt in _GGUF_SCALAR_FMTS:
-                    fmt, sz = _GGUF_SCALAR_FMTS[vt]
-                    raw = f.read(sz)
-                    if len(raw) < sz:
-                        raise EOFError
-                    return struct.unpack(fmt, raw)[0] if keep else None
-                if vt == 8:
-                    raw_len = f.read(8)
-                    if len(raw_len) < 8:
-                        raise EOFError
-                    n = struct.unpack("<Q", raw_len)[0]
-                    if n > 16 * 1024 * 1024:
-                        raise ValueError("gguf string too large")
-                    if keep and n <= 1024:
-                        return f.read(n).decode("utf-8", errors="replace")
-                    f.seek(n, 1)
-                    return None
-                if vt == 9:
-                    raw_arr = f.read(12)
-                    if len(raw_arr) < 12:
-                        raise EOFError
-                    et, cnt = struct.unpack("<IQ", raw_arr)
-                    if cnt > 2_000_000:
-                        raise ValueError("gguf array too large")
-                    if et in _GGUF_SCALAR_FMTS:
-                        _, sz = _GGUF_SCALAR_FMTS[et]
-                        if keep and cnt <= 64:
-                            return [struct.unpack(_GGUF_SCALAR_FMTS[et][0], f.read(sz))[0] for _ in range(cnt)]
-                        f.seek(sz * cnt, 1)
-                        return None
-                    if et == 8:
-                        for _ in range(cnt):
-                            rl = f.read(8)
-                            if len(rl) < 8:
-                                raise EOFError
-                            f.seek(struct.unpack("<Q", rl)[0], 1)
-                        return None
-                    for _ in range(cnt):
-                        _skip_or_read(et, False)
-                    return None
-                raise ValueError(f"unsupported gguf value type {vt}")
-
-            wanted_suffixes = (
-                "general.architecture",
-                ".block_count",
-                ".context_length",
-                ".embedding_length",
-                ".attention.head_count",
-                ".attention.head_count_kv",
-                ".expert_count",
-                ".expert_used_count",
-                ".ssm.state_size",
-                ".ssm.inner_size",
-                "general.file_type",
-            )
-            raw_kv: dict[str, Any] = {}
-            for _ in range(n_kv):
-                k = _read_str()
-                vt_raw = f.read(4)
-                if len(vt_raw) < 4:
-                    break
-                vt = struct.unpack("<I", vt_raw)[0]
-                keep = any(k == w or k.endswith(w) for w in wanted_suffixes)
-                val = _skip_or_read(vt, keep)
-                if keep and val is not None:
-                    raw_kv[k] = val
-
-            arch = str(raw_kv.get("general.architecture") or "").strip().lower()
-            if arch:
-                meta["architecture"] = arch
-
-            def _pick_int(suffix: str) -> int | None:
-                for k, v in raw_kv.items():
-                    if k.endswith(suffix):
-                        if isinstance(v, list) and v:
-                            vals = [int(x) for x in v if isinstance(x, (int, float)) and int(x) > 0]
-                            return max(vals) if vals else None
-                        if isinstance(v, (int, float)):
-                            return int(v)
-                return None
-
-            bc = _pick_int(".block_count")
-            if bc:
-                meta["block_count"] = bc
-            ctx = _pick_int(".context_length")
-            if ctx:
-                meta["native_context_length"] = ctx
-            ec = _pick_int(".expert_count")
-            if ec:
-                meta["expert_count"] = ec
-            euc = _pick_int(".expert_used_count")
-            if euc:
-                meta["expert_used_count"] = euc
-            kvh = _pick_int(".attention.head_count_kv")
-            if kvh:
-                meta["kv_heads"] = kvh
-            emb = _pick_int(".embedding_length")
-            if emb:
-                meta["embedding_length"] = emb
-            ssm = _pick_int(".ssm.state_size") or _pick_int(".ssm.inner_size")
-            if ssm or any(tag in arch for tag in ("qwen35", "mamba", "jamba", "hybrid", "rwkv")):
-                meta["is_hybrid_ssm"] = True
-    except Exception:
-        pass
-
-    if len(_GGUF_META_CACHE) > 256:
-        _GGUF_META_CACHE.clear()
-    _GGUF_META_CACHE[key] = dict(meta)
-    return meta
 
 
 def _read_folder_meta(dirpath: str) -> dict[str, Any]:
@@ -340,6 +182,92 @@ def _infer_max_context(name: str, gguf_meta: dict[str, Any] | None = None, safet
     return 65536
 
 
+def _completed_sizes(tasks: list[dict[str, Any]] | None) -> dict[str, int]:
+    sizes: dict[str, int] = {}
+    for t in (tasks or []):
+        if t.get("status") == "completed" and t.get("dest_path") and t.get("total_bytes"):
+            sizes.setdefault(os.path.normcase(os.path.abspath(t["dest_path"])), int(t["total_bytes"]))
+    return sizes
+
+
+# Legacy ISTA imports may have no download history. Never trust just the
+# filenames of a split model. Full SHA-256 verification stays in downloads.
+_ISTA_MAIN_BYTES = {
+    "IQ2_S": 13386391840,
+    "Q3_K_XXS": 14460526880,
+    "Q2_K_XL": 14462927136,
+    "IQ3_XXS": 15537914144,
+    "IQ3_S": 16613949728,
+    "Q3_K": 16614736160,
+    "Q3_K_XL": 18772705568,
+    "Q4_K_S": 20924383520
+}
+_ISTA_TABLE_BYTES = (21_760_487_616, 40_960_917_696)
+_ISTA_PART = re.compile(r"Qwen4-35B-A3B-GSQ-RCO-([A-Z0-9_]+)-0000([12])-of-00002[.]gguf", re.I)
+
+
+def _ista_member_ok(path: str) -> bool:
+    match = _ISTA_PART.fullmatch(os.path.basename(path))
+    if not match:
+        return True
+    main_size = _ISTA_MAIN_BYTES.get(match[1].upper())
+    sizes = (main_size,) if match[2] == "1" else _ISTA_TABLE_BYTES
+    try:
+        with open(path, "rb") as src:
+            if main_size and os.fstat(src.fileno()).st_size not in sizes:
+                return False
+            header = src.read(24)
+            return (len(header) == 24 and header[:4] == b"GGUF"
+                    and int.from_bytes(header[4:8], "little") in (2, 3)
+                    and int.from_bytes(header[8:16], "little") > 0)
+    except OSError:
+        return False
+
+
+def check_ista_launch(path: str) -> None:
+    # A shard can be truncated or replaced between scanning and launch.
+    match = _ISTA_PART.fullmatch(os.path.basename(path))
+    if not match:
+        return
+    for number in ("1", "2"):
+        part = path[:-len(match[0])] + match[0][:match.start(2)] + number + match[0][match.end(2):]
+        if os.path.exists(part + ".state.json") or not _ista_member_ok(part):
+            raise ValueError(f"第 {number}/2 片缺失、大小或文件头不符，请在「模型库」点「修复分片」。")
+
+
+def check_model_launch(model: dict[str, Any]) -> None:
+    """Check the selected file and split members again before reusing or launching an engine."""
+    path = str(model.get("path") or "")
+    if is_dflash_architecture(model.get("architecture", "")) or has_dflash_header(path, fresh=True):
+        raise ValueError(DFLASH_MESSAGE)
+    if is_gguf_sidecar(path):
+        raise ValueError(AUXILIARY_MESSAGE)
+    check_ista_launch(path)
+    shard = SHARD_RE.fullmatch(os.path.basename(path))
+    if shard and os.path.isfile(path):
+        # Check actual siblings, not a potentially enormous count supplied by the filename.
+        with os.scandir(os.path.dirname(path) or ".") as siblings:
+            for entry in siblings:
+                if entry.name == shard[0]:
+                    continue
+                part = SHARD_RE.fullmatch(entry.name)
+                if (part and part[1] == shard[1] and part[3] == shard[3]
+                        and has_dflash_header(entry.path, fresh=True)):
+                    raise ValueError(DFLASH_MESSAGE)
+
+
+def _is_model_candidate(path: str, sizes: dict[str, int]) -> bool:
+    if is_gguf_sidecar(path) or os.path.exists(path + ".state.json"):
+        return False
+    # Older clients published short transfers using the advertised byte count.
+    expected = sizes.get(os.path.normcase(os.path.abspath(path)))
+    try:
+        return (os.path.isfile(path) and (not expected or os.path.getsize(path) == expected)
+                and not has_dflash_header(path))
+    except OSError:
+        return False
+
+
 def scan_library(
     model_dirs: list[str],
     hw: dict[str, Any],
@@ -348,6 +276,7 @@ def scan_library(
     models: list[dict[str, Any]] = []
     seen_paths: set[str] = set()
     downloads_index: dict[str, dict[str, str]] = {}
+    completed_sizes = _completed_sizes(downloads_tasks)
     for t in (downloads_tasks or []):
         fn = str(t.get("filename") or "").strip().lower()
         repo = str(t.get("repo_id") or "").strip()
@@ -434,12 +363,8 @@ def scan_library(
                     continue
                 if not low.endswith(".gguf"):
                     continue
-                if low.startswith("mmproj") or low.startswith("mtp-"):
-                    continue
-                if fn.endswith(".part"):
-                    continue
                 full = os.path.join(dirpath, fn)
-                if os.path.exists(full + ".state.json"):
+                if not _is_model_candidate(full, completed_sizes):
                     continue
                 m = SHARD_RE.match(fn)
                 if m:
@@ -487,7 +412,10 @@ def scan_library(
                     "size_bytes": total_bytes,
                     "size_gib": round(total_bytes / (1024 ** 3), 2),
                     "shards": len(group),
-                    "complete_shards": len(group) == expected_shards,
+                    "complete_shards": len(group) == expected_shards and all(
+                        index == pos and count == expected_shards and _ista_member_ok(member)
+                        for pos, (index, count, member) in enumerate(group, 1)
+                    ),
                     "has_mtp": "mtp" in (prefix + dirpath).lower() or "flash-next" in low_name,
                     "compatible_engines": engines,
                     "fit": fit,
@@ -763,6 +691,8 @@ def _scan_ollama_models(ollama_roots: list[str], hw: dict[str, Any], seen_paths:
                     display = f"{model_name}:{tag} (Ollama)" if tag and tag != "latest" else f"{model_name} (Ollama)"
                     size_bytes = os.path.getsize(blob_path)
                     gmeta = read_gguf_metadata(blob_path)
+                    if is_dflash_architecture(gmeta.get("architecture", "")):
+                        continue
                     is_moe = bool(int(gmeta.get("expert_count") or 0) > 1) or guess_is_moe(display)
                     vendor = infer_model_vendor(display)
                     found.append({
@@ -799,19 +729,37 @@ def _scan_ollama_models(ollama_roots: list[str], hw: dict[str, Any], seen_paths:
     return found
 
 
-def _scan_explicit_model_file(path: str, hw: dict[str, Any], seen_paths: set[str]) -> dict[str, Any] | None:
-    if not os.path.isfile(path):
+def _scan_explicit_model_file(
+    path: str, hw: dict[str, Any], seen_paths: set[str], completed_sizes: dict[str, int],
+) -> dict[str, Any] | None:
+    if path.lower().endswith(".part") or not _is_model_candidate(path, completed_sizes):
         return None
+    fn = os.path.basename(path)
+    dirpath = os.path.dirname(path)
+    shard = SHARD_RE.fullmatch(fn)
+    shards = 1
+    if shard:
+        # A cached path or manually imported last shard must not bypass group validation.
+        stem = shard[1]
+        shards = int(shard[3])
+        if not 1 <= int(shard[2]) <= shards:
+            return None
+        path = os.path.join(dirpath, f"{stem}-00001-of-{shards:05d}{fn[-5:]}")
     norm = os.path.normcase(os.path.abspath(path))
     if norm in seen_paths:
         return None
-    low = path.lower()
-    if low.endswith(".gguf") or _is_gguf_file_magic(path):
+    if path.lower().endswith(".gguf") or _is_gguf_file_magic(path):
+        if shard:
+            size_bytes = 0
+            for n in range(1, shards + 1):
+                member = os.path.join(dirpath, f"{stem}-{n:05d}-of-{shards:05d}{fn[-5:]}")
+                if not _is_model_candidate(member, completed_sizes) or not _ista_member_ok(member):
+                    return None
+                size_bytes += os.path.getsize(member)
+        else:
+            stem = fn[:-5] if fn.lower().endswith(".gguf") else fn
+            size_bytes = os.path.getsize(path)
         seen_paths.add(norm)
-        fn = os.path.basename(path)
-        stem = fn[:-5] if low.endswith(".gguf") else fn
-        dirpath = os.path.dirname(path)
-        size_bytes = os.path.getsize(path)
         gmeta = read_gguf_metadata(path)
         is_moe = bool(int(gmeta.get("expert_count") or 0) > 1) or guess_is_moe(stem + " " + dirpath)
         vendor = infer_model_vendor(stem + " " + dirpath)
@@ -837,7 +785,7 @@ def _scan_explicit_model_file(path: str, hw: dict[str, Any], seen_paths: set[str
             "max_context": _infer_max_context(stem, gmeta),
             "size_bytes": size_bytes,
             "size_gib": round(size_bytes / (1024 ** 3), 2),
-            "shards": 1,
+            "shards": shards,
             "complete_shards": True,
             "has_mtp": "mtp" in stem.lower(),
             "compatible_engines": ["cosmic_turbo", "cosmic_compress", "cosmic_universe", "standard"],
@@ -904,6 +852,7 @@ def scan_library_with_index(
         models.extend(_scan_ollama_models(ollama_roots, hw, seen_paths))
 
     # Reload any explicitly persisted model files/dirs outside scan_dirs
+    completed_sizes = _completed_sizes(downloads_tasks)
     valid_extra_paths: list[str] = []
     for p in idx.get("extra_paths") or []:
         if not p or not os.path.exists(p):
@@ -920,7 +869,7 @@ def scan_library_with_index(
                     seen_paths.add(mn)
                     models.append(m)
         elif os.path.isfile(p):
-            single = _scan_explicit_model_file(p, hw, seen_paths)
+            single = _scan_explicit_model_file(p, hw, seen_paths, completed_sizes)
             if single:
                 models.append(single)
 
@@ -940,7 +889,7 @@ def scan_library_with_index(
                     seen_paths.add(mn)
                     models.append(m)
         elif os.path.isfile(cpath):
-            single = _scan_explicit_model_file(cpath, hw, seen_paths)
+            single = _scan_explicit_model_file(cpath, hw, seen_paths, completed_sizes)
             if single:
                 models.append(single)
 
@@ -1140,7 +1089,7 @@ def scan_machine_models(
                                     has_config = True
                                 elif low.endswith(".safetensors"):
                                     has_safetensors = True
-                                elif (low.endswith(".gguf") and not low.startswith(("mmproj", "mtp-")) and not low.endswith(".part")) or (low.endswith(".ninfer") and not low.endswith(".part")):
+                                elif (low.endswith(".gguf") and not is_gguf_sidecar(entry.path)) or (low.endswith(".ninfer") and not low.endswith(".part")):
                                     has_gguf_or_ninfer = True
                             elif entry.is_dir(follow_symlinks=False):
                                 if depth < max_depth and not name.startswith(".") and low not in _SKIP_DIR_NAMES:

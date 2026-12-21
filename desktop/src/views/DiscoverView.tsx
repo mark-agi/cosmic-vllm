@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import gsap from "gsap";
 import { useGSAP } from "@gsap/react";
 import { api, fmtBytes, fmtCount } from "../lib/api";
@@ -7,6 +7,7 @@ import type {
   DownloadTask,
   FeaturedModel,
   HubFileItem,
+  LocalModel,
   HubFormatFilter,
   HubModelItem,
   HubSizeTier,
@@ -16,11 +17,14 @@ import type {
   MediaStudioStatus,
 } from "../types";
 import {
+  IconAlertTriangle,
+  IconModels,
+  IconSliders,
+  IconChat,
+  IconDatabase,
   IconAvatar,
-  IconBolt,
   IconCheck,
   IconDownload,
-  IconFolder,
   IconHuggingFace,
   IconImage,
   IconMic,
@@ -37,6 +41,7 @@ import {
 interface Props {
   edition: AppEdition;
   downloads: DownloadTask[];
+  repairModel?: LocalModel | null;
   onRefreshDownloads: () => void;
   onOpenMediaTab?: (subTab: "image" | "video" | "speech" | "avatar" | "engines") => void;
 }
@@ -49,20 +54,66 @@ interface DownloadGroup {
   source: string;
   repoId: string;
   title: string;
-  subtitle: string;
   tasks: DownloadTask[];
   totalFiles: number;
   completedFiles: number;
   activeFiles: number;
-  failedFiles: number;
   totalBytes: number;
   downloadedBytes: number;
   speedBps: number;
   progressPct: number;
   etaSeconds: number | null;
   status: DownloadTask["status"];
-  activeFilename: string;
   firstError: string;
+  needsWeights: string;
+}
+
+const SPLIT_GGUF = /^(.+)-(\d{5})-of-(\d{5})\.gguf$/i;
+const STORAGE_UNITS = ["B", "KiB", "MiB", "GiB", "TiB"];
+
+function weightSize(bytes: number) {
+  if (!bytes) return "大小未知";
+  const i = Math.min(STORAGE_UNITS.length - 1, Math.max(0, Math.floor(Math.log2(bytes) / 10)));
+  return (bytes / 1024 ** i).toFixed(i > 1 ? 2 : 0) + " " + STORAGE_UNITS[i];
+}
+
+// A draft can have the same quant label as a standalone weight. Check the
+// folder too, as older downloads flattened MTP/ into the model directory.
+function isDraft(path: string) {
+  const parts = path.replaceAll("\\", "/").toLowerCase().split("/");
+  const name = parts.pop() || "";
+  return name.includes(".gguf") && (
+    parts.some(p => ["mtp", "draft", "dflash", "mmproj", "imatrix", "ngram"].includes(p)) ||
+    /mmproj|imatrix|-ngram-|mtp-|-mtp\.|draft-|dflash[-_]|-dflash\./.test(name)
+  );
+}
+
+function missingPart(paths: string[]) {
+  const first = SPLIT_GGUF.exec(paths[0] || "");
+  if (!first) return false;
+  const indices = paths.map(p => SPLIT_GGUF.exec(p)).map(m => Number(m?.[2])).sort((a,b) => a-b);
+  return indices.length !== Number(first[3]) || indices.some((n,i) => n !== i+1);
+}
+
+function weightVariants(files: HubFileItem[]) {
+  const groups = new Map<string, HubFileItem[]>();
+  const safeOnly = files.every(f => f.format === "safetensors");
+  for (const file of files) {
+    const path = file.path || file.name;
+    if (isDraft(path)) continue;
+    const split = SPLIT_GGUF.exec(path);
+    const key = safeOnly ? "safetensors" : split ? split[1] + ":" + split[3] : path;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key)!.push(file);
+  }
+  return [...groups.values()].map(group => {
+    const parts = group.sort((a,b) => a.path.localeCompare(b.path));
+    const first = parts[0];
+    const split = SPLIT_GGUF.exec(first.path);
+    const label = safeOnly ? "SafeTensors" : split ? split[1].split("/").pop() : (first.name || first.path).replace(/\.gguf$/i, "");
+    const size = parts.every(p => p.size_bytes > 0) ? parts.reduce((sum,p) => sum + p.size_bytes, 0) : 0;
+    return { first, parts, label, size, safeOnly, incomplete: missingPart(parts.map(p => p.path)) };
+  }).sort((a,b) => (a.size || Infinity) - (b.size || Infinity));
 }
 
 function fmtEta(sec: number): string {
@@ -99,9 +150,9 @@ const FORMAT_OPTIONS: { id: HubFormatFilter; label: string }[] = [
   { id: "moe", label: "MoE 稀疏" },
 ];
 
-const VENDOR_OPTIONS: { id: HubVendorFilter; label: string; quickQuery?: string }[] = [
+const VENDOR_OPTIONS: { id: HubVendorFilter; label: string }[] = [
   { id: "all", label: "全部系列" },
-  { id: "qwen", label: "Qwen3", quickQuery: "Qwen3" },
+  { id: "qwen", label: "Qwen" },
   { id: "deepseek", label: "DeepSeek" },
   { id: "llama", label: "Llama" },
   { id: "gemma", label: "Gemma" },
@@ -135,7 +186,7 @@ const HubAvatar: React.FC<{ avatarUrl?: string; vendor?: string; name: string }>
   <ModelAvatar avatarUrl={avatarUrl} vendor={vendor} name={name} size={46} />
 );
 
-export const DiscoverView: React.FC<Props> = ({ edition, downloads, onRefreshDownloads, onOpenMediaTab }) => {
+export const DiscoverView: React.FC<Props> = ({ edition, downloads, repairModel, onRefreshDownloads, onOpenMediaTab }) => {
   const rootRef = useRef<HTMLDivElement | null>(null);
   const filesDialogRef = useRef<HTMLDialogElement | null>(null);
 
@@ -161,7 +212,11 @@ export const DiscoverView: React.FC<Props> = ({ edition, downloads, onRefreshDow
   const [quickToast, setQuickToast] = useState<{ ok: boolean; msg: string; repoUrl?: string } | null>(null);
   const [quickBusyId, setQuickBusyId] = useState<string | null>(null);
   const [cardErrors, setCardErrors] = useState<Record<string, string>>({});
-  const [hasSearched, setHasSearched] = useState(false);
+  const [submitted, setSubmitted] = useState("");
+  const [refresh, setRefresh] = useState(0);
+  const activeSearch = useRef<AbortController | null>(null);
+  const llmVisible = modality === "all" || modality === "llm";
+  const live = llmVisible && llmViewMode === "live";
   const reqSeqRef = useRef(0);
   const queueSectionRef = useRef<HTMLElement | null>(null);
   const toastTimerRef = useRef<number | null>(null);
@@ -173,10 +228,24 @@ export const DiscoverView: React.FC<Props> = ({ edition, downloads, onRefreshDow
   };
 
   // File picker modal state
-  const [selectedRepo, setSelectedRepo] = useState<{ source: HubSource; repoId: string; title: string; avatarUrl?: string } | null>(null);
+  const [selectedRepo, setSelectedRepo] = useState<{
+    source: HubSource; repoId: string; title: string; avatarUrl?: string; repairFile?: string;
+  } | null>(null);
+  const openedRepair = useRef<string | null>(null);
   const [files, setFiles] = useState<HubFileItem[]>([]);
   const [filesLoading, setFilesLoading] = useState(false);
   const [filesErr, setFilesErr] = useState("");
+  const filesRequest = useRef(0);
+  const repairFile = selectedRepo?.repairFile;
+  const variants = useMemo(() => {
+    const all = weightVariants(files);
+    if (!repairFile) return all;
+    // Do not silently substitute a different quant or combine look-alike subfolders.
+    const matches = all.filter(v => v.parts.some(p =>
+      (p.name || p.path.split("/").pop())?.toLowerCase() === repairFile.toLowerCase()
+    ));
+    return matches.length === 1 ? matches : [];
+  }, [files, repairFile]);
   const [dlStarting, setDlStarting] = useState<string | null>(null);
 
   useEffect(() => {
@@ -243,6 +312,7 @@ export const DiscoverView: React.FC<Props> = ({ edition, downloads, onRefreshDow
   const closeFilesDialog = () => {
     const dialog = filesDialogRef.current;
     if (dialog) dialog.returnValue = "";
+    filesRequest.current++;
     setSelectedRepo(null);
   };
 
@@ -255,109 +325,95 @@ export const DiscoverView: React.FC<Props> = ({ edition, downloads, onRefreshDow
     if (!inside) closeFilesDialog();
   };
 
-  const fetchHubModels = async (opts?: {
-    q?: string;
-    src?: HubSource;
-    sort?: HubSortKey;
-    size?: HubSizeTier;
-    fmt?: HubFormatFilter;
-    vendor?: HubVendorFilter;
-    nextPage?: number;
-    append?: boolean;
-    markSearched?: boolean;
-  }) => {
-    const targetQ = (opts?.q ?? query).trim();
-    const targetSrc = opts?.src ?? source;
-    const targetSort = opts?.sort ?? sortBy;
-    const targetSize = opts?.size ?? sizeTier;
-    const targetFmt = opts?.fmt ?? formatFilter;
-    const targetVendor = opts?.vendor ?? vendorFilter;
-    const targetPage = opts?.nextPage ?? 1;
-    const append = Boolean(opts?.append);
+  // Edits stay in the input until submit. Paging, filters and retries
+  // always refer to the query that produced the visible list.
+  const fetchHubModels = useCallback(async (nextPage = 1) => {
+    const append = nextPage > 1;
     const seq = ++reqSeqRef.current;
-
-    if (append) {
-      setLoadingMore(true);
-    } else {
-      setSearching(true);
-      setSearchErr("");
-      setSearchNotice("");
-    }
-    if (opts?.markSearched) {
-      setHasSearched(true);
-      setLlmViewMode("live");
+    activeSearch.current?.abort();
+    const request = new AbortController();
+    activeSearch.current = request;
+    const timeout = window.setTimeout(() => request.abort(), 25_000);
+    setSearchErr("");
+    setSearchNotice("");
+    setLoadingMore(append);
+    setSearching(!append);
+    if (!append) {
+      setPage(1);
+      setResults([]);
+      setHasMore(false);
+      setTotalCount(0);
     }
     try {
-      const res = await api.hubSearch(targetSrc, targetQ, targetPage, {
-        pageSize: 24,
-        sort: targetSort,
-        sizeTier: targetSize,
-        formatFilter: targetFmt,
-        vendor: targetVendor,
+      const res = await api.hubSearch(source, submitted, nextPage, {
+        pageSize: 24, sort: sortBy, sizeTier, formatFilter, vendor: vendorFilter, signal: request.signal,
       });
       if (seq !== reqSeqRef.current) return;
-      const incoming = Array.isArray(res.items) ? res.items : [];
-      setResults((prev) => {
-        if (!append) return incoming;
-        const seen = new Set(prev.map((x) => `${x.source}:${x.repo_id}`));
-        return [...prev, ...incoming.filter((x) => !seen.has(`${x.source}:${x.repo_id}`))];
+      if (!Array.isArray(res?.items) || res.source !== source || request.signal.aborted) throw new Error("Invalid search response");
+      const incoming = res.items;
+      setResults(prev => {
+        const unique = new Map((append ? prev : []).map(x => [`${x.source}:${x.repo_id}`, x] as const));
+        for (const item of incoming) unique.set(`${item.source}:${item.repo_id}`, item);
+        return [...unique.values()];
       });
-      setTotalCount(Number(res.total || incoming.length));
-      setPage(targetPage);
-      setHasMore(Boolean(res.has_more));
+      setTotalCount(Number(res.total) || incoming.length);
+      setPage(nextPage);
+      setHasMore(Boolean(res.has_more) && incoming.length > 0);
       if (res.notice) setSearchNotice(res.notice);
-    } catch (e) {
+    } catch {
       if (seq !== reqSeqRef.current) return;
-      setSearchErr(e instanceof Error ? e.message : String(e));
-      if (!append) {
-        setResults([]);
-        setHasMore(false);
-      }
+      const reason = request.signal.aborted ? "响应超时" : "暂时无法连接";
+      setSearchErr(`${sourceLabel(source)} ${reason}。${append ? "已保留当前列表。" : "可以重试或先查看本机精选。"}`);
     } finally {
+      window.clearTimeout(timeout);
       if (seq === reqSeqRef.current) {
+        activeSearch.current = null;
         setSearching(false);
         setLoadingMore(false);
       }
     }
-  };
+  }, [source, submitted, sortBy, sizeTier, formatFilter, vendorFilter]);
 
-  // Auto-load live official hub catalog on mount & whenever source or filter pills change
   useEffect(() => {
-    void fetchHubModels({ nextPage: 1, append: false });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [source, sortBy, sizeTier, formatFilter, vendorFilter]);
+    if (live) void fetchHubModels();
+    else {
+      setLoadingMore(false);
+      setSearching(false);
+      setSearchErr("");
+      setSearchNotice("");
+      setTotalCount(0);
+      setResults([]);
+      setHasMore(false);
+    }
+    return () => {
+      ++reqSeqRef.current;
+      activeSearch.current?.abort();
+      activeSearch.current = null;
+    };
+  }, [live, fetchHubModels, refresh]);
 
-  const doSearch = async (qOverride?: string, srcOverride?: HubSource) => {
-    const targetQ = (qOverride ?? query).trim();
-    const targetSrc = srcOverride ?? source;
-    await fetchHubModels({
-      q: targetQ,
-      src: targetSrc,
-      nextPage: 1,
-      append: false,
-      markSearched: Boolean(targetQ),
-    });
+  const doSearch = () => {
+    if (!llmVisible) setModality("llm");
+    setLlmViewMode("live");
+    setSubmitted(query.trim());
+    setRefresh(n => n + 1);
   };
 
-  const resetToFeatured = () => {
+  const clearFilters = (view: "featured" | "live") => {
     setQuery("");
+    setSubmitted("");
     setSortBy("default");
     setSizeTier("all");
     setFormatFilter("all");
     setVendorFilter("all");
-    setHasSearched(false);
-    setLlmViewMode("featured");
-    setSearchErr("");
-    setSearchNotice("");
+    if (!llmVisible) setModality("llm");
+    setLlmViewMode(view);
+    if (view === "live") setRefresh(n => n + 1);
   };
+  const resetToFeatured = () => clearFilters("featured");
 
-  const hasActiveFilters =
-    hasSearched ||
-    query.trim().length > 0 ||
-    sortBy !== "default" ||
-    sizeTier !== "all" ||
-    formatFilter !== "all" ||
-    vendorFilter !== "all";
+  const hasActiveFilters = Boolean(submitted || query.trim()) ||
+    sortBy !== "default" || sizeTier !== "all" || formatFilter !== "all" || vendorFilter !== "all";
 
   const quickInstallModel = async (src: HubSource, repoId: string, preferredFile = "", avatarUrl = "", webUrl = "") => {
     setQuickBusyId(repoId);
@@ -370,13 +426,8 @@ export const DiscoverView: React.FC<Props> = ({ edition, downloads, onRefreshDow
     try {
       const res = await api.hubQuickDownload(src, repoId, preferredFile, avatarUrl);
       const selected = res.selected_files || [];
-      const summary =
-        selected.length > 1
-          ? `已开始下载「${repoId}」（共 ${selected.length} 个文件），完成后将自动入库到「模型库」`
-          : selected.length === 1
-            ? `已开始下载「${selected[0].name}」（${repoId}），完成后将自动入库到「模型库」`
-            : `已开始下载「${repoId}」，完成后将自动入库到「模型库」`;
-      showToast({ ok: true, msg: summary });
+      const bytes = selected.reduce((sum, file) => sum + (file.size_bytes || 0), 0);
+      showToast({ ok: true, msg: [repoId.split("/").pop(), "已加入队列", selected.length + " 个文件", bytes && weightSize(bytes)].filter(Boolean).join(" · ") });
       onRefreshDownloads();
     } catch (e) {
       const rawMsg = e instanceof Error ? e.message : String(e);
@@ -397,13 +448,23 @@ export const DiscoverView: React.FC<Props> = ({ edition, downloads, onRefreshDow
   const groupedDownloads = useMemo<DownloadGroup[]>(() => {
     const map = new Map<string, DownloadTask[]>();
     for (const t of downloads) {
-      const key = `${t.source || "hub"}::${t.repo_id || t.filename || t.id}`;
-      const list = map.get(key);
-      if (list) list.push(t);
-      else map.set(key, [t]);
+      const split = SPLIT_GGUF.exec(t.filename);
+      const variant = t.blocked_reason || isDraft(t.filename) || (!split && isDraft((t.url || "").split("?")[0])) ? "aux"
+        : split ? split[1] + ":" + split[3] : /\.gguf$/i.test(t.filename) ? t.filename : "other";
+      const key = [t.source || "hub", t.repo_id || t.filename || t.id, variant].join("::");
+      if (!map.has(key)) map.set(key, []);
+      map.get(key)!.push(t);
     }
     const groups: DownloadGroup[] = [];
-    for (const [key, tasks] of map.entries()) {
+    for (const [key, records] of map.entries()) {
+      // The API returns newest first. Repeated downloads must not double-count a shard.
+      const byFile = new Map<string, DownloadTask>();
+      for (const record of records) if (!byFile.has(record.filename)) byFile.set(record.filename, record);
+      const tasks = Array.from(byFile.values());
+      const needsWeights = key.endsWith("::aux") ? (tasks.find(t => t.blocked_reason)?.blocked_reason || "辅助文件，需下载主模型")
+        : missingPart(tasks.map(t => t.filename)) ? "分片不全，需重新选择版本"
+        : tasks.some(t => t.status === "completed" && t.total_bytes > 0 && t.downloaded_bytes !== t.total_bytes)
+          ? "文件不完整，需重新下载" : "";
       const first = tasks[0];
       const totalFiles = tasks.length;
       const completedFiles = tasks.filter((t) => t.status === "completed").length;
@@ -451,8 +512,6 @@ export const DiscoverView: React.FC<Props> = ({ edition, downloads, onRefreshDow
 
       const repoId = first.repo_id || "";
       const title = repoId || first.filename;
-      const subtitle = totalFiles === 1 && repoId && first.filename !== repoId ? first.filename : "";
-      const activeFilename = downloadingTasks[0]?.filename || verifyingTasks[0]?.filename || "";
       const firstError = failedTasks.find((t) => t.error)?.error || tasks.find((t) => t.error)?.error || "";
 
       groups.push({
@@ -460,19 +519,17 @@ export const DiscoverView: React.FC<Props> = ({ edition, downloads, onRefreshDow
         source: first.source || "modelscope",
         repoId,
         title,
-        subtitle,
-        tasks,
+        tasks: records,
+        needsWeights,
         totalFiles,
         completedFiles,
         activeFiles,
-        failedFiles: failedTasks.length,
         totalBytes,
         downloadedBytes,
         speedBps,
         progressPct,
         etaSeconds,
         status,
-        activeFilename,
         firstError,
       });
     }
@@ -482,7 +539,8 @@ export const DiscoverView: React.FC<Props> = ({ edition, downloads, onRefreshDow
   const groupByRepo = useMemo(() => {
     const map = new Map<string, DownloadGroup>();
     for (const g of groupedDownloads) {
-      if (g.repoId) map.set(g.repoId, g);
+      if (!g.repoId || g.needsWeights) continue;
+      if (!map.has(g.repoId) || g.activeFiles > 0) map.set(g.repoId, g);
     }
     return map;
   }, [groupedDownloads]);
@@ -511,46 +569,109 @@ export const DiscoverView: React.FC<Props> = ({ edition, downloads, onRefreshDow
     }
   };
 
-  const openRepoFiles = async (src: HubSource, repoId: string, title: string, avatarUrl = "") => {
-    setSelectedRepo({ source: src, repoId, title, avatarUrl });
+  const openRepoFiles = useCallback(async (src: HubSource, repoId: string, title: string, avatarUrl = "", repairFile = "") => {
+    const request = ++filesRequest.current;
+    setSelectedRepo({ source: src, repoId, title, avatarUrl, repairFile });
     setFiles([]);
     setFilesErr("");
     setFilesLoading(true);
     try {
       const res = await api.hubFiles(src, repoId);
-      setFiles(res.files);
+      if (request === filesRequest.current && res.repo_id === repoId) setFiles(res.files);
     } catch (e) {
-      setFilesErr(e instanceof Error ? e.message : String(e));
+      if (request === filesRequest.current) setFilesErr(e instanceof Error ? e.message : String(e));
     } finally {
-      setFilesLoading(false);
+      if (request === filesRequest.current) setFilesLoading(false);
     }
-  };
+  }, []);
 
-  const startFileDownload = async (file: HubFileItem) => {
-    if (!selectedRepo) return;
+  useEffect(() => {
+    if (!repairModel || openedRepair.current === repairModel.id) return;
+    openedRepair.current = repairModel.id;
+    const filename = repairModel.path.replaceAll("\\", "/").split("/").pop() || "";
+    const prior = downloads.find(t => t.dest_path === repairModel.path) ||
+      downloads.find(t => t.filename === filename && t.repo_id === repairModel.repo_id);
+    const repo = repairModel.repo_id || prior?.repo_id ||
+      (/^Qwen4-35B-A3B-GSQ-RCO-[A-Z0-9_]+-\d{5}-of-00002\.gguf$/i.test(filename)
+        ? "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF" : "");
+    if (!/^[\w.-]+\/[\w.-]+$/.test(repo) || !SPLIT_GGUF.test(filename)) {
+      // Never send a user's local path or an inferred private filename to a public hub.
+      setQuery(repairModel.name);
+      showToast({ ok: false, msg: "未找到原仓库。请核对搜索词，再选择相同的量化版本。" });
+      return;
+    }
+    const src = prior?.source === "huggingface" ? "huggingface" : "modelscope";
+    setSource(src);
+    void openRepoFiles(src, repo, repo, repairModel.avatar_url || "", filename);
+  }, [repairModel, downloads, openRepoFiles]);
+
+  const startFileDownload = async ({ first: file, incomplete, safeOnly, size }: typeof variants[number]) => {
+    if (!selectedRepo || dlStarting || incomplete) return;
+    const request = filesRequest.current;
+    const { source: src, repoId, avatarUrl } = selectedRepo;
     setDlStarting(file.path);
+    setFilesErr("");
     try {
-      await api.startDownload({
-        source: selectedRepo.source,
-        repo_id: selectedRepo.repoId,
-        filename: file.name || file.path,
-        url: file.download_url,
-        total_bytes: file.size_bytes,
-        expected_sha256: file.sha256 || "",
-        avatar_url: selectedRepo.avatarUrl || "",
-      });
+      if (safeOnly || SPLIT_GGUF.test(file.path)) {
+        // The backend validates all siblings by exact path before starting any transfer.
+        await api.hubQuickDownload(src, repoId, safeOnly ? "" : file.path, avatarUrl || "");
+      } else {
+        await api.startDownload({
+          source: src, repo_id: repoId, filename: file.name || file.path, url: file.download_url,
+          total_bytes: file.size_bytes, expected_sha256: file.sha256 || "", avatar_url: avatarUrl || "",
+        });
+      }
       onRefreshDownloads();
-      closeFilesDialog();
+      if (request === filesRequest.current) closeFilesDialog();
+      showToast({ ok: true, msg: repairFile ? "已开始校验并补齐分片" : "已加入队列 · " + weightSize(size) });
     } catch (e) {
-      setFilesErr(e instanceof Error ? e.message : String(e));
+      const msg = e instanceof Error ? e.message : String(e);
+      if (request === filesRequest.current) setFilesErr(msg);
+      else showToast({ ok: false, msg });
     } finally {
       setDlStarting(null);
     }
   };
 
-  const sourceLabel = (s: HubSource) =>
-    s === "modelscope" ? "ModelScope 魔搭" : "HuggingFace";
+  const sourceLabel = (s: HubSource) => s === "modelscope" ? "魔搭" : "Hugging Face";
+  function filter<T extends string>(label: string, options: {id:T;label:string}[], value:T, update: (v:T) => void) {
+    return (
+      <select aria-label={label} value={value} className="select" style={{ minWidth: 0, width: "auto", flex: "1 1 108px", padding: "6px 9px" }}
+        onChange={e => { update(e.target.value as T); setLlmViewMode("live"); }}>
+        {options.map(opt => <option value={opt.id} key={opt.id}>{opt.label}</option>)}
+      </select>
+    );
+  }
 
+  function actions(src: HubSource, repoId: string, title: string, avatar = "", preferred = "", webUrl = "") {
+    const group = groupByRepo.get(repoId);
+    const active = Boolean(group?.activeFiles);
+    const done = group?.status === "completed";
+    return (
+      <>
+        {cardErrors[repoId] && <div role="alert" style={{ fontSize: 12, color: "var(--danger)", overflowWrap: "anywhere" }}>{cardErrors[repoId]}</div>}
+        <div style={{ display: "flex", gap: 8, marginTop: "auto" }}>
+          <button type="button" className="btn btn-sm" style={{ flex: 1 }} title="选择量化版本"
+            onClick={() => openRepoFiles(src, repoId, title, avatar)}>
+            <IconSliders size={14} />选版本
+          </button>
+          <button type="button" className={"btn btn-sm" + (done ? "" : " btn-primary")} style={{ flex: 1 }}
+            disabled={!active && !done && quickBusyId !== null}
+            onClick={active || done ? scrollToDownloadQueue : () => quickInstallModel(src, repoId, preferred, avatar, webUrl)}>
+            {done ? <IconCheck size={14}/> : <IconDownload size={14}/>}
+            {active && group ? group.status === "verifying" ? "校验中" : Math.floor(group.progressPct) + "%"
+              : done ? "已下载" : quickBusyId === repoId ? "匹配中…" : "下载"}
+          </button>
+        </div>
+      </>
+    );
+  }
+
+  const cardGrid: React.CSSProperties = { display: "grid", gridTemplateColumns: "repeat(auto-fill,minmax(min(100%,276px),1fr))", gap: 12 };
+  const cardStyle: React.CSSProperties = { padding: 16, minWidth: 0, display: "flex", flexDirection: "column", gap: 14 };
+  const caption: React.CSSProperties = { fontSize: 12, lineHeight: 1.5, color: "var(--ink-secondary)", overflowWrap: "anywhere" };
+  const heading: React.CSSProperties = { font: "620 15px/1.32 var(--font-display)", overflowWrap: "anywhere" };
+  const inline: React.CSSProperties = { display: "flex", alignItems: "center", gap: 8, minWidth: 0, flexWrap: "wrap" };
   return (
     <div ref={rootRef} className="page-scroll scroll-area">
       <div className="page-header">
@@ -568,20 +689,20 @@ export const DiscoverView: React.FC<Props> = ({ edition, downloads, onRefreshDow
               style={{ display: "inline-flex", alignItems: "center", gap: 7 }}
               onClick={() => {
                 setSource(src);
+                if (!llmVisible) setModality("llm");
                 setLlmViewMode("live");
-                setSearchErr("");
-                setSearchNotice("");
+                if (live && src === source && searchErr) setRefresh(n => n + 1);
               }}
             >
               {src === "modelscope" ? (
                 <>
                   <IconModelScope size={18} />
-                  <span>ModelScope 魔搭</span>
+                  <span>魔搭</span>
                 </>
               ) : (
                 <>
                   <IconHuggingFace size={18} />
-                  <span>HuggingFace</span>
+                  <span>Hugging Face</span>
                 </>
               )}
             </button>
@@ -599,7 +720,7 @@ export const DiscoverView: React.FC<Props> = ({ edition, downloads, onRefreshDow
         }}
       >
         <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
-          <div style={{ position: "relative", flex: "1 1 320px" }}>
+          <div style={{ position: "relative", flex: "1 1 156px" }}>
             <span
               style={{
                 position: "absolute",
@@ -617,367 +738,99 @@ export const DiscoverView: React.FC<Props> = ({ edition, downloads, onRefreshDow
               type="search"
               className="input"
               style={{ paddingLeft: 38, height: 42 }}
-              placeholder={`实时检索 ${sourceLabel(source)} 全量开源模型，如 Qwen4、DeepSeek、Gemma、Llama...`}
+              aria-label="搜索模型" placeholder="搜索模型或发布者"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
             />
           </div>
-          <button type="submit" className="btn btn-primary btn-lg" disabled={searching}>
-            <IconSearch size={15} />
-            {searching ? "同步官网中..." : "搜索模型"}
+          <button type="submit" className="btn btn-primary btn-lg" disabled={searching && submitted === query.trim()}>
+            {searching && submitted === query.trim() ? "正在搜索…" : "搜索"}
           </button>
           {hasActiveFilters && (
             <button
               type="button"
               className="btn"
-              onClick={resetToFeatured}
+              onClick={() => clearFilters("live")}
             >
-              返回精选
+              重置
             </button>
           )}
         </div>
-
-        {/* Multi-Facet Community Filter Bar: Sort + Size + Format + Series */}
-        <div style={{ display: "flex", flexDirection: "column", gap: 8, paddingTop: 4, borderTop: "1px solid var(--line)" }}>
-          <div style={{ display: "flex", gap: 14, flexWrap: "wrap", alignItems: "center", justifyContent: "space-between" }}>
-            <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
-              <span style={{ fontSize: 11.5, fontWeight: 600, color: "var(--ink-muted)", minWidth: 32 }}>排序</span>
-              <div className="seg-pills">
-                {SORT_OPTIONS.map((opt) => (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    className={`seg-btn ${sortBy === opt.id ? "active" : ""}`}
-                    onClick={() => {
-                      setSortBy(opt.id);
-                      setLlmViewMode("live");
-                    }}
-                  >
-                    {opt.label}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
-              <span style={{ fontSize: 11.5, fontWeight: 600, color: "var(--ink-muted)", minWidth: 32 }}>格式</span>
-              <div className="seg-pills">
-                {FORMAT_OPTIONS.map((opt) => (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    className={`seg-btn ${formatFilter === opt.id ? "active" : ""}`}
-                    onClick={() => {
-                      setFormatFilter(opt.id);
-                      setLlmViewMode("live");
-                    }}
-                  >
-                    {opt.id === "apple" && edition === "macos" ? "苹果极速 · 推荐" : opt.label}
-                  </button>
-                ))}
-              </div>
-            </div>
-          </div>
-
-          <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
-            <span style={{ fontSize: 11.5, fontWeight: 600, color: "var(--ink-muted)", minWidth: 32 }}>参数</span>
-            {SIZE_TIER_OPTIONS.map((opt) => (
-              <button
-                key={opt.id}
-                type="button"
-                className={`btn btn-sm ${sizeTier === opt.id ? "btn-primary" : ""}`}
-                onClick={() => {
-                  setSizeTier(opt.id);
-                  setLlmViewMode("live");
-                }}
-              >
-                {opt.label}
-              </button>
-            ))}
-          </div>
-
-          <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
-            <span style={{ fontSize: 11.5, fontWeight: 600, color: "var(--ink-muted)", minWidth: 32 }}>系列</span>
-            {VENDOR_OPTIONS.map((opt) => (
-              <button
-                key={opt.id}
-                type="button"
-                className={`btn btn-sm ${vendorFilter === opt.id ? "btn-primary" : ""}`}
-                onClick={() => {
-                  setVendorFilter(opt.id);
-                  setLlmViewMode("live");
-                  if (opt.quickQuery) {
-                    setHasSearched(true);
-                  }
-                }}
-              >
-                {opt.label}
-              </button>
-            ))}
-          </div>
-        </div>
-        {searchErr && <div className="tag danger" style={{ alignSelf: "flex-start" }}>{searchErr}</div>}
-        {searchNotice && <div className="tag warn" style={{ alignSelf: "flex-start", height: "auto", padding: "6px 10px" }}>{searchNotice}</div>}
-        {quickToast && (
-          <div
-            style={{
-              padding: "10px 14px",
-              borderRadius: 12,
-              background: quickToast.ok ? "var(--ok-soft)" : "var(--danger-soft)",
-              border: `1px solid ${quickToast.ok ? "rgba(31,138,76,0.24)" : "rgba(215,0,21,0.24)"}`,
-              color: quickToast.ok ? "var(--ok)" : "var(--danger)",
-              fontSize: 12.5,
-              fontWeight: 500,
-              lineHeight: 1.55,
-              wordBreak: "break-word",
-              overflowWrap: "anywhere",
-            }}
-          >
-            {quickToast.msg}
+        {live && (
+          <div style={inline}>
+            {filter("排序", SORT_OPTIONS, sortBy, setSortBy)}
+            {filter("格式", FORMAT_OPTIONS, formatFilter, setFormatFilter)}
+            {filter("参数", SIZE_TIER_OPTIONS, sizeTier, setSizeTier)}
+            {filter("系列", VENDOR_OPTIONS, vendorFilter, setVendorFilter)}
           </div>
         )}
+        {live && searchErr && (
+          <div role="alert" style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 10, padding: "12px 14px", background: "var(--bg-soft)", border: "1px solid var(--line)", borderRadius: 12 }}>
+            <div style={{ flex: "1 1 220px", color: "var(--ink-secondary)", fontSize: 13, lineHeight: 1.6, overflowWrap: "anywhere" }}>
+              {submitted && <strong>“{submitted}” · </strong>}{searchErr}
+            </div>
+            <button type="button" className="btn btn-sm btn-primary" onClick={() => void fetchHubModels(results.length ? page + 1 : 1)}>
+              <IconRefresh size={13} />重试
+            </button>
+            {!hasActiveFilters && <button type="button" className="btn btn-sm" onClick={resetToFeatured}>查看本机精选</button>}
+          </div>
+        )}
+        {live && searchNotice && <div className="tag warn" style={{ alignSelf: "flex-start", height: "auto", padding: "6px 10px" }}>{searchNotice}</div>}
       </form>
 
-      {/* Unified Per-Model Download Queue */}
       {groupedDownloads.length > 0 && (
-        <section ref={queueSectionRef} className="glass-card hud-card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-            <div style={{ fontWeight: 600, fontSize: 14.5, display: "inline-flex", alignItems: "center", gap: 8 }}>
-              <IconDownload size={15} />
-              下载队列 ({groupedDownloads.length})
-            </div>
-            <button type="button" className="btn btn-sm" onClick={onRefreshDownloads}>
+        <section ref={queueSectionRef} className="glass-card" style={{ padding: "12px 16px" }}>
+          <div style={{ ...inline, justifyContent: "space-between" }}>
+            <strong style={{ ...inline, fontSize: 14 }}><IconDownload size={16} />下载队列 · {groupedDownloads.length}</strong>
+            <button type="button" className="btn btn-sm" onClick={onRefreshDownloads} aria-label="刷新进度" title="刷新进度">
               <IconRefresh size={13} />
-              刷新进度
             </button>
           </div>
-          <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-            {groupedDownloads.map((g) => {
-              const isActive = g.activeFiles > 0;
-              const canRetry = !isActive && g.tasks.some((t) => ["failed", "paused", "cancelled"].includes(t.status));
+          <div className="scroll-area" style={{ maxHeight: "28dvh", overflowY: "auto" }}>
+            {groupedDownloads.map(g => {
+              const active = g.activeFiles > 0;
               const busy = groupBusyKey === g.key;
+              const issue = !active && g.needsWeights;
+              const statuses = { completed: "已下载", verifying: "校验中", downloading: "下载中", queued: "排队中", failed: "失败", cancelled: "已取消", paused: "已暂停" };
+              const canSelect = g.repoId && (g.source === "modelscope" || g.source === "huggingface");
               return (
-                <div
-                  key={g.key}
-                  data-testid="download-group-card"
-                  style={{
-                    padding: "13px 16px",
-                    borderRadius: 16,
-                    background: "var(--surface-subtle)",
-                    border: "1px solid var(--line)",
-                    display: "flex",
-                    flexDirection: "column",
-                    gap: 8,
-                  }}
-                >
-                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
-                    <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0, flex: "1 1 260px" }}>
-                      <div style={{ minWidth: 0 }}>
-                        <div
-                          style={{
-                            fontWeight: 600,
-                            fontSize: 14,
-                            color: "var(--ink)",
-                            overflow: "hidden",
-                            textOverflow: "ellipsis",
-                            whiteSpace: "nowrap",
-                          }}
-                          title={g.title}
-                        >
-                          {g.title}
-                        </div>
-                        {g.subtitle && (
-                          <div
-                            style={{
-                              fontSize: 11.5,
-                              fontFamily: "var(--font-mono)",
-                              color: "var(--ink-muted)",
-                              overflow: "hidden",
-                              textOverflow: "ellipsis",
-                              whiteSpace: "nowrap",
-                            }}
-                          >
-                            {g.subtitle}
-                          </div>
-                        )}
+                <div key={g.key} data-testid="download-group-card" style={{ borderTop: "1px solid var(--line)", padding: "10px 0 4px", marginTop: 8 }}>
+                  <div style={inline}>
+                    <div style={{ flex: "1 1 200px", minWidth: 0 }}>
+                      <div title={g.title} style={{ ...heading, fontSize: 14 }}>{g.title.split("/").pop()}</div>
+                      <div style={{ ...inline, ...caption, marginTop: 4 }}>
+                        {issue ? <span className="tag warn" style={{ whiteSpace: "normal", height: "auto", padding: "3px 7px" }}><IconAlertTriangle size={13}/>{issue}</span>
+                          : <span>{statuses[g.status]}{g.status === "downloading" ? " · " + g.progressPct.toFixed(1) + "%" : ""}</span>}
+                        <span>{g.downloadedBytes > 0 && g.status === "downloading" && weightSize(g.downloadedBytes) + " / "}{weightSize(g.totalBytes)}</span>
+                        {g.speedBps > 0 && <span>{fmtBytes(g.speedBps)}/s</span>}
+                        {active && g.etaSeconds !== null && <span>剩余 {fmtEta(g.etaSeconds)}</span>}
                       </div>
-                      {g.totalFiles > 1 && (
-                        <span className="tag" style={{ fontFamily: "var(--font-mono)", flexShrink: 0 }}>
-                          {g.completedFiles} / {g.totalFiles} 文件
-                        </span>
-                      )}
-                      <span className="tag" style={{ flexShrink: 0 }}>
-                        {g.source === "huggingface" ? "HF" : "魔搭"}
-                      </span>
                     </div>
-
-                    <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
-                      <span
-                        className={`tag ${
-                          g.status === "completed"
-                            ? "ok"
-                            : g.status === "failed" || g.status === "cancelled"
-                              ? "danger"
-                              : "cyan"
-                        }`}
-                        style={{ fontFamily: "var(--font-mono)" }}
-                      >
-                        {g.status === "downloading"
-                          ? `${g.progressPct.toFixed(1)}% · ${g.speedBps > 0 ? `${fmtBytes(g.speedBps)}/s` : "连接中…"}`
-                          : g.status === "queued"
-                            ? "排队下载中…"
-                            : g.status === "verifying"
-                              ? "校验中…"
-                              : g.status === "completed"
-                                ? "已入库就绪"
-                                : g.status === "paused"
-                                  ? "已暂停"
-                                  : g.status === "cancelled"
-                                    ? "已取消"
-                                    : g.failedFiles > 0 && g.completedFiles > 0
-                                      ? `${g.failedFiles} 个分片失败`
-                                      : "下载失败"}
-                      </span>
-                      {isActive ? (
-                        <button
-                          type="button"
-                          className="btn btn-sm btn-danger"
-                          disabled={busy}
-                          onClick={() => runGroupAction(g, "cancel")}
-                        >
-                          取消
-                        </button>
-                      ) : (
-                        <>
-                          {canRetry && (
-                            <button
-                              type="button"
-                              className="btn btn-primary btn-sm"
-                              disabled={busy}
-                              onClick={() => runGroupAction(g, "retry")}
-                            >
-                              <IconRefresh size={12} />
-                              重试
-                            </button>
-                          )}
-                          <button
-                            type="button"
-                            className="btn btn-sm"
-                            title="移除记录"
-                            disabled={busy}
-                            onClick={() => runGroupAction(g, "delete")}
-                          >
-                            <IconTrash size={12} />
+                    {active ? (
+                      <button type="button" disabled={busy} className="btn btn-sm btn-danger" onClick={() => runGroupAction(g,"cancel")}>取消</button>
+                    ) : (
+                      <>
+                        {issue && canSelect ? (
+                          <button className="btn btn-sm" type="button" onClick={() => openRepoFiles(g.source as HubSource, g.repoId, g.title)}>
+                            <IconSliders size={13}/>选主模型
                           </button>
-                        </>
-                      )}
-                    </div>
+                        ) : !issue && g.status !== "completed" && (
+                          <button className="btn btn-sm" type="button" disabled={busy} onClick={() => runGroupAction(g,"retry")}>
+                            <IconRefresh size={13}/>重试
+                          </button>
+                        )}
+                        <button className="btn btn-sm" type="button" disabled={busy} title="移除记录" aria-label="移除记录" onClick={() => runGroupAction(g,"delete")}>
+                          <IconTrash size={14}/>
+                        </button>
+                      </>
+                    )}
                   </div>
-
-                  <div
-                    style={{
-                      display: "flex",
-                      justifyContent: "space-between",
-                      alignItems: "center",
-                      gap: 12,
-                      fontSize: 11.5,
-                      fontFamily: "var(--font-mono)",
-                      color: "var(--ink-muted)",
-                    }}
-                  >
-                    <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                      {fmtBytes(g.downloadedBytes)}
-                      {g.totalBytes > 0 ? ` / ${fmtBytes(g.totalBytes)}` : ""}
-                      {g.totalFiles > 1 && g.activeFilename ? ` · ${g.activeFilename}` : ""}
-                    </span>
-                    <span style={{ flexShrink: 0 }}>
-                      {g.status === "downloading" && g.etaSeconds
-                        ? `预计剩余 ${fmtEta(g.etaSeconds)}`
-                        : `${g.progressPct.toFixed(1)}%`}
-                    </span>
-                  </div>
-
-                  <div className="progress-track">
-                    <div className="progress-fill" style={{ width: `${Math.min(100, g.progressPct)}%` }} />
-                  </div>
-
-                  {g.firstError && (
-                    <div style={{ fontSize: 11.5, color: "var(--danger)", wordBreak: "break-word" }}>{g.firstError}</div>
-                  )}
-
-                  {g.totalFiles > 1 && (
-                    <details style={{ marginTop: 2 }}>
-                      <summary
-                        style={{
-                          cursor: "pointer",
-                          fontSize: 11.5,
-                          color: "var(--ink-muted)",
-                          userSelect: "none",
-                          listStylePosition: "inside",
-                        }}
-                      >
-                        查看 {g.totalFiles} 个文件分片明细
-                      </summary>
-                      <div
-                        style={{
-                          marginTop: 8,
-                          paddingTop: 8,
-                          borderTop: "1px solid var(--line)",
-                          display: "flex",
-                          flexDirection: "column",
-                          gap: 6,
-                          maxHeight: 220,
-                          overflowY: "auto",
-                        }}
-                      >
-                        {g.tasks.map((t) => (
-                          <div
-                            key={t.id}
-                            style={{
-                              display: "flex",
-                              justifyContent: "space-between",
-                              alignItems: "center",
-                              gap: 10,
-                              fontSize: 11.5,
-                              fontFamily: "var(--font-mono)",
-                              color: "var(--ink-secondary)",
-                            }}
-                          >
-                            <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", flex: 1 }}>
-                              {t.filename}
-                            </span>
-                            <span style={{ color: "var(--ink-muted)", flexShrink: 0 }}>
-                              {fmtBytes(t.downloaded_bytes)}
-                              {t.total_bytes > 0 ? ` / ${fmtBytes(t.total_bytes)}` : ""}
-                            </span>
-                            <span
-                              style={{
-                                flexShrink: 0,
-                                color:
-                                  t.status === "completed"
-                                    ? "var(--ok)"
-                                    : t.status === "failed" || t.status === "cancelled"
-                                      ? "var(--danger)"
-                                      : "var(--accent)",
-                              }}
-                            >
-                              {t.status === "completed"
-                                ? "完成"
-                                : t.status === "downloading"
-                                  ? `${(t.progress_pct || 0).toFixed(0)}%`
-                                  : t.status === "queued"
-                                    ? "排队"
-                                    : t.status === "verifying"
-                                      ? "校验"
-                                      : t.status === "failed"
-                                        ? "失败"
-                                        : "已停止"}
-                            </span>
-                          </div>
-                        ))}
-                      </div>
-                    </details>
-                  )}
+                  {active && <div className="progress-track" style={{ marginTop: 8 }}><div className="progress-fill" style={{width:g.progressPct + "%"}} /></div>}
+                  {g.firstError && <div style={{ ...caption, color: "var(--danger)" }}>{g.firstError}</div>}
+                  <details style={{ ...caption, marginTop: 5 }}>
+                    <summary style={{ cursor: "pointer" }}>{g.totalFiles > 1 ? g.completedFiles + " / " + g.totalFiles + " 个文件" : g.tasks[0].filename}</summary>
+                    {g.tasks.map(t => <div key={t.id}>{t.filename} · {g.key.endsWith("::aux") ? "辅助文件" : statuses[t.status]} · {weightSize(t.downloaded_bytes)} / {weightSize(t.total_bytes)}</div>)}
+                  </details>
                 </div>
               );
             })}
@@ -985,79 +838,40 @@ export const DiscoverView: React.FC<Props> = ({ edition, downloads, onRefreshDow
         </section>
       )}
 
-      {/* Modality Switcher + Live Official Full Hub OR Curated Picks */}
       <section style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 10 }}>
-          <div className="seg-pills" style={{ flexWrap: "wrap" }}>
-            {(
-              [
-                { id: "all", label: "全部" },
-                { id: "llm", label: "大语言模型" },
-                { id: "image", label: "图片" },
-                { id: "video", label: "视频" },
-                { id: "speech", label: "语音" },
-                { id: "digital_human", label: "数字人" },
-              ] as { id: DiscoverModality; label: string }[]
-            ).map((tab) => (
-              <button
-                key={tab.id}
-                type="button"
-                className={`seg-btn ${modality === tab.id ? "active" : ""}`}
-                onClick={() => setModality(tab.id)}
-              >
-                {tab.label}
+        <div style={{ ...inline, justifyContent: "space-between" }}>
+          <div className="seg-pills hub-kind-strip" style={{ flexWrap: "wrap" }}>
+            {([
+              ["all", "全部", IconModels], ["llm", "对话", IconChat], ["image", "图片", IconImage],
+              ["video", "视频", IconVideo], ["speech", "语音", IconMic], ["digital_human", "数字人", IconAvatar],
+            ] as const).map(([id, label, Icon]) => (
+              <button key={id} type="button" className={"seg-btn" + (modality === id ? " active" : "")}
+                aria-pressed={modality === id} style={{ ...inline, gap: 5, justifyContent: "center" }} onClick={() => setModality(id)}>
+                <Icon size={15}/>{label}
               </button>
             ))}
           </div>
-
-          {(modality === "all" || modality === "llm") && (
-            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+          {llmVisible && (
+            <div style={inline}>
               <div className="seg-pills">
-                <button
-                  type="button"
-                  className={`seg-btn ${llmViewMode === "live" ? "active" : ""}`}
-                  onClick={() => setLlmViewMode("live")}
-                >
-                  官网全量实时库{totalCount > 0 ? ` (${fmtCount(totalCount)})` : ""}
+                <button type="button" className={"seg-btn" + (live ? " active" : "")} onClick={() => setLlmViewMode("live")}>
+                  全部模型{totalCount > 0 ? " · " + fmtCount(totalCount) : ""}
                 </button>
-                <button
-                  type="button"
-                  className={`seg-btn ${llmViewMode === "featured" ? "active" : ""}`}
-                  onClick={() => setLlmViewMode("featured")}
-                >
-                  本机精选推荐 ({featured.length})
-                </button>
+                <button type="button" className={"seg-btn" + (!live ? " active" : "")} onClick={() => setLlmViewMode("featured")}>精选</button>
               </div>
-              {llmViewMode === "live" && (
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  disabled={searching}
-                  onClick={() => void fetchHubModels({ nextPage: 1, append: false })}
-                  title="立即同步官网最新列表"
-                >
-                  <IconRefresh size={13} />
-                  刷新官网
-                </button>
-              )}
+              {live && <button type="button" className="btn btn-sm" disabled={searching} onClick={() => void fetchHubModels()} aria-label="刷新列表" title="刷新列表">
+                <IconRefresh size={14}/>
+              </button>}
             </div>
           )}
         </div>
-
-        {(modality === "all" || modality === "llm") && llmViewMode === "live" && (
+        {live && (
           <>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
-              <div style={{ fontSize: 13, fontWeight: 600, color: "var(--ink-secondary)" }}>
-                {sourceLabel(source)} 官网实时模型 · 已加载 {results.length}
-                {totalCount > results.length ? ` / 共 ${fmtCount(totalCount)} 个` : " 个"}
-              </div>
-              {searching && <span className="tag cyan">正在从官网实时拉取…</span>}
-            </div>
-
-            {results.length === 0 && !searching ? (
+            {searching && <div role="status" style={caption}>正在加载{sourceLabel(source)}模型…</div>}
+            {results.length === 0 && searchErr ? null : results.length === 0 && !searching ? (
               <div className="glass-card" style={{ textAlign: "center", padding: "36px 20px", color: "var(--ink-muted)", display: "flex", flexDirection: "column", alignItems: "center", gap: 10 }}>
                 <div>
-                  未在 {sourceLabel(source)} 找到符合当前筛选条件的模型，可以放宽参数/格式筛选或切换下载源。
+                  没有匹配的模型，请调整筛选或切换下载源。
                 </div>
                 <div style={{ display: "flex", gap: 8 }}>
                   <button type="button" className="btn btn-sm btn-primary" onClick={resetToFeatured}>
@@ -1066,12 +880,7 @@ export const DiscoverView: React.FC<Props> = ({ edition, downloads, onRefreshDow
                   <button
                     type="button"
                     className="btn btn-sm"
-                    onClick={() => {
-                      setQuery("");
-                      setSizeTier("all");
-                      setFormatFilter("all");
-                      setVendorFilter("all");
-                    }}
+                    onClick={() => clearFilters("live")}
                   >
                     清空筛选条件
                   </button>
@@ -1079,192 +888,34 @@ export const DiscoverView: React.FC<Props> = ({ edition, downloads, onRefreshDow
               </div>
             ) : (
               <>
-                <div className="grid-3">
-                  {results.map((item) => {
-                    const relTime = fmtUpdatedAt(item.updated_at);
-                    const fitBadge = item.fit?.badge || "";
-                    const fitClass =
-                      item.fit?.fit === "full_vram" || item.fit?.fit === "vram_full"
-                        ? "ok"
-                        : item.fit?.fit === "hybrid_ok" || item.fit?.fit === "unified_pool"
-                          ? "cyan"
-                          : "warn";
-                    return (
-                      <article
-                        key={`${item.source}:${item.repo_id}`}
-                        className="glass-card interactive hub-card-anim"
-                        style={{ display: "flex", flexDirection: "column", gap: 10 }}
-                      >
-                        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 10 }}>
-                          <div style={{ display: "flex", alignItems: "flex-start", gap: 12, minWidth: 0, flex: 1 }}>
-                            <HubAvatar avatarUrl={item.avatar_url} vendor={item.vendor} name={item.repo_id} />
-                            <div style={{ minWidth: 0, flex: 1 }}>
-                              <div
-                                style={{
-                                  fontWeight: 700,
-                                  fontSize: 14.5,
-                                  color: "var(--ink)",
-                                  lineHeight: 1.32,
-                                  wordBreak: "break-word",
-                                }}
-                              >
-                                {item.name}
-                              </div>
-                              <div
-                                style={{
-                                  fontSize: 11.5,
-                                  fontFamily: "var(--font-mono)",
-                                  color: "var(--ink-muted)",
-                                  overflow: "hidden",
-                                  textOverflow: "ellipsis",
-                                  whiteSpace: "nowrap",
-                                  marginTop: 2,
-                                }}
-                                title={item.repo_id}
-                              >
-                                {item.repo_id}
-                              </div>
-                            </div>
-                          </div>
-                          <span className="tag cyan" style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
-                            {item.source === "modelscope" ? (
-                              <>
-                                <IconModelScope size={12} /> 魔搭
-                              </>
-                            ) : (
-                              <>
-                                <IconHuggingFace size={12} /> HF
-                              </>
-                            )}
-                          </span>
+                <div style={cardGrid}>
+                  {results.map(item => (
+                    <article key={item.source + ":" + item.repo_id} className="glass-card hub-card-anim" style={cardStyle}>
+                      <div style={{ ...inline, flexWrap: "nowrap", gap: 12 }}>
+                        <HubAvatar avatarUrl={item.avatar_url} vendor={item.vendor} name={item.repo_id}/>
+                        <div style={{ minWidth: 0 }} title={item.description || item.chinese_name || item.repo_id}>
+                          <div style={heading}>{item.name}</div>
+                          <div style={{...caption, marginTop: 3}}>{item.owner || item.repo_id.split("/")[0]}</div>
                         </div>
-
-                        <p
-                          style={{
-                            margin: 0,
-                            fontSize: 12.5,
-                            color: "var(--ink-secondary)",
-                            display: "-webkit-box",
-                            WebkitLineClamp: 2,
-                            WebkitBoxOrient: "vertical",
-                            overflow: "hidden",
-                            minHeight: 34,
-                            lineHeight: 1.5,
-                          }}
-                        >
-                          {item.description || item.chinese_name || "开源大语言模型权重仓库"}
-                        </p>
-
-                        <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                          {item.params_label && (
-                            <span className="tag cyan" style={{ fontFamily: "var(--font-mono)", fontWeight: 600 }}>
-                              {item.params_label}
-                            </span>
-                          )}
-                          {item.is_apple_native && <span className="tag ok">苹果极速</span>}
-                          {item.is_gguf && <span className="tag ok">GGUF</span>}
-                          {item.is_moe && <span className="tag indigo">MoE</span>}
-                          {fitBadge && <span className={`tag ${fitClass}`}>{fitBadge}</span>}
-                          {item.downloads > 0 && <span className="tag">下载 {fmtCount(item.downloads)}</span>}
-                          {item.stars > 0 && <span className="tag">点赞 {fmtCount(item.stars)}</span>}
-                          {relTime && <span className="tag">{relTime}</span>}
-                        </div>
-
-                        {cardErrors[item.repo_id] && (
-                          <div
-                            style={{
-                              fontSize: 11.5,
-                              color: "var(--danger)",
-                              background: "var(--danger-soft)",
-                              border: "1px solid rgba(215,0,21,0.2)",
-                              borderRadius: 10,
-                              padding: "7px 10px",
-                              lineHeight: 1.45,
-                            }}
-                          >
-                            {cardErrors[item.repo_id]}
-                          </div>
-                        )}
-
-                        <div style={{ marginTop: "auto", display: "flex", gap: 8, paddingTop: 4 }}>
-                          {(() => {
-                            const grp = groupByRepo.get(item.repo_id);
-                            if (grp && grp.activeFiles > 0) {
-                              return (
-                                <button
-                                  type="button"
-                                  className="btn btn-primary"
-                                  style={{ flex: 1 }}
-                                  onClick={scrollToDownloadQueue}
-                                >
-                                  <IconDownload size={14} />
-                                  下载中 {grp.progressPct.toFixed(0)}%{grp.speedBps > 0 ? ` · ${fmtBytes(grp.speedBps)}/s` : ""}
-                                </button>
-                              );
-                            }
-                            if (grp && grp.status === "completed") {
-                              return (
-                                <button
-                                  type="button"
-                                  className="btn"
-                                  style={{ flex: 1, color: "var(--ok)", borderColor: "rgba(31,138,76,0.35)" }}
-                                  onClick={scrollToDownloadQueue}
-                                >
-                                  <IconCheck size={14} />
-                                  已下载入库
-                                </button>
-                              );
-                            }
-                            return (
-                              <button
-                                type="button"
-                                className="btn btn-primary"
-                                style={{ flex: 1 }}
-                                disabled={quickBusyId === item.repo_id}
-                                onClick={() =>
-                                  quickInstallModel(
-                                    item.source === "huggingface" ? "huggingface" : "modelscope",
-                                    item.repo_id,
-                                    "",
-                                    item.avatar_url || "",
-                                    item.web_url || "",
-                                  )
-                                }
-                              >
-                                <IconBolt size={14} />
-                                {quickBusyId === item.repo_id ? "匹配最佳量化中..." : "一键下载安装"}
-                              </button>
-                            );
-                          })()}
-                          <button
-                            type="button"
-                            className="btn"
-                            title="手动选择其他量化文件"
-                            onClick={() =>
-                              openRepoFiles(
-                                item.source === "huggingface" ? "huggingface" : "modelscope",
-                                item.repo_id,
-                                item.name,
-                                item.avatar_url || "",
-                              )
-                            }
-                          >
-                            <IconFolder size={14} />
-                            选版本
-                          </button>
-                        </div>
-                      </article>
-                    );
-                  })}
+                      </div>
+                      <div style={{ ...caption, ...inline }} title={[item.fit?.badge, fmtUpdatedAt(item.updated_at), item.stars ? fmtCount(item.stars) + " 赞" : ""].filter(Boolean).join(" · ")}>
+                        <IconDatabase size={14} />
+                        {[item.params_label, item.is_apple_native ? "MLX" : item.is_gguf ? "GGUF" : !item.params_label && "模型", item.is_moe && "MoE"].filter(Boolean).join(" · ")}
+                        {item.downloads > 0 && <span style={{ ...inline, gap: 4, marginLeft: "auto" }} aria-label={"下载量 " + item.downloads}>
+                          <IconDownload size={12}/>{fmtCount(item.downloads)}
+                        </span>}
+                      </div>
+                      {actions(item.source === "huggingface" ? "huggingface" : "modelscope", item.repo_id, item.name, item.avatar_url, "", item.web_url)}
+                    </article>
+                  ))}
                 </div>
-
-                {hasMore && (
+                {hasMore && !searchErr && (
                   <div style={{ display: "flex", justifyContent: "center", paddingTop: 6 }}>
                     <button
                       type="button"
                       className="btn btn-lg"
                       disabled={loadingMore}
-                      onClick={() => void fetchHubModels({ nextPage: page + 1, append: true })}
+                      onClick={() => void fetchHubModels(page + 1)}
                     >
                       <IconRefresh size={14} />
                       {loadingMore
@@ -1278,145 +929,30 @@ export const DiscoverView: React.FC<Props> = ({ edition, downloads, onRefreshDow
           </>
         )}
 
-        {(modality === "all" || modality === "llm") && llmViewMode === "featured" && (
-          <>
-            {modality === "all" && (
-              <div style={{ fontSize: 13, fontWeight: 600, color: "var(--ink-secondary)" }}>本机精选推荐</div>
-            )}
-            <div className="grid-3">
-              {featured.map((f) => {
-                const fitClass =
-                  f.fit.fit === "full_vram" || f.fit.fit === "vram_full"
-                    ? "ok"
-                    : f.fit.fit === "hybrid_ok" || f.fit.fit === "unified_pool"
-                      ? "cyan"
-                      : "warn";
-                const targetRepo = f.alt_modelscope_id || f.id;
-                return (
-                  <article
-                    key={f.id}
-                    className="glass-card interactive hub-card-anim"
-                    style={{ display: "flex", flexDirection: "column", gap: 10 }}
-                  >
-                    <div style={{ display: "flex", alignItems: "flex-start", gap: 12, minWidth: 0 }}>
-                      <HubAvatar avatarUrl={f.avatar_url} vendor={f.vendor} name={f.title} />
-                      <div style={{ minWidth: 0, flex: 1 }}>
-                        <div
-                          style={{
-                            fontWeight: 600,
-                            fontSize: 14.5,
-                            letterSpacing: "-0.015em",
-                            color: "var(--ink)",
-                            lineHeight: 1.32,
-                            wordBreak: "break-word",
-                          }}
-                        >
-                          {f.title}
-                        </div>
-                        <div
-                          style={{
-                            marginTop: 2,
-                            fontSize: 11.5,
-                            fontFamily: "var(--font-mono)",
-                            color: "var(--ink-muted)",
-                            overflow: "hidden",
-                            textOverflow: "ellipsis",
-                            whiteSpace: "nowrap",
-                          }}
-                          title={targetRepo}
-                        >
-                          {targetRepo}
-                        </div>
-                      </div>
+        {llmVisible && !live && (
+          <div style={cardGrid}>
+            {featured.map(f => {
+              const src = f.source === "huggingface" ? "huggingface" : "modelscope";
+              const target = src === "huggingface" ? f.id : f.alt_modelscope_id || f.id;
+              return (
+                <article key={f.id} className="glass-card hub-card-anim" style={cardStyle}>
+                  <div style={{ ...inline, gap: 12, flexWrap: "nowrap" }}>
+                    <HubAvatar avatarUrl={f.avatar_url} vendor={f.vendor} name={target}/>
+                    <div title={f.benchmark_note} style={{ minWidth: 0 }}>
+                      <div style={heading}>{f.title}</div>
+                      <div style={{...caption, marginTop: 3}}>{f.params}</div>
                     </div>
-
-                    <p style={{ margin: 0, fontSize: 12.5, color: "var(--ink-secondary)", lineHeight: 1.55 }}>
-                      {f.benchmark_note}
-                    </p>
-
-                    <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                      <span className={`tag ${fitClass}`}>{f.fit.badge}</span>
-                      <span className="tag">{f.params}</span>
-                      {f.is_moe && <span className="tag indigo">MoE</span>}
-                      <span className="tag">{fmtBytes(f.size_bytes)}</span>
-                      <span className="tag cyan">{f.recommended_engine}</span>
-                    </div>
-
-                    {cardErrors[targetRepo] && (
-                      <div
-                        style={{
-                          fontSize: 11.5,
-                          color: "var(--danger)",
-                          background: "var(--danger-soft)",
-                          border: "1px solid rgba(215,0,21,0.2)",
-                          borderRadius: 10,
-                          padding: "7px 10px",
-                          lineHeight: 1.45,
-                        }}
-                      >
-                        {cardErrors[targetRepo]}
-                      </div>
-                    )}
-
-                    <div style={{ marginTop: "auto", display: "flex", gap: 8, paddingTop: 4 }}>
-                      {(() => {
-                        const grp = groupByRepo.get(targetRepo);
-                        if (grp && grp.activeFiles > 0) {
-                          return (
-                            <button
-                              type="button"
-                              className="btn btn-primary"
-                              style={{ flex: 1 }}
-                              onClick={scrollToDownloadQueue}
-                            >
-                              <IconDownload size={14} />
-                              下载中 {grp.progressPct.toFixed(0)}%{grp.speedBps > 0 ? ` · ${fmtBytes(grp.speedBps)}/s` : ""}
-                            </button>
-                          );
-                        }
-                        if (grp && grp.status === "completed") {
-                          return (
-                            <button
-                              type="button"
-                              className="btn"
-                              style={{ flex: 1, color: "var(--ok)", borderColor: "rgba(31,138,76,0.35)" }}
-                              onClick={scrollToDownloadQueue}
-                            >
-                              <IconCheck size={14} />
-                              已下载入库
-                            </button>
-                          );
-                        }
-                        return (
-                          <button
-                            type="button"
-                            className="btn btn-primary"
-                            style={{ flex: 1 }}
-                            disabled={quickBusyId === targetRepo}
-                            onClick={() => quickInstallModel(f.source === "huggingface" ? "huggingface" : "modelscope", targetRepo, f.recommended_file, f.avatar_url || "")}
-                          >
-                            <IconBolt size={14} />
-                            {quickBusyId === targetRepo ? "自动加入下载..." : "一键下载安装"}
-                          </button>
-                        );
-                      })()}
-                      <button
-                        type="button"
-                        className="btn"
-                        title="浏览全部量化版本"
-                        onClick={() => openRepoFiles(f.source === "huggingface" ? "huggingface" : "modelscope", targetRepo, f.title, f.avatar_url || "")}
-                      >
-                        <IconFolder size={14} />
-                        选量化
-                      </button>
-                    </div>
-                  </article>
-                );
-              })}
-            </div>
-          </>
+                  </div>
+                  <div style={{...caption, ...inline}} title={f.recommended_file}>
+                    <IconDatabase size={14}/>{weightSize(f.size_bytes)}
+                    {f.fit?.badge && <span style={{marginLeft: "auto"}}>{f.fit.badge}</span>}
+                  </div>
+                  {actions(src, target, f.title, f.avatar_url, f.recommended_file)}
+                </article>
+              );
+            })}
+          </div>
         )}
-
           {modality !== "llm" && (mediaSt?.models || []).length > 0 && (
             <>
               <div style={{ fontSize: 13, fontWeight: 600, color: "var(--ink-secondary)", marginTop: modality === "all" ? 8 : 0 }}>
@@ -1599,9 +1135,9 @@ export const DiscoverView: React.FC<Props> = ({ edition, downloads, onRefreshDow
           <div style={{ display: "flex", alignItems: "center", gap: 12, minWidth: 0 }}>
             <ModelBrandIcon vendor={selectedRepo?.repoId} name={selectedRepo?.title || ""} size={42} />
             <div style={{ minWidth: 0 }}>
-              <div style={{ fontWeight: 700, fontSize: 16 }}>{selectedRepo?.title}</div>
+              <div style={{ fontWeight: 700, fontSize: 16, overflowWrap: "anywhere" }}>{selectedRepo?.title}</div>
               <div style={{ fontSize: 12, fontFamily: "var(--font-mono)", color: "var(--ink-muted)" }}>
-                {selectedRepo?.source.toUpperCase()} · {selectedRepo?.repoId}
+                {selectedRepo && sourceLabel(selectedRepo.source)} · {repairFile ? "修复分片" : "选择版本"}
               </div>
             </div>
           </div>
@@ -1611,76 +1147,45 @@ export const DiscoverView: React.FC<Props> = ({ edition, downloads, onRefreshDow
         </div>
 
         <div className="scroll-area" style={{ padding: "16px 22px 22px", maxHeight: "64dvh", display: "flex", flexDirection: "column", gap: 10 }}>
-          {filesLoading && <div style={{ padding: 28, textAlign: "center", color: "var(--ink-muted)" }}>正在获取仓库文件列表...</div>}
-          {filesErr && <div className="tag danger">{filesErr}</div>}
-          {!filesLoading && !filesErr && files.length === 0 && (
-            <div style={{ padding: 28, textAlign: "center", color: "var(--ink-muted)" }}>
-              该仓库暂未发现可直接下载的 GGUF / SafeTensors 权重文件。
+          {filesLoading && <div role="status" style={caption}>正在读取模型版本…</div>}
+          {filesErr && <div role="alert" style={{...caption, color:"var(--danger)"}}>{filesErr}</div>}
+          {repairFile && !filesLoading && !filesErr && variants.length === 1 && !variants[0].incomplete && (
+            <div style={caption}>同目录已有分片将先校验，通过后直接复用。下方显示完整模型大小。</div>
+          )}
+          {!filesLoading && !filesErr && variants.length === 0 && (
+            <div role="status" style={caption}>{repairFile ? "无法唯一匹配原版本，请切换来源或手动核对。" : "未找到主模型，请换一个下载源。"}</div>
+          )}
+          {!filesLoading && selectedRepo && repairFile && (filesErr || !variants.length || variants[0].incomplete) && (
+            <div style={inline}>
+              <button type="button" className="btn btn-sm" onClick={() => openRepoFiles(
+                selectedRepo.source === "modelscope" ? "huggingface" : "modelscope", selectedRepo.repoId,
+                selectedRepo.title, selectedRepo.avatarUrl, repairFile
+              )}><IconRefresh size={14}/>换源重试</button>
+              <button type="button" className="btn btn-sm" onClick={() => openRepoFiles(
+                selectedRepo.source, selectedRepo.repoId, selectedRepo.title, selectedRepo.avatarUrl
+              )}>查看全部版本</button>
             </div>
           )}
-          {!filesLoading && !filesErr && files.length > 0 && files.every((f) => f.format !== "gguf") && selectedRepo && (
-            <div
-              style={{
-                padding: "12px 14px",
-                borderRadius: 12,
-                background: "var(--accent-soft)",
-                border: "1px solid var(--accent-border)",
-                display: "flex",
-                justifyContent: "space-between",
-                alignItems: "center",
-                gap: 12,
-                flexWrap: "wrap",
-              }}
-            >
-              <div style={{ fontSize: 12.5, color: "var(--ink)", lineHeight: 1.5 }}>
-                <strong>Apple 超频 / 完整权重目录</strong> · 需同时下载全部权重分片与词表配置方可加载推理
-              </div>
-              <button
-                type="button"
-                className="btn btn-primary btn-sm"
-                disabled={quickBusyId === selectedRepo.repoId}
-                onClick={async () => {
-                  await quickInstallModel(selectedRepo.source, selectedRepo.repoId, "", selectedRepo.avatarUrl || "");
-                  closeFilesDialog();
-                }}
-              >
-                <IconBolt size={13} />
-                {quickBusyId === selectedRepo.repoId ? "加入队列..." : "一键完整下载此模型"}
-              </button>
-            </div>
-          )}
-          {files.map((file) => (
-            <div
-              key={file.path}
-              style={{
-                padding: "12px 14px",
-                borderRadius: 14,
-                background: "var(--surface-subtle)",
-                border: "1px solid var(--line)",
-                display: "flex",
-                justifyContent: "space-between",
-                alignItems: "center",
-                gap: 12,
-              }}
-            >
-              <div style={{ minWidth: 0 }}>
-                <div style={{ fontWeight: 700, fontSize: 13, fontFamily: "var(--font-mono)", wordBreak: "break-all" }}>
-                  {file.name || file.path}
-                </div>
-                <div style={{ display: "flex", gap: 6, marginTop: 5, flexWrap: "wrap" }}>
-                  <span className="tag">{file.quant || file.format.toUpperCase()}</span>
-                  <span className="tag">{fmtBytes(file.size_bytes)}</span>
-                  <span className={`tag ${file.fit.fit === "full_vram" || file.fit.fit === "vram_full" ? "ok" : "cyan"}`}>{file.fit.badge}</span>
+          {variants.map(v => (
+            <div key={v.first.path} data-testid="weight-variant"
+              style={{ ...inline, padding: "10px 0", gap: 12, borderBottom: "1px solid var(--line)" }}>
+              <div style={{ flex: "1 1 200px", minWidth: 0 }} title={v.parts.map(f => f.path).join("\n")}>
+                <div style={{ ...heading, fontSize: 14 }}>{v.label}</div>
+                <div style={{ ...inline, ...caption, marginTop: 5 }}>
+                  {v.incomplete ? <span className="tag warn">缺少分片</span> : v.safeOnly ? "含配置与词表" :
+                    v.parts.length > 1 ? (
+                      <>
+                        <span aria-hidden="true" style={{ display: "flex", gap: 2, width: 90 }}>
+                          {v.parts.slice(0, 16).map(p => <span key={p.path} style={{ flex: p.size_bytes || 1, height: 5, borderRadius: 2, background: "var(--accent)" }}/>)}
+                        </span>{v.parts.length} 个分片{v.parts.some(p => p.download_url?.includes("/ngram/")) && " · 含 Q8_0 词表"}
+                      </>
+                    ) : v.first.fit?.badge || v.first.format.toUpperCase()}
                 </div>
               </div>
-              <button
-                type="button"
-                className="btn btn-primary btn-sm"
-                disabled={dlStarting === file.path}
-                onClick={() => startFileDownload(file)}
-              >
-                <IconDownload size={13} />
-                {dlStarting === file.path ? "加入队列..." : "下载"}
+              <span style={{...caption, fontFamily: "var(--font-mono)"}}>{v.incomplete ? "—" : weightSize(v.size)}</span>
+              <button type="button" className="btn btn-primary btn-sm" disabled={v.incomplete || dlStarting !== null}
+                title={v.incomplete ? "此版本分片不全，无法下载" : "下载完整版本"} onClick={() => startFileDownload(v)}>
+                <IconDownload size={14}/>{dlStarting === v.first.path ? "加入中…" : repairFile ? "校验并补齐" : "下载"}
               </button>
             </div>
           ))}

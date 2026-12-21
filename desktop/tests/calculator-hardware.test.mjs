@@ -18,3 +18,26 @@ test("unknown, mismatched and offline cards do not inflate capacity", () => {
   assert.equal(result.primary,undefined);
   assert.equal(result.skipped.length,4);
 });
+
+for (const [chip, ram, key] of [
+  ["M1",8,"apple_m1_8g"], ["M1",16,"apple_m1_16g"],
+  ["M2",8,"apple_m2_8g"], ["M2",16,"apple_m2_16g"], ["M2",24,"apple_m2_24g"],
+  ["M3",8,"apple_m3_8g"], ["M3",16,"apple_m3_16g"], ["M3",24,"apple_m3_24g"],
+  ["M4",16,"apple_m4_16g"], ["M4",24,"apple_m4_24g"], ["M4",32,"apple_m4_32g"],
+  ["M4 Pro",48,"apple_m4_pro_48g"], ["M4 Max",128,"apple_m4_max_128g"],
+  ["M3 Ultra",256,"apple_m3_ultra_256g"],
+]) {
+  test("use physical unified memory, not wired budget - " + key, () => {
+    const g = {...card("Apple " + chip + " (7核 Metal GPU)",ram * (ram > 36 ? 0.82 : 0.75)),unified_memory:true};
+    const result = calculatorCards([g], ram);
+    assert.deepEqual(result.primary,{gpu_model:key,gpu_count:1});
+    assert.deepEqual(result.skipped,[]);
+  });
+}
+test("no implicit Apple M1 or PC VRAM substitution",()=>{
+  for(const name of ["Apple", "Apple M1 Pro", "Apple M2 Max", "Apple M5", "Apple M12", "Apple M4 Ultra"]) {
+    assert.equal(calculatorCards([card(name,16)],16).primary,undefined);
+  }
+  assert.equal(calculatorCards([card("RTX 4070",12)],128).primary.gpu_model,"rtx_4070_12g");
+  assert.equal(calculatorCards([card("Apple M1",6)],0).primary,undefined);
+});

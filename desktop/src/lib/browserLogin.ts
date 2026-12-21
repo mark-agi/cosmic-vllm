@@ -1,8 +1,8 @@
 import { api } from "./api";
 
-type Site = "cn" | "global";
+import { isChinese } from "./brand";
+import { isLoginState, runLogin, type Site, type LoginStage } from "./loginSession";
 const rememberedSite = "cosmic.vllm.authorized-site";
-const origins = { cn: "https://xn--api-o99fw79b.com", global: "https://cosmicapi.online" };
 
 export function preferredLoginSite(detectedSite?: Site | null): Site {
   try {
@@ -22,74 +22,48 @@ export function rememberSite(site: Site) {
   try { localStorage.setItem(rememberedSite, site); } catch { /* Session remains valid. */ }
 }
 
-// Share the same handoff for initial login, reauthorization, and switching sites.
-// A normal web browser requires the new window to be created inside the click event.
-export async function loginInBrowser(site: Site, signal: AbortSignal, switching = false): Promise<void> {
-  const desktop = window.cosmic?.openLogin;
-  const tab = desktop ? null : window.open("about:blank", "_blank");
-  if (!desktop && !tab) throw new Error("浏览器拦截了登录窗口，请允许后重试。");
-  if (tab) tab.opener = null;
-  let activeSite: Site = site;
-  let flow;
-  try {
-    if (switching) {
-      flow = await api.accountSwitchSite(activeSite);
-    } else {
-      try {
-        flow = await api.accountOAuthStart(activeSite);
-      } catch (primaryError) {
-        if (signal.aborted) throw new Error("登录已取消。");
-        const fallbackSite: Site = activeSite === "cn" ? "global" : "cn";
-        try {
-          flow = await api.accountOAuthStart(fallbackSite);
-          activeSite = fallbackSite;
-        } catch {
-          throw primaryError;
-        }
-      }
-    }
-    if (signal.aborted) throw new Error("登录已取消。");
-    const target = new URL(flow.auth_url);
-    const state = flow.state;
-    if (flow.site !== activeSite || !/^[\w-]{43}$/.test(state) || target.origin !== origins[activeSite]
-        || target.username || target.password || target.hash || target.pathname !== "/sign-in"
-        || target.searchParams.get("mode") !== "login" || [...target.searchParams].length !== 2
-        || target.searchParams.get("redirect") !== "/desktop-auth/complete?state=" + state) {
-      throw new Error("授权链接无效，请更新奇点工厂后重试。");
-    }
-    if (desktop) {
-      try { await desktop(target.href); }
-      catch { throw new Error("无法打开默认浏览器，请确认系统的浏览器设置。"); }
-    }
-    else if (tab && !tab.closed) tab.location.replace(target.href);
-    else throw new Error("登录窗口已关闭，请重试。");
-  } catch (error) {
-    tab?.close();
-    throw error;
-  }
+const pendingBrowserLogin = "cosmic.factory.pending-login";
 
-  const deadline = Math.min(Date.now() + 300_000, flow.expires_at * 1000);
-  let failures = 0;
-  while (!signal.aborted && Date.now() < deadline) {
-    await new Promise(resolve => window.setTimeout(resolve, 1000));
-    if (signal.aborted) return;
-    let status;
-    try {
-      status = (await api.accountOAuthStatus(flow.state, signal)).status;
-      failures = 0;
-    } catch {
-      if (signal.aborted) return;
-      if (++failures >= 3) throw new Error("无法连接本机登录服务，请重试。");
-      continue;
-    }
-    if (signal.aborted) return;
-    if (status === "complete") {
-      rememberSite(activeSite);
-      return;
-    }
-    if (status === "failed") throw new Error("登录未完成，请重新登录。");
-    if (status === "expired") break;
-    if (tab?.closed) throw new Error("登录窗口已关闭，请重试。");
-  }
-  if (!signal.aborted) throw new Error("登录已超时，请重新登录。");
+function loopbackBrowser(): boolean {
+  return !window.cosmic && window.location.protocol === "http:" &&
+    ["127.0.0.1", "localhost", "[::1]"].includes(window.location.hostname) &&
+    window.top === window && !window.location.pathname.startsWith("/vllm-tunnel/");
+}
+
+export function resumeLocalLogin() {
+  if (!loopbackBrowser()) return;
+  // Back or refresh must retire this tab's own uncompleted ticket. The server
+  // ignores a cancel after success or after a newer attempt from another tab.
+  try {
+    const state = sessionStorage.getItem(pendingBrowserLogin);
+    sessionStorage.removeItem(pendingBrowserLogin);
+    if (isLoginState(state)) void api.accountOAuthCancel(state).catch(() => {});
+  } catch { /* The in-memory server timeout still applies. */ }
+}
+
+// Native clients use the OS browser. A browser served from the same loopback
+// server navigates in place, with a fixed same-origin return after the exchange.
+export async function loginInBrowser(site: Site, signal: AbortSignal, switching = false, options?: { automatic: boolean; stage: (stage: LoginStage) => void }): Promise<boolean> {
+  if (signal.aborted) return false;
+  const desktop = window.cosmic?.openLogin;
+  const browser = loopbackBrowser();
+  const cannotOpen = () => new Error(isChinese ? "无法打开默认浏览器，请确认系统的浏览器设置。" : "Check your default browser and try again.");
+  if (!desktop && !browser) throw cannotOpen();
+  const selected = await runLogin(api, {
+    site, signal, switching, automatic: options?.automatic === true, stage: options?.stage, chinese: isChinese,
+    closed: () => false,
+    navigate: browser ? (url, state) => {
+      try { sessionStorage.setItem(pendingBrowserLogin, state); } catch { /* No persistent secret is required. */ }
+      try { window.location.assign(url); }
+      catch { throw cannotOpen(); }
+    } : undefined,
+    async open(url) {
+      if (!desktop) throw cannotOpen();
+      try { await desktop(url); }
+      catch { throw cannotOpen(); }
+    },
+  });
+  if (!selected || selected === "navigating" || signal.aborted) return false;
+  rememberSite(selected);
+  return true;
 }

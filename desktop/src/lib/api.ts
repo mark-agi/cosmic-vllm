@@ -1,3 +1,4 @@
+import type { DiagnosticSnapshot, DiagnosticJob, GpuTest, Scope, Volume } from "./hardwareDiagnostics";
 import type {
   AddonItem,
   AddonTask,
@@ -7,7 +8,7 @@ import type {
   BenchmarkResult,
   ChatFileExtractResult,
   ClearVramResult,
-  CloudChannel,
+  OwnerChannelStatus,
   CosmicAccountStatus,
   CosmicHyperProbe,
   CosmicProfilePayload,
@@ -87,16 +88,26 @@ export function hubAvatarProxyUrl(url?: string): string {
   return `${getApiBase()}/api/hub/avatar?url=${encodeURIComponent(url)}`;
 }
 
+/** Keep implementation details in diagnostics and open-source notices. */
+export function formatRunMode(mode?: PerformanceModeId | null): string {
+  switch (mode) {
+    case "max_speed": return "极速模式";
+    case "balanced": return "中档模式";
+    case "memory_tier": return "极致模式";
+    default: return "本地推理";
+  }
+}
+
 export function formatEngineLabel(engineId?: string | null, _edition?: AppEdition): string {
   if (!engineId) return "未加载";
   switch (engineId.toLowerCase()) {
     case "cosmic_turbo":
     case "cosmic_mlx":
-      return "超极速模式";
+      return "极速模式";
     case "cosmic_compress":
-      return "适中模式";
+      return "中档模式";
     case "cosmic_universe":
-      return "超级压缩模式";
+      return "极致模式";
     case "cosmic_hyper":
       return "单卡极限工具";
     case "vllm":
@@ -120,7 +131,7 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
     res = await fetch(url, fetchInit);
   } catch (err) {
     // Auto-retry once on transient socket reset / Failed to fetch for idempotent GET requests
-    if (method === "GET") {
+    if (method === "GET" && !init?.signal?.aborted) {
       await new Promise((r) => setTimeout(r, 350));
       try {
         res = await fetch(url, fetchInit);
@@ -133,13 +144,18 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
   }
   if (!res.ok) {
     let msg = `HTTP ${res.status}`;
+    let reason: string | undefined;
     try {
       const err = await res.json();
       msg = err.detail || err.message || msg;
+      if (typeof err.reason === "string") reason = err.reason;
     } catch {
       /* noop */
     }
-    throw new Error(msg);
+    if (res.status === 401 && msg === "REMOTE_UNLOCK_REQUIRED" && typeof window !== "undefined") {
+      window.dispatchEvent(new Event("cosmic:remote-expired"));
+    }
+    throw Object.assign(new Error(msg), { status: res.status, reason });
   }
   try {
     return await res.json() as T;
@@ -149,6 +165,22 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  dashboardSummary: (signal: AbortSignal, activity = false) =>
+    req<import("./remoteDashboard").DashboardSummary>("/api/dashboard/summary", {
+      signal, cache: "no-store", headers: activity ? { "x-cosmic-activity": "user" } : {},
+    }),
+  diagnosticStatus: (signal: AbortSignal) =>
+    req<DiagnosticSnapshot>("/api/system/diagnostics", { signal, cache: "no-store" }),
+  startDiagnostic: (scope: Scope, volume: Volume, signal: AbortSignal) =>
+    req<DiagnosticJob>("/api/system/diagnostics", {
+      method: "POST", signal, body: JSON.stringify({ scope, volume }),
+    }),
+  startGpuDiagnostic: (scope: GpuTest, gpu_uuid: string, signal: AbortSignal) =>
+    req<DiagnosticJob>("/api/system/diagnostics/gpu", {
+      method: "POST", signal, body: JSON.stringify({ scope, gpu_uuid, confirmation: "run-single-gpu-load" }),
+    }),
+  stopDiagnostic: (jobId: string, signal: AbortSignal) =>
+    req<DiagnosticJob>(`/api/system/diagnostics/${encodeURIComponent(jobId)}/stop`, { method: "POST", signal }),
   hardware: (force = false) => req<HardwareSnapshot>(force ? "/api/hardware?force=true" : "/api/hardware"),
   engines: (edition?: AppEdition) =>
     req<{ edition: AppEdition; engines: EngineInfo[]; modes: PerformanceMode[] }>(
@@ -178,10 +210,10 @@ export const api = {
       body: JSON.stringify({ gpu_ids, engine }),
     }),
   systemProcesses: () => req<SystemProcessesPayload>("/api/system/processes"),
-  clearVram: (pids?: number[]) =>
+  clearVram: (pids?: number[], slot_id?: string) =>
     req<ClearVramResult>("/api/system/clear-vram", {
       method: "POST",
-      body: JSON.stringify(pids ? { pids } : {}),
+      body: JSON.stringify(pids ? { pids, slot_id } : {}),
     }),
   uninstallRuntime: (target = "all", kill_processes = true) =>
     req<UninstallRuntimeResult>("/api/system/uninstall-runtime", {
@@ -198,6 +230,9 @@ export const api = {
     edition?: AppEdition;
   }) => req<EnvActionResult>("/api/system/env-action", { method: "POST", body: JSON.stringify(payload) }),
   verifyHyperCore: () => req<CosmicHyperProbe>("/api/plugins/hyper-core/verify", { method: "POST" }),
+  runtimePresets: () => req<{ choices: import("../types").QuickChoice[]; hint?: string; retry_memory?: boolean }>("/api/runtime/presets"),
+  startPreset: (choice_id: string, confirm_cpu: boolean) =>
+    req<RuntimeStatus>("/api/runtime/start", { method: "POST", body: JSON.stringify({ choice_id, confirm_cpu }) }),
   runtimeStatus: () => req<RuntimeStatus>("/api/runtime/status"),
   runtimeLogs: (tail = 120, slotId?: string) =>
     req<{ lines: string[] }>(slotId ? `/api/runtime/logs?tail=${tail}&slot_id=${encodeURIComponent(slotId)}` : `/api/runtime/logs?tail=${tail}`),
@@ -238,10 +273,10 @@ export const api = {
   patchConfig: (patch: Record<string, unknown>) =>
     req<Record<string, unknown>>("/api/config", { method: "PATCH", body: JSON.stringify(patch) }),
   appUpdateCheck: (edition?: AppEdition) =>
-    req<AppUpdateCheckResult>(edition ? `/api/app/update-check?edition=${edition}` : "/api/app/update-check"),
+    req<AppUpdateCheckResult>(edition ? `/api/app/update-check?edition=${edition}` : "/api/app/update-check", { signal: AbortSignal.timeout(30_000), cache: "no-store" }),
   appUpdateDownload: (payload: { download_url: string; mirrors?: string[]; version?: string; filename?: string; sha256?: string }) =>
-    req<AppUpdateStatus>("/api/app/update-download", { method: "POST", body: JSON.stringify(payload) }),
-  appUpdateStatus: () => req<AppUpdateStatus>("/api/app/update-status"),
+    req<AppUpdateStatus>("/api/app/update-download", { method: "POST", signal: AbortSignal.timeout(30_000), body: JSON.stringify(payload) }),
+  appUpdateStatus: () => req<AppUpdateStatus>("/api/app/update-status", { signal: AbortSignal.timeout(6_000), cache: "no-store" }),
   chatExtractFile: (filename: string, content_base64: string) =>
     req<ChatFileExtractResult>("/api/chat/extract-file", {
       method: "POST",
@@ -291,6 +326,7 @@ export const api = {
     req<{
       ok: boolean;
       cosmic_bots_detected: boolean;
+      config_synced: boolean;
       provider_file: string;
       models_file: string;
       base_url: string;
@@ -300,39 +336,50 @@ export const api = {
       message: string;
     }>("/api/integrations/cosmic-bot/import", { method: "POST", body: JSON.stringify({ use_tunnel }) }),
   // CosmicAPI Account Login & Cloud Compute Binding
-  gateInfo: (edition?: AppEdition) =>
-    req<GateInfo>(edition ? `/api/account/gate-info?edition=${edition}` : "/api/account/gate-info"),
+  gateInfo: (edition?: AppEdition, brief = false) => {
+    const params = new URLSearchParams();
+    if (edition) params.set("edition", edition);
+    if (brief) params.set("brief", "true");
+    return req<GateInfo>(`/api/account/gate-info${params.size ? "?" + params : ""}`);
+  },
   accountPreferredSite: (force = false) =>
     req<{ site: "global" | "cn"; default_site?: "global" | "cn" }>(
       force ? "/api/account/preferred-site?force=true" : "/api/account/preferred-site",
     ),
   accountStatus: (brief = false) => req<CosmicAccountStatus>(brief ? "/api/account/status?brief=true" : "/api/account/status"),
-  accountOAuthStart: (site: "global" | "cn") =>
+  accountOAuthStart: (site: "global" | "cn", returnToApp = false) =>
     req<{ auth_url: string; state: string; site: string; origin: string; expires_at: number }>("/api/account/oauth/start", {
       method: "POST",
-      body: JSON.stringify({ site }),
+      body: JSON.stringify({ site, return_to_app: returnToApp }),
     }),
   accountOAuthStatus: (state: string, signal: AbortSignal) =>
-    req<{ status: "pending" | "complete" | "failed" | "expired" }>("/api/account/oauth/status", {
+    req<{ status: "pending" | "complete" | "failed" | "expired"; reason?: string }>("/api/account/oauth/status", {
       method: "POST", body: JSON.stringify({ state }), signal,
     }),
-  accountRemoteUnlock: (payload: { method: "pin"; pin: string }) =>
+  accountOAuthCancel: (state: string) =>
+    req<{ ok: boolean }>("/api/account/oauth/cancel", {
+      method: "POST", body: JSON.stringify({ state }), keepalive: true,
+    }),
+  accountRemoteUnlock: (payload: { method: "pin"; pin: string } | { method: "password"; password: string }) =>
     req<{ ok: boolean; remote_unlocked: boolean }>("/api/account/remote-unlock", {
       method: "POST", body: JSON.stringify(payload),
     }),
   accountRemoteLock: () => req<{ ok: boolean; remote_unlocked: boolean }>("/api/account/remote-lock", { method: "POST" }),
+  setDashboardPassword: (password: string) =>
+    req<{ok: boolean; version: number; dashboard_auth: "password"}>("/api/account/dashboard-password", {
+      method: "POST", body: JSON.stringify({ password }),
+    }),
   getDashboardPin: () => req<{ pin: string; version: number }>("/api/account/dashboard-pin"),
   setDashboardPin: (pin: string) =>
     req<{ ok: boolean; pin: string; version: number }>("/api/account/dashboard-pin", {
       method: "POST",
       body: JSON.stringify({ pin }),
     }),
-  accountBindChannel: (channel_name = "") =>
-    req<{ ok: boolean; channel: CloudChannel; tunnel: TunnelStatus }>("/api/account/bind-channel", {
-      method: "POST",
-      body: JSON.stringify({ channel_name }),
+  ownerChannel: () => req<OwnerChannelStatus>("/api/companion/remote"),
+  setOwnerChannel: (enabled: boolean, label: string) =>
+    req<OwnerChannelStatus>("/api/companion/remote", {
+      method: "POST", body: JSON.stringify({ enabled, label }),
     }),
-  accountUnbindChannel: () => req<{ ok: boolean }>("/api/account/unbind-channel", { method: "POST" }),
   accountLogout: () => req<{ ok: boolean }>("/api/account/logout", { method: "POST" }),
   accountProfile: () => req<CosmicProfilePayload>("/api/account/profile"),
   updateAccountProfile: (display_name: string) =>
@@ -345,10 +392,10 @@ export const api = {
       "/api/account/avatar",
       { method: "POST", body: JSON.stringify({ data_url, filename }) },
     ),
-  accountSwitchSite: (site: "global" | "cn") =>
+  accountSwitchSite: (site: "global" | "cn", returnToApp = false) =>
     req<{ ok: boolean; auth_url: string; state: string; site: string; origin: string; expires_at: number }>("/api/account/switch-site", {
       method: "POST",
-      body: JSON.stringify({ site }),
+      body: JSON.stringify({ site, return_to_app: returnToApp }),
     }),
   updateRoiSettings: (hardware_cost_cny: number) =>
     req<{ ok: boolean; hardware_cost_cny: number; local_usage: import("../types").LocalUsageSummary }>(
@@ -398,6 +445,7 @@ export const api = {
       sizeTier?: HubSizeTier;
       formatFilter?: HubFormatFilter;
       vendor?: HubVendorFilter;
+      signal?: AbortSignal;
     },
   ) => {
     const sp = new URLSearchParams({
@@ -418,7 +466,7 @@ export const api = {
       has_more?: boolean;
       items: HubModelItem[];
       notice?: string;
-    }>(`/api/hub/search?${sp.toString()}`);
+    }>(`/api/hub/search?${sp.toString()}`, { signal: opts?.signal });
   },
   hubQuickDownload: (source: "modelscope" | "github" | "huggingface", repo_id: string, preferred_file = "", avatar_url = "", reference_bytes?: number | null) =>
     req<{ ok: boolean; source: string; repo_id: string; selected_files: HubFileItem[]; tasks: DownloadTask[] }>(

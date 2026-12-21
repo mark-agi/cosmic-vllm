@@ -7,6 +7,8 @@ import platform
 import re
 import secrets
 import shutil
+import tempfile
+import threading
 import uuid
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
@@ -367,9 +369,13 @@ class CosmicConfig:
     tunnel_secret: str = field(default_factory=lambda: secrets.token_hex(16))
     tunnel_relay_ws: str = "wss://cosmicagi.online/vllm-tunnel/_ws"
     tunnel_public_origin: str = "https://cosmicagi.online"
-    auto_bind_cloud: bool = True
+    auto_bind_cloud: bool = False  # retired legacy setting, never enables account control
+    channel_owner: str = ""
+    channel_label: str = "Cosmic Factory"
+    channel_epoch: int = 0
     dashboard_pin: str = field(default_factory=lambda: f"{secrets.randbelow(900000) + 100000}")
     dashboard_pin_version: int = 1
+    dashboard_password_hash: str = ""
     cosmic_account: dict[str, Any] = field(default_factory=dict)
     # Desktop lifecycle & background residency preferences
     close_to_tray: bool = True
@@ -538,6 +544,7 @@ class ConfigStore:
         self.data_dir = data_dir or default_data_dir()
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.path = self.data_dir / "config.json"
+        self._lock = threading.RLock()
         self.config = self._load()
 
     def _load(self) -> CosmicConfig:
@@ -546,6 +553,12 @@ class ConfigStore:
                 raw = json.loads(self.path.read_text(encoding="utf-8-sig"))
                 valid = {k: v for k, v in raw.items() if k in CosmicConfig.__dataclass_fields__}
                 cfg = CosmicConfig(**valid)
+                # Upgrade only a saved international login. Do not force a
+                # disk write just for the alias or guess a missing region.
+                account = cfg.cosmic_account
+                if (isinstance(account, dict) and account.get("site") == "global"
+                        and account.get("origin") == "https://cosmicapi.cn"):
+                    cfg.cosmic_account = {**account, "origin": "https://cosmicapi.online"}
                 dirty = False
                 if not cfg.device_id:
                     cfg.device_id = uuid.uuid4().hex[:16]
@@ -574,15 +587,26 @@ class ConfigStore:
         return cfg
 
     def save(self, cfg: CosmicConfig | None = None) -> CosmicConfig:
-        if cfg is not None:
-            self.config = cfg
-        self.path.write_text(json.dumps(asdict(self.config), indent=2, ensure_ascii=False), encoding="utf-8")
-        return self.config
+        with self._lock:
+            pending = cfg if cfg is not None else self.config
+            fd, name = tempfile.mkstemp(dir=self.data_dir, prefix=".config-")
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    json.dump(asdict(pending), f, indent=2, ensure_ascii=False)
+                os.replace(name, self.path)
+            finally:
+                Path(name).unlink(missing_ok=True)
+            self.config = pending
+            return pending
+
+    def locked(self):
+        """Serialize read-modify-write operations across the local configuration."""
+        return self._lock
 
     def update(self, patch: dict[str, Any]) -> CosmicConfig:
-        data = asdict(self.config)
-        for k, v in patch.items():
-            if k in CosmicConfig.__dataclass_fields__:
-                data[k] = v
-        self.config = CosmicConfig(**data)
-        return self.save()
+        with self._lock:
+            data = asdict(self.config)
+            for k, v in patch.items():
+                if k in CosmicConfig.__dataclass_fields__:
+                    data[k] = v
+            return self.save(CosmicConfig(**data))

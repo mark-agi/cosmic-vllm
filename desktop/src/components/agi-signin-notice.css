@@ -1,0 +1,21 @@
+.agi-signin-notice {
+  display: block;
+  margin-top: 12px;
+  max-width: 100%;
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 1.7;
+  color: inherit;
+  text-align: center;
+  text-wrap: pretty;
+  -webkit-app-region: no-drag;
+}
+.agi-signin-notice a {
+  color: inherit;
+  text-decoration: underline;
+  text-underline-offset: 0.18em;
+}
+.agi-signin-notice a:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: 3px;
+}

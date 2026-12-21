@@ -12,42 +12,102 @@ import time
 from pathlib import Path
 from typing import Any
 
-# Supported NVIDIA consumer GPU PCI device IDs for Linux kernel GPU Unlock
+# Linux GPU Unlock recipe IDs (NVIDIA vendor 10DE), pinned to the upstream device table:
+# https://github.com/Zagitta/gpu-unlock/blob/7eb51bccae0a0b7e599e084d971170e9a1e82d0c/kernel/gpu_unlock/recipes.c#L387-L434
+# Match PCI IDs only. The upstream Stable tier covers identified GeForce RTX 30
+# cards. For engineering samples, CMP and ambiguous IDs keep the chip family
+# and Experimental tier. A table match does not establish driver readiness.
 GPU_UNLOCK_SUPPORTED_IDS: dict[str, tuple[str, str, str]] = {
-    "2200": ("GA102", "RTX 3090", "Stable"),
-    "2203": ("GA102", "RTX 3090 Ti", "Stable"),
-    "2204": ("GA102", "RTX 3090", "Stable"),
-    "2205": ("GA102", "RTX 3080 12G", "Stable"),
-    "2206": ("GA102", "RTX 3080 (10G/20G)", "Stable"),
-    "2207": ("GA102", "RTX 3080 Ti", "Stable"),
-    "2208": ("GA102", "RTX 3080 Ti", "Stable"),
-    "220A": ("GA102", "RTX 3080 LHR", "Stable"),
-    "2216": ("GA102", "RTX 3080 LHR", "Stable"),
-    "2482": ("GA104", "RTX 3070 Ti", "Stable"),
-    "2484": ("GA104", "RTX 3070", "Stable"),
-    "2486": ("GA104", "RTX 3060 Ti", "Stable"),
-    "2488": ("GA104", "RTX 3070 LHR", "Stable"),
-    "2489": ("GA104", "RTX 3060 Ti LHR", "Stable"),
-    "2503": ("GA106", "RTX 3060 12G", "Stable"),
-    "2504": ("GA106", "RTX 3060 12G LHR", "Stable"),
-    "2684": ("AD102", "RTX 4090", "Experimental"),
-    "2685": ("AD102", "RTX 4090 D", "Experimental"),
-    "2702": ("AD103", "RTX 4080 SUPER", "Experimental"),
-    "2704": ("AD103", "RTX 4080", "Experimental"),
-    "2705": ("AD103", "RTX 4070 Ti SUPER", "Experimental"),
-    "2782": ("AD104", "RTX 4070 Ti", "Experimental"),
-    "2783": ("AD104", "RTX 4070 SUPER", "Experimental"),
-    "2786": ("AD104", "RTX 4070", "Experimental"),
-    "2803": ("AD106", "RTX 4060 Ti 8G", "Experimental"),
-    "2805": ("AD106", "RTX 4060 Ti 16G", "Experimental"),
-    "2882": ("AD107", "RTX 4060", "Experimental"),
-    "1E02": ("TU102", "TITAN RTX", "Experimental"),
+    # Turing
+    "1E03": ("TU102", "RTX 2080 Ti", "Experimental"),
     "1E04": ("TU102", "RTX 2080 Ti", "Experimental"),
     "1E07": ("TU102", "RTX 2080 Ti", "Experimental"),
+    "1E2D": ("TU102", "TU102", "Experimental"),
+    "1E2E": ("TU102", "TU102", "Experimental"),
     "1E81": ("TU104", "RTX 2080 SUPER", "Experimental"),
     "1E82": ("TU104", "RTX 2080", "Experimental"),
     "1E84": ("TU104", "RTX 2070 SUPER", "Experimental"),
+    "1E87": ("TU104", "RTX 2080", "Experimental"),
+    "1E89": ("TU104", "RTX 2060", "Experimental"),
+    "1EC2": ("TU104", "RTX 2070 SUPER", "Experimental"),
+    "1EC7": ("TU104", "RTX 2070 SUPER", "Experimental"),
+    "1F02": ("TU106", "RTX 2070", "Experimental"),
+    "1F03": ("TU106", "RTX 2060", "Experimental"),
+    "1F06": ("TU106", "RTX 2060 SUPER", "Experimental"),
+    "1F07": ("TU106", "RTX 2070", "Experimental"),
     "1F08": ("TU106", "RTX 2060", "Experimental"),
+    "1F42": ("TU106", "RTX 2060 SUPER", "Experimental"),
+    "1F47": ("TU106", "RTX 2060 SUPER", "Experimental"),
+    # Ampere
+    "2200": ("GA102", "GA102", "Experimental"),
+    "2203": ("GA102", "RTX 3090 Ti", "Stable"),
+    "2204": ("GA102", "RTX 3090", "Stable"),
+    "2205": ("GA102", "RTX 3080 Ti", "Stable"),
+    "2206": ("GA102", "RTX 3080", "Stable"),
+    "2207": ("GA102", "RTX 3070 Ti", "Stable"),
+    "2208": ("GA102", "RTX 3080 Ti", "Stable"),
+    "220A": ("GA102", "RTX 3080", "Stable"),
+    "220D": ("GA102", "GA102", "Experimental"),
+    "2216": ("GA102", "RTX 3080 LHR", "Stable"),
+    "222B": ("GA102", "GA102", "Experimental"),
+    "222F": ("GA102", "GA102", "Experimental"),
+    "2414": ("GA103", "RTX 3060 Ti", "Stable"),
+    "2480": ("GA104", "GA104", "Experimental"),
+    "2482": ("GA104", "RTX 3070 Ti", "Stable"),
+    "2483": ("GA104", "GA104", "Experimental"),
+    "2484": ("GA104", "RTX 3070", "Stable"),
+    "2486": ("GA104", "RTX 3060 Ti", "Stable"),
+    "2487": ("GA104", "RTX 3060", "Stable"),
+    "2488": ("GA104", "RTX 3070 LHR", "Stable"),
+    "2489": ("GA104", "RTX 3060 Ti LHR", "Stable"),
+    "248A": ("GA104", "GA104", "Experimental"),
+    "248C": ("GA104", "RTX 3070 Ti", "Stable"),
+    "248D": ("GA104", "RTX 3070", "Stable"),
+    "248E": ("GA104", "RTX 3060 Ti", "Stable"),
+    "249C": ("GA104", "RTX 3080 Laptop", "Stable"),
+    "249D": ("GA104", "RTX 3070 Laptop", "Stable"),
+    "249F": ("GA104", "GA104", "Experimental"),
+    "24A0": ("GA104", "RTX 3070 Ti Laptop", "Stable"),
+    "24A4": ("GA104", "GA104", "Experimental"),
+    "24AC": ("GA104", "GA104", "Experimental"),
+    "24AD": ("GA104", "GA104", "Experimental"),
+    "24AF": ("GA104", "GA104", "Experimental"),
+    "24BF": ("GA104", "GA104", "Experimental"),
+    "24C0": ("GA104", "GA104", "Experimental"),
+    "24C7": ("GA104", "RTX 3060", "Stable"),
+    "24C8": ("GA104", "RTX 3070", "Stable"),
+    "24C9": ("GA104", "RTX 3060 Ti", "Stable"),
+    "24DC": ("GA104", "RTX 3080 Laptop", "Stable"),
+    "24DD": ("GA104", "RTX 3070 Laptop", "Stable"),
+    "24DF": ("GA104", "GA104", "Experimental"),
+    "24E0": ("GA104", "RTX 3070 Ti Laptop", "Stable"),
+    "2501": ("GA106", "RTX 3060", "Stable"),
+    "2503": ("GA106", "RTX 3060", "Stable"),
+    "2504": ("GA106", "RTX 3060 LHR", "Stable"),
+    "2505": ("GA106", "GA106", "Experimental"),
+    "2507": ("GA106", "RTX 3050", "Stable"),
+    "2508": ("GA106", "RTX 3050", "Stable"),
+    "2509": ("GA106", "RTX 3060", "Stable"),
+    "252F": ("GA106", "GA106", "Experimental"),
+    "2544": ("GA106", "RTX 3060", "Stable"),
+    # Ada Lovelace
+    "2684": ("AD102", "RTX 4090", "Experimental"),
+    "2685": ("AD102", "RTX 4090 D", "Experimental"),
+    "2689": ("AD102", "RTX 4070 Ti SUPER", "Experimental"),
+    "2702": ("AD103", "RTX 4080 SUPER", "Experimental"),
+    "2704": ("AD103", "RTX 4080", "Experimental"),
+    "2705": ("AD103", "RTX 4070 Ti SUPER", "Experimental"),
+    "2709": ("AD103", "RTX 4070", "Experimental"),
+    "2757": ("AD103", "RTX 4090 Laptop", "Experimental"),
+    "2782": ("AD104", "RTX 4070 Ti", "Experimental"),
+    "2783": ("AD104", "RTX 4070 SUPER", "Experimental"),
+    "2786": ("AD104", "RTX 4070", "Experimental"),
+    "2803": ("AD106", "RTX 4060 Ti", "Experimental"),
+    "2805": ("AD106", "RTX 4060 Ti", "Experimental"),
+    "2882": ("AD107", "RTX 4060", "Experimental"),
+    "28A0": ("AD107", "RTX 4060 Laptop", "Experimental"),
+    "28E0": ("AD107", "RTX 4060 Laptop", "Experimental"),
+    "28E1": ("AD107", "RTX 4050 Laptop", "Experimental"),
 }
 
 # Supported NVIDIA Volta GPUs (sm_70) for Linux Volta CUDA-13 Revive compatibility layer (mandatory on V100)
@@ -294,6 +354,56 @@ def _resolve_nvidia_smi() -> str | None:
     return None
 
 
+# Driver versions use different column names. Only cache the negotiated
+# format for a short time and never reuse an old utilization or thermal flag.
+_SMI_DIALECT: tuple[str, int, float] | None = None
+
+
+def _query_gpu_table(binary: str, fields: list[str]) -> str:
+    global _SMI_DIALECT
+    dialects = ("clocks_event_reasons", "clocks_throttle_reasons", "")
+    first = 0
+    if _SMI_DIALECT and _SMI_DIALECT[0] == binary and time.monotonic() < _SMI_DIALECT[2]:
+        first = _SMI_DIALECT[1]
+    for choice in range(first, len(dialects)):
+        prefix = dialects[choice]
+        extra = (["clocks.sm"] + [prefix + "." + reason for reason in (
+            "sw_thermal_slowdown", "hw_thermal_slowdown", "sw_power_cap"
+        )]) if prefix else []
+        try:
+            out = subprocess.check_output(
+                [binary, f"--query-gpu={','.join(fields + extra)}", "--format=csv,noheader,nounits"],
+                encoding="utf-8", errors="replace", timeout=6,
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+            )
+        except subprocess.CalledProcessError as exc:
+            if exc.returncode in (1, 2) and extra:
+                continue
+            _SMI_DIALECT = None
+            raise
+        if choice != first or first == 0:
+            _SMI_DIALECT = (binary, choice, time.monotonic() + 90)
+        return out
+    raise ValueError("No NVIDIA inventory fields")
+
+
+def _clock_flag(value: str) -> bool | None:
+    return {"active": True, "not active": False}.get(value.strip().lower())
+
+
+def _clock_state(parts: list[str]) -> dict[str, Any]:
+    if len(parts) != 19:
+        return {}
+    sw, hw, power = (_clock_flag(v) for v in parts[16:])
+    thermal = True if sw is True or hw is True else False if sw is False and hw is False else None
+    mhz = _safe_float(parts[15])
+    return {
+        "sm_clock_mhz": int(mhz) if math.isfinite(mhz) and 0 < mhz <= 20000 else None,
+        "thermal_slowdown": thermal, "sw_thermal_slowdown": sw,
+        "hw_thermal_slowdown": hw, "sw_power_cap": power,
+    }
+
+
 def query_gpus(force: bool = False) -> tuple[list[dict[str, Any]], str | None]:
     """A failed probe must never resurrect a previously installed CUDA board."""
     global _NVSMI_COOLDOWN_UNTIL, _NVSMI_DEGRADED
@@ -319,11 +429,7 @@ def query_gpus(force: bool = False) -> tuple[list[dict[str, Any]], str | None]:
             "pcie.link.gen.current", "pcie.link.width.current", "pci.bus_id", "uuid",
         ]
         try:
-            out = subprocess.check_output(
-                [nvsmi, f"--query-gpu={','.join(fields)}", "--format=csv,noheader,nounits"],
-                encoding="utf-8", errors="replace", timeout=6,
-                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-            )
+            out = _query_gpu_table(nvsmi, fields)
         except subprocess.CalledProcessError as exc:
             # nvidia-smi code 9 means no driver is loaded. PCI can still be complete.
             _NVSMI_DEGRADED = exc.returncode != 9
@@ -362,7 +468,7 @@ def _parse_gpu_rows(out: str, width: int) -> list[dict[str, Any]]:
     seen = set()
     for line in out.strip().splitlines():
         parts = [p.strip() for p in line.split(",")]
-        if len(parts) != width or not parts[0].isdecimal():
+        if len(parts) not in (width, width + 4) or not parts[0].isdecimal():
             continue
         raw_pci = parts[3].upper().replace("0X", "")
         if not re.fullmatch(r"[0-9A-F]{4}10DE", raw_pci):
@@ -390,6 +496,7 @@ def _parse_gpu_rows(out: str, width: int) -> list[dict[str, Any]]:
             "vram_free_mib": round(_safe_float(parts[6]), 1),
             "utilization_pct": round(_safe_float(parts[7]), 1),
             "temperature_c": round(_safe_float(parts[8]), 1),
+            **_clock_state(parts),
             "power_draw_w": round(_safe_float(parts[9]), 1),
             "power_limit_w": round(_safe_float(parts[10]), 1),
             "pcie_gen": int(_safe_float(parts[11])),
@@ -1314,6 +1421,9 @@ def evaluate_model_fit(size_bytes: int, is_moe: bool, name: str, hw: dict[str, A
     vram_gib = hw.get("total_vram_gib") or 0.0
     ram_gib = (hw.get("ram") or {}).get("total_gib") or 0.0
     is_apple = bool(hw.get("is_apple_silicon") or hw.get("unified_memory") or str(hw.get("os") or "").lower() == "darwin")
+    if not is_apple and "CUDA_VISIBLE_DEVICES" in os.environ:
+        from .parallel import selected_hardware
+        vram_gib = selected_hardware(hw, None)["total_vram_gib"]
     low = name.lower()
 
     if is_apple:
@@ -1322,28 +1432,28 @@ def evaluate_model_fit(size_bytes: int, is_moe: bool, name: str, hw: dict[str, A
                 "fit": "unknown",
                 "badge": "查看文件规格",
                 "recommended_mode": "max_speed",
-                "recommended_engine": "极速档（超快）",
+                "recommended_engine": "极速模式",
             }
         # Apple Silicon shares one unified memory pool (vram_gib ≈ 75–82% Metal GPU ceiling)
-        if vram_gib > 0 and size_gib <= max(2.0, vram_gib - 1.2):
+        if vram_gib > 0 and size_gib <= max(0.0, vram_gib - 1.2):
             return {
                 "fit": "full_vram",
-                "badge": f"统一内存满血直出 ({size_gib:.1f} GiB)",
+                "badge": f"权重预计可放入统一内存 ({size_gib:.1f} GiB)",
                 "recommended_mode": "max_speed",
-                "recommended_engine": "极速档（超快）",
+                "recommended_engine": "极速模式",
             }
         if ram_gib > 0 and size_gib <= max(vram_gib, ram_gib - 2.0):
             return {
                 "fit": "hybrid_ok",
-                "badge": f"统一内存省内存运行 ({size_gib:.1f} GiB)",
+                "badge": f"需缩小上下文并检查统一内存 ({size_gib:.1f} GiB)",
                 "recommended_mode": "balanced",
-                "recommended_engine": "均衡档（超快与压缩）",
+                "recommended_engine": "中档模式",
             }
         return {
             "fit": "overflow",
             "badge": f"需 {size_gib:.0f} GiB+ 统一内存" + (" (支持 SSD 流式)" if is_moe else ""),
             "recommended_mode": "memory_tier",
-            "recommended_engine": "巨模档（超级压缩）",
+            "recommended_engine": "极致模式",
         }
 
     if size_gib <= 0:
@@ -1351,29 +1461,29 @@ def evaluate_model_fit(size_bytes: int, is_moe: bool, name: str, hw: dict[str, A
             "fit": "unknown",
             "badge": "查看文件规格",
             "recommended_mode": "balanced",
-            "recommended_engine": "极速档（超快）" if is_moe else "均衡档（超快与压缩）",
+            "recommended_engine": "极速模式" if is_moe else "中档模式",
         }
 
     if vram_gib > 0 and size_gib <= (vram_gib - 1.8):
         return {
             "fit": "full_vram",
-            "badge": f"显存可全装 ({size_gib:.1f} GiB)",
+            "badge": f"权重预计可放入显存 ({size_gib:.1f} GiB)",
             "recommended_mode": "max_speed",
-            "recommended_engine": "原装 vLLM" if low.endswith("safetensors") else "极速档（超快）",
+            "recommended_engine": "原装 vLLM" if low.endswith("safetensors") else "极速模式",
         }
 
     usable_pool = vram_gib + max(ram_gib - 8.0, 0.0)
     if size_gib <= usable_pool:
         return {
             "fit": "hybrid_ok",
-            "badge": f"显存+内存可运行 ({size_gib:.1f} GiB)",
+            "badge": f"需配合系统内存 ({size_gib:.1f} GiB)",
             "recommended_mode": "balanced" if is_moe else "memory_tier",
-            "recommended_engine": "均衡档（超快与压缩）" if is_moe else "巨模档（超级压缩）",
+            "recommended_engine": "中档模式" if is_moe else "极致模式",
         }
 
     return {
         "fit": "overflow",
         "badge": f"需 {size_gib:.0f} GiB+ 显存/内存",
         "recommended_mode": "memory_tier",
-        "recommended_engine": "巨模档（超级压缩）",
+        "recommended_engine": "极致模式",
     }

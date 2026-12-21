@@ -1,9 +1,10 @@
+import { GpuCheck, useGpuCheck } from "./GpuCheck";
 import { LoadTiming } from "./LoadTiming";
 import { backendName } from "../lib/loadTiming";
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import gsap from "gsap";
 import { api, formatEngineLabel } from "../lib/api";
-import { gpuInventoryKey, singleCardCandidate } from "../lib/gpuInventory";
+import { gpuInventoryKey, inferenceCards, singleCardCandidate } from "../lib/gpuInventory";
 import type {
   AppEdition,
   EngineCustomConfig,
@@ -11,7 +12,6 @@ import type {
   HardwareSnapshot,
   LoadPlanPreview,
   LocalModel,
-  MultiGpuTestResult,
   PerformanceModeId,
   RuntimeSlot,
   RuntimeStatus,
@@ -48,19 +48,19 @@ const GPU_BLOCKED_MSG = "未检测到可用 GPU 加速环境，已阻止回退�
 
 const ENGINE_META: Record<string, { label: string; badge: string; desc: string; mode: PerformanceModeId }> = {
   cosmic_turbo: {
-    label: "超极速模式",
+    label: "极速模式",
     badge: "持续生成优先",
     desc: "适合长文生成，短问答请对比首字用时",
     mode: "max_speed",
   },
   cosmic_compress: {
-    label: "适中模式",
+    label: "中档模式",
     badge: "专家缓存",
     desc: "按需缓存常用专家，在显存与主存间分配权重",
     mode: "balanced",
   },
   cosmic_universe: {
-    label: "超级压缩模式",
+    label: "极致模式",
     badge: "节省显存",
     desc: "适用于显存装不下的模型，速度取决于内存与传输带宽",
     mode: "memory_tier",
@@ -105,8 +105,6 @@ export const LoadModelModal: React.FC<Props> = ({
   const [dismissErrorPanel, setDismissErrorPanel] = useState<boolean>(false);
   const [selectedGpuIds, setSelectedGpuIds] = useState<string[]>([]);
   const [manualGpus, setManualGpus] = useState(false);
-  const [gpuTestBusy, setGpuTestBusy] = useState(false);
-  const [gpuTestResult, setGpuTestResult] = useState<MultiGpuTestResult | null>(null);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
   const [plan, setPlan] = useState<LoadPlanPreview | null>(null);
@@ -173,7 +171,11 @@ export const LoadModelModal: React.FC<Props> = ({
   const isLoading = runtime?.status === "loading" && !appendMode;
   const isErrorState = runtime?.status === "error" && !appendMode && !dismissErrorPanel;
   const isTierEngine = COSMIC_TIER_ENGINES.has(selectedEngine);
-  const detectedGpus = useMemo(() => hardware?.gpus || [], [hardware?.gpus]);
+  const detectedGpus = useMemo(() => inferenceCards(hardware), [hardware]);
+  const restrictedCount = Math.max(0, (hardware?.gpus.length ?? 0) - detectedGpus.length);
+  const blockedMessage = restrictedCount
+    ? "当前运行环境未分配可用显卡。请检查设备分配，或在首页选择 CPU 方案。"
+    : GPU_BLOCKED_MSG;
   const isApple = edition === "macos" || Boolean(hardware?.is_apple_silicon);
   const noGpuBlocked = !isApple && detectedGpus.length === 0;
   const inventoryKey = gpuInventoryKey(edition, hardware);
@@ -192,6 +194,11 @@ export const LoadModelModal: React.FC<Props> = ({
     () => models.find((m) => m.id === modelId) || models[0] || null,
     [models, modelId],
   );
+
+  const cacheArch = selectedModel?.architecture?.trim().toLowerCase();
+  const qwen2Cache = cacheArch ? cacheArch === "qwen2"
+    : /(?:^|[^a-z0-9])qwen[-_. ]?2(?:[._-]5)?(?![a-z0-9])/i.test(selectedModel?.name ?? "");
+  const effectiveStdKv = qwen2Cache && stdKv === "q4_0" ? "q8_0" : stdKv;
 
   const tierEngines = useMemo(() => {
     const order = ["cosmic_turbo", "cosmic_compress", "cosmic_universe"];
@@ -214,16 +221,15 @@ export const LoadModelModal: React.FC<Props> = ({
   const eligible = [...tierEngines, ...baselineEngines].filter((e) => !disabledReason(e));
   const canLoadEngine = eligible.some((e) => e.id === selectedEngine);
   const [planError, setPlanError] = useState("");
-  const launchError = !canLoadEngine ? "没有可用的兼容引擎，请去「引擎与硬件」检查安装状态。"
+  const launchError = selectedModel?.complete_shards === false ? "模型分片不完整，请先在模型库修复分片。"
+    : !canLoadEngine ? (eligible.length ? "请安装适配的专核，或手动选择兼容引擎。" : "请去「引擎与硬件」检查专核安装状态。")
     : planError || plan?.launch_error || (plan?.available === false ? "所选配置暂不可用" : "");
   const defaultEngine = (format: string) => {
     const options = [...tierEngines, ...baselineEngines].filter((e) => !disabledReason(e, format));
-    const volta = detectedGpus.some((g) => /v100|titan v|gv100/i.test(g.name));
-    if (volta && format === "gguf") {
-      const primary = options.find((e) => e.id === "standard");
-      if (primary) return primary.id;
-    }
-    return options[0]?.id || "";
+    // Never preselect the optional native GGUF server for a GPU machine.
+    const primary = options.find(e => e.id !== "standard");
+    if (primary) return primary.id;
+    return edition === "macos" || !detectedGpus.length ? options[0]?.id || "" : "";
   };
   useLayoutEffect(() => {
     if (open && selectedModel && !canLoadEngine) setSelectedEngine(defaultEngine(selectedModel.format));
@@ -275,7 +281,6 @@ export const LoadModelModal: React.FC<Props> = ({
       setAppendMode(false);
       setSingleUser(false);
       setDismissErrorPanel(false);
-      setGpuTestResult(null);
       return;
     }
     setErr("");
@@ -301,7 +306,6 @@ export const LoadModelModal: React.FC<Props> = ({
 
   const toggleGpu = (id: string) => {
     setManualGpus(true);
-    setGpuTestResult(null);
     setSelectedGpuIds((prev) => {
       const exists = prev.includes(id);
       const next = exists ? prev.filter((x) => x !== id) : [...prev, id];
@@ -315,21 +319,9 @@ export const LoadModelModal: React.FC<Props> = ({
     const allIds = detectedGpus.map((g) => String(g.index));
     setSelectedGpuIds(allIds);
     setVllmTp(String(Math.max(1, allIds.length)));
-    setGpuTestResult(null);
   };
 
-  const handleTestMultiGpu = async () => {
-    setGpuTestBusy(true);
-    setGpuTestResult(null);
-    try {
-      const res = await api.testMultiGpu(gpuPin || undefined, selectedEngine);
-      setGpuTestResult(res);
-    } catch (e) {
-      setErr(e instanceof Error ? e.message : String(e));
-    } finally {
-      setGpuTestBusy(false);
-    }
-  };
+  const gpuCheck = useGpuCheck(open ? inventoryKey : "", detectedGpus, gpuPin, selectedEngine);
 
   const allowSingleUser = edition === "linux" && selectedEngine === "cosmic_turbo" &&
     selectedModel?.format === "gguf" && selectedModel.is_moe === false && !selectedModel.expert_count &&
@@ -341,7 +333,7 @@ export const LoadModelModal: React.FC<Props> = ({
     if (selectedEngine === "standard") {
       const cfg: EngineCustomConfig = {
         ctx_size: contextLength,
-        kv_cache_type: stdKv,
+        kv_cache_type: effectiveStdKv,
         n_gpu_layers: Math.max(1, Number(stdNgl) || 99),
         parallel: Math.max(1, Number(stdParallel) || 1),
         batch_size: Math.max(256, Number(stdBatch) || 2048),
@@ -372,7 +364,7 @@ export const LoadModelModal: React.FC<Props> = ({
     setPlanError("");
     setPlan(null);
     setPlanLoading(false);
-    if (!open || !selectedModel || !canLoadEngine || isLocked || isLoading || isErrorState) return;
+    if (!open || !selectedModel || !canLoadEngine || noGpuBlocked || isLocked || isLoading || isErrorState) return;
     if (!isApple && detectedGpus.length > 0 && selectedGpuIds.length === 0) {
       setPlan(null);
       return;
@@ -388,7 +380,7 @@ export const LoadModelModal: React.FC<Props> = ({
         mode: meta.mode,
         engine: selectedEngine,
         context_length: contextLength,
-        kv_cache: isTierEngine ? "auto" : stdKv,
+        kv_cache: isTierEngine ? "auto" : effectiveStdKv,
         engine_config: buildCustomConfig(),
     };
     api.runtimePlan(request)
@@ -397,7 +389,7 @@ export const LoadModelModal: React.FC<Props> = ({
         if (initialChoiceFor.current !== selectedModel.id) {
           initialChoiceFor.current = selectedModel.id;
           const next = res.recommended_engine;
-          if (next && next !== selectedEngine && eligible.some(e => e.id === next)) {
+          if (next && next !== "standard" && next !== selectedEngine && eligible.some(e => e.id === next)) {
             setSelectedEngine(next);
             return;
           }
@@ -420,7 +412,6 @@ export const LoadModelModal: React.FC<Props> = ({
         if (automatic && ids.join(",") !== gpuPin) {
           setSelectedGpuIds(ids);
           setVllmTp(String(ids.length));
-          setGpuTestResult(null);
         }
         setPlan(preview);
       })
@@ -433,7 +424,7 @@ export const LoadModelModal: React.FC<Props> = ({
     return () => {
       cancelled = true;
     };
-  }, [open, selectedModel?.id, canLoadEngine, selectedEngine, contextLength, stdExtra, vllmExtra, vllmDtype, vllmKvDtype, vllmEager, stdNgl, stdNcmoe, stdKv, stdParallel, stdBatch, stdUbatch, stdThreads, singleUser, allowSingleUser, manualGpus, gpuPin, vllmTp, vllmPp, inventoryKey, isLocked, isLoading, isErrorState]);
+  }, [open, selectedModel?.id, canLoadEngine, selectedEngine, contextLength, stdExtra, vllmExtra, vllmDtype, vllmKvDtype, vllmEager, stdNgl, stdNcmoe, effectiveStdKv, stdParallel, stdBatch, stdUbatch, stdThreads, singleUser, allowSingleUser, manualGpus, gpuPin, vllmTp, vllmPp, inventoryKey, isLocked, isLoading, isErrorState]);
 
   useEffect(() => {
     if (!open || !isLoading) return;
@@ -461,7 +452,7 @@ export const LoadModelModal: React.FC<Props> = ({
   const handleSubmit = async () => {
     if (!selectedModel || !plan || planLoading || launchError) return;
     if (noGpuBlocked) {
-      setErr(GPU_BLOCKED_MSG);
+      setErr(blockedMessage);
       return;
     }
     if (!isApple && detectedGpus.length > 0 && selectedGpuIds.length === 0) {
@@ -478,7 +469,7 @@ export const LoadModelModal: React.FC<Props> = ({
         mode: meta.mode,
         engine: selectedEngine,
         context_length: contextLength,
-        kv_cache: isTierEngine ? "auto" : stdKv,
+        kv_cache: isTierEngine ? "auto" : effectiveStdKv,
         speculative,
         engine_config: buildCustomConfig(),
         keep_existing: appendMode,
@@ -792,11 +783,14 @@ export const LoadModelModal: React.FC<Props> = ({
                   }}
                 >
                   <IconAlertTriangle size={15} />
-                  <span>{GPU_BLOCKED_MSG}</span>
+                  <span>{blockedMessage}</span>
                 </div>
               )}
 
               {/* Explicit selection always takes priority over automatic placement. */}
+              {!isApple && !noGpuBlocked && restrictedCount > 0 && (
+                <div className="tag" role="status">仅列出已分配的显卡，另有 {restrictedCount} 张可在硬件监控中查看。</div>
+              )}
               {!isApple && detectedGpus.length > 0 && (
                 <fieldset style={{ margin: 0, padding: "11px 13px", borderRadius: 12, border: "1px solid var(--line)", background: "var(--surface-subtle)", minWidth: 0 }}>
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
@@ -818,11 +812,11 @@ export const LoadModelModal: React.FC<Props> = ({
                         type="button"
                         className="btn btn-sm"
                         style={{ minHeight: 24, padding: "0 9px", fontSize: 11.5 }}
-                        disabled={gpuTestBusy || selectedGpuIds.length === 0}
-                        onClick={() => void handleTestMultiGpu()}
+                        disabled={gpuCheck.busy || selectedGpuIds.length === 0}
+                        onClick={() => void gpuCheck.run()}
                       >
                         <IconShield size={12} />
-                        {gpuTestBusy ? "测试中…" : "多卡/异构混搭测试"}
+                        {gpuCheck.busy ? "测试中…" : "检查所选显卡"}
                       </button>
                     </div>
                   </div>
@@ -866,32 +860,7 @@ export const LoadModelModal: React.FC<Props> = ({
                     })}
                   </div>
 
-                  {gpuTestResult && (
-                    <div
-                      style={{
-                        marginTop: 9,
-                        padding: "8px 10px",
-                        borderRadius: 9,
-                        background: gpuTestResult.ok ? "var(--ok-soft)" : "var(--danger-soft)",
-                        border: `1px solid ${gpuTestResult.ok ? "rgba(63,115,84,0.3)" : "rgba(220,38,38,0.3)"}`,
-                        fontSize: 11.5,
-                        color: gpuTestResult.ok ? "var(--ok)" : "var(--danger)",
-                        display: "flex",
-                        flexDirection: "column",
-                        gap: 4,
-                      }}
-                    >
-                      <div style={{ fontWeight: 700 }}>{gpuTestResult.summary}</div>
-                      {gpuTestResult.tensor_split && (
-                        <div style={{ fontFamily: "var(--font-mono)", color: "var(--ink-secondary)" }}>
-                          --tensor-split {gpuTestResult.tensor_split} · max_memory {JSON.stringify(gpuTestResult.max_memory)}
-                        </div>
-                      )}
-                      {gpuTestResult.warnings.map((w, idx) => (
-                        <div key={idx} style={{ color: "var(--warn)" }}>• {w}</div>
-                      ))}
-                    </div>
-                  )}
+                  <GpuCheck {...gpuCheck} />
                 </fieldset>
               )}
 
@@ -936,6 +905,7 @@ export const LoadModelModal: React.FC<Props> = ({
                       <button
                         key={p.value}
                         type="button"
+                        aria-pressed={active}
                         onClick={() => setContextLength(p.value)}
                         className="glass-card-subtle"
                         style={{
@@ -1040,10 +1010,10 @@ export const LoadModelModal: React.FC<Props> = ({
                           ariaLabel="KV 缓存"
                           fullWidth
                           compact
-                          value={stdKv}
+                          value={effectiveStdKv}
                           onChange={setStdKv}
                           options={[
-                            { value: "q4_0", label: "Q4_0" },
+                            ...(qwen2Cache ? [] : [{ value: "q4_0", label: "Q4_0" }]),
                             { value: "q8_0", label: "Q8_0" },
                             { value: "f16", label: "FP16" },
                           ]}

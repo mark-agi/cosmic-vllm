@@ -2205,3 +2205,100 @@ input[type="range"].cosmic-slider::-webkit-slider-thumb {
 }
 .topbar-update-pill:hover { background: var(--accent); color: #fff; }
 .topbar-update-pill:active { transform: scale(0.97); }
+
+/* Collapse the rail on compact windows and remote browsers. */
+.nav-trigger.icon-btn, .nav-close.icon-btn, .nav-backdrop { display: none }
+@media (max-width: 870px) {
+  .app-shell { grid-template-columns: minmax(0,1fr); }
+  .app-sidebar { display: none; }
+  .app-sidebar.nav-visible {
+    display: flex; position: absolute; inset: 0 auto 0 0;
+    width: min(280px, calc(100% - 50px)); margin: 8px;
+    z-index: 85; background: var(--surface-composer-box);
+  }
+  .nav-trigger.icon-btn, .nav-close.icon-btn {
+    display: inline-flex; min-width: 38px; height: 38px; margin-right:auto;
+    align-items:center;justify-content:center;
+  }
+  .nav-close.icon-btn { position: absolute; right: 12px; top: 10px; font-size: 24px; }
+  .nav-backdrop { display: block; position:absolute; inset:0; border:0; background:#10111955; z-index:84; }
+  .app-sidebar .brand-version {display:none}
+  .topbar {padding-inline:12px; gap:5px;}
+  .topbar-pill-cluster {max-width:calc(100% - 46px); min-width:0; gap:3px}
+  .model-pill {min-width:0;max-width:100%}
+  .model-pill-name {min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .main-col {grid-template-rows:52px minmax(0,1fr)}
+  .statusbar { display:none; }
+  .chat-messages {padding: 55px 16px 17px;}
+  .chat-main,.chat-stage {min-width:0; width:100%; }
+  .composer-dock {min-width:0;padding-inline:12px}
+  .chat-messages > div:has(.quick-model) {min-height:max-content!important;gap:14px!important;}
+  .chat-hero-anim.shen-art-pair {width:186px!important;height:90px!important;flex-shrink:0}
+}
+@media (max-width: 580px) {
+  .topbar-pill-cluster .topbar-update-pill {max-width:75px; white-space:nowrap;overflow:hidden;}
+  .chat-floating-controls {left: 10px; right:10px}
+  .chat-floating-controls > div {gap:5px}
+  .chat-glass-chip {font-size:12px; padding-inline:9px;gap:4px;white-space:nowrap}
+  .chat-glass-chip .dock-badge {display:none}
+  .chat-float-drawer {max-width:calc(100vw - 32px)}
+  .chat-messages {gap:12px;overflow-x:hidden;}
+  .chat-hero-anim h1 {font-size:25px!important}
+  .chat-messages > div:has(.quick-model) .chat-hero-anim:last-child {display:none!important;}
+  .composer-dock {padding:8px 10px max(10px,env(safe-area-inset-bottom));}
+  .composer-box {padding:10px; min-width:0;}
+  .composer-box textarea {font-size:16px}
+  .composer-toolbar {flex-wrap:wrap;gap:6px}
+  .composer-toolbar>div {min-width:0;flex-wrap:wrap;gap:5px!important}
+  .composer-toolbar .btn {padding-inline:9px}
+}
+@media (max-width: 400px), (max-width:870px) and (max-height:710px) {
+  .chat-hero-anim.shen-art-pair {display:none!important}
+  .chat-floating-controls .chat-glass-chip {padding-inline:6px}
+}
+@media (max-width:580px) {
+  /* The model picker and generation options also have persistent header controls. */
+  .composer-toolbar .composer-model,
+  .composer-toolbar button[data-compact] {display:none}
+  .composer-toolbar button {touch-action:manipulation}
+  .composer-toolbar > div {flex: 1 1 auto}
+  .composer-toolbar > button {margin-left:auto}
+  .composer-toolbar > button.btn-primary {min-height:38px!important}
+}
+
+.factory-maintenance {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 12px 0;
+  border-top: 1px solid var(--line-soft);
+  font-size: 13px;
+}
+.factory-maintenance > div:first-child { display: grid; gap: 3px; }
+.factory-maintenance > div:first-child span { color: var(--ink-secondary); font-size: 12px; }
+.factory-maintenance-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 100%;
+  flex-wrap: wrap;
+}
+.factory-maintenance-actions select.input { width: auto; min-width: 0; max-width: 100%; }
+.factory-monitor-tabs { flex-wrap: wrap; max-width: 100%; }
+@media (max-width: 520px) {
+  .factory-monitor-tabs { width: 100%; }
+  .factory-monitor-tabs .seg-btn { padding: 0 8px; flex: 1; }
+}
+
+/* Keep the full filter set visible in the narrow remote client. */
+.hub-filter-strip { max-width: 100%; flex-wrap: wrap; border-radius: 18px; }
+@media (max-width: 510px) {
+  .hub-filter-strip, .hub-kind-strip { display: grid; width: 100%; border-radius: 18px; }
+  .hub-filter-strip { grid-template-columns: repeat(2, minmax(0,1fr)); }
+  .hub-kind-strip { grid-template-columns: repeat(3, minmax(0,1fr)); }
+  .hub-filter-strip .seg-btn, .hub-kind-strip .seg-btn {
+    padding: 5px 3px; min-height: 34px; height: auto; line-height: 1.3; white-space: normal;
+  }
+}

@@ -5,7 +5,6 @@ import os
 import platform
 import re
 import shutil
-import signal
 import subprocess
 import time
 from pathlib import Path
@@ -174,9 +173,10 @@ def _scan_os_processes() -> list[dict[str, Any]]:
     return procs
 
 
-def list_gpu_and_ai_processes() -> dict[str, Any]:
+def list_gpu_and_ai_processes(supervisor: Any = None) -> dict[str, Any]:
     """List active GPU compute processes and lingering AI inference engines (vllm, llama-server, ollama, etc.)."""
     protected_pids = _protected_pid_set()
+    managed = supervisor.managed_slot_pids() if supervisor is not None else {}
     gpu_apps = _query_nvidia_compute_apps()
     os_procs = _scan_os_processes()
     os_by_pid = {p["pid"]: p for p in os_procs}
@@ -190,12 +190,13 @@ def list_gpu_and_ai_processes() -> dict[str, Any]:
         op = os_by_pid.get(pid) or {}
         name = str(op.get("name") or gapp.get("name") or f"pid-{pid}")
         cmdline = str(op.get("cmdline") or gapp.get("name") or name)
-        protected = _is_protected_process(pid, name, cmdline, protected_pids)
+        protected = pid not in managed or _is_protected_process(pid, name, cmdline, protected_pids)
         cat = _classify_ai_process(name, cmdline, has_gpu_vram=True) or "cuda_compute"
         entries.append({
             "pid": pid,
             "name": name,
-            "cmdline": cmdline,
+            "cmdline": "",  # arguments may contain tokens, filenames or prompts
+            "slot_id": managed.get(pid) if not protected else None,
             "category": cat,
             "vram_mib": float(gapp.get("vram_mib") or 0.0),
             "ram_mib": float(op.get("ram_mib") or 0.0),
@@ -212,15 +213,18 @@ def list_gpu_and_ai_processes() -> dict[str, Any]:
             continue
         name = str(op.get("name") or "")
         cmdline = str(op.get("cmdline") or "")
-        protected = _is_protected_process(pid, name, cmdline, protected_pids)
+        protected = pid not in managed or _is_protected_process(pid, name, cmdline, protected_pids)
         cat = _classify_ai_process(name, cmdline, has_gpu_vram=False)
+        if not cat and pid in managed:
+            cat = "cosmic_runtime"
         if not cat:
             continue
         seen_pids.add(pid)
         entries.append({
             "pid": pid,
             "name": name,
-            "cmdline": cmdline,
+            "cmdline": "",  # arguments may contain tokens, filenames or prompts
+            "slot_id": managed.get(pid) if not protected else None,
             "category": cat,
             "vram_mib": 0.0,
             "ram_mib": float(op.get("ram_mib") or 0.0),
@@ -240,112 +244,70 @@ def list_gpu_and_ai_processes() -> dict[str, Any]:
     }
 
 
-def _kill_pid(pid: int) -> bool:
-    if pid <= 1:
-        return False
-    try:
-        if os.name == "nt":
-            r = subprocess.run(
-                ["taskkill", "/F", "/T", "/PID", str(pid)],
-                capture_output=True, text=True, timeout=6,
-                creationflags=subprocess.CREATE_NO_WINDOW,
-            )
-            return r.returncode == 0
-        os.kill(pid, signal.SIGTERM)
-        deadline = time.time() + 1.2
-        while time.time() < deadline:
-            try:
-                os.kill(pid, 0)
-                time.sleep(0.1)
-            except ProcessLookupError:
-                return True
-        try:
-            os.kill(pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        return True
-    except ProcessLookupError:
-        return True
-    except PermissionError:
-        return False
-    except Exception:
-        return False
-
-
 def clear_vram_processes(
     pids: list[int] | None = None,
     supervisor: Any = None,
+    *,
+    slot_id: str | None = None,
 ) -> dict[str, Any]:
-    """Safely terminate lingering GPU compute / AI processes (never killing display or CosmicVLLM UI)."""
-    before_hw = get_hardware_snapshot(force=True)
-    before_used_mib = round(float(before_hw.get("used_vram_gib") or 0.0) * 1024.0, 1)
+    """Release only our own model slots. Never issue a signal to a scanned PID."""
+    listing = list_gpu_and_ai_processes(supervisor)
+    owned = {item["pid"]: item for item in listing["processes"]
+             if item.get("killable") and item.get("slot_id")}
+    if pids is not None:
+        if len(pids) != 1 or not slot_id or owned.get(pids[0], {}).get("slot_id") != slot_id:
+            raise ValueError("只能停止当前由奇点工厂托管的模型。请刷新进程列表。")
+    elif slot_id is not None:
+        raise ValueError("请选择要停止的模型进程。")
 
-    # First cleanly eject any active CosmicVLLM-managed model slots
-    if supervisor is not None and not pids:
-        try:
-            st = supervisor.status()
-            if st.get("active_count", 0) > 0 or st.get("status") in ("loading", "ready"):
-                supervisor.eject()
-        except Exception:
-            pass
+    def used_mib() -> float | None:
+        hw = get_hardware_snapshot(force=True)
+        used = hw.get("used_vram_gib")
+        return float(used) * 1024 if used is not None and hw.get("gpus") else None
 
-    listing = list_gpu_and_ai_processes()
-    proc_list = listing["processes"]
-    wanted = set(int(p) for p in pids) if pids else None
-
-    killed_pids: list[int] = []
-    killed_processes: list[dict[str, Any]] = []
-    skipped_pids: list[int] = []
-    reported_killed_vram = 0.0
-
-    for item in proc_list:
-        pid = int(item["pid"])
-        if wanted is not None and pid not in wanted:
-            continue
-        if not item.get("killable"):
-            skipped_pids.append(pid)
-            continue
-        if _kill_pid(pid):
-            killed_pids.append(pid)
-            killed_processes.append({"pid": pid, "name": item["name"], "vram_mib": item["vram_mib"], "category": item["category"]})
-            reported_killed_vram += float(item.get("vram_mib") or 0.0)
+    before = used_mib()
+    ejected = 0
+    stopped: list[int] = []
+    if supervisor is not None:
+        if pids is not None:
+            supervisor.eject(slot_id, expected_pid=pids[0])
+            ejected = 1
+            stopped = pids
         else:
-            skipped_pids.append(pid)
-
-    if killed_pids:
-        time.sleep(0.35)
-
-    after_hw = get_hardware_snapshot(force=True)
-    after_used_mib = round(float(after_hw.get("used_vram_gib") or 0.0) * 1024.0, 1)
-    hw_delta_mib = max(0.0, round(before_used_mib - after_used_mib, 1))
-    freed_vram_mib = round(max(hw_delta_mib, reported_killed_vram), 1)
-    remaining = list_gpu_and_ai_processes()["processes"]
-
+            # Capture the selected slots before releasing any. Do not touch a
+            # model that another client began loading after this snapshot.
+            slots = [s["slot_id"] for s in supervisor.status().get("slots", []) if s.get("slot_id")]
+            for sid in slots:
+                supervisor.eject(sid)
+                ejected += 1
+            stopped = [pid for pid, proc in owned.items() if proc["slot_id"] in slots]
+    remaining = list_gpu_and_ai_processes(supervisor)["processes"]
+    after = used_mib()
+    delta = round(max(0.0, before - after), 1) if before is not None and after is not None and ejected else 0.0
+    still_live = {item["pid"] for item in remaining}.intersection(stopped)
+    stopped = [pid for pid in stopped if pid not in still_live]
+    message = f"已卸载 {ejected} 个工厂模型。" if ejected else "没有可卸载的工厂模型。"
+    if still_live:
+        message += "仍检测到相关进程，请刷新后检查。"
+    if delta > 0:
+        message += f"全机显存占用下降 {delta:.0f} MiB。"
     return {
-        "ok": True,
-        "killed_pids": killed_pids,
-        "killed_processes": killed_processes,
-        "skipped_pids": skipped_pids,
-        "freed_vram_mib": freed_vram_mib,
+        "ok": not still_live,
+        "killed_pids": stopped,
+        "killed_processes": [{k: owned[pid][k] for k in ("pid", "name", "vram_mib", "category")} for pid in stopped],
+        "skipped_pids": [p["pid"] for p in listing["processes"] if p["pid"] not in stopped],
+        "freed_vram_mib": delta,
         "remaining_processes": remaining,
-        "message": (
-            f"已清理 {len(killed_pids)} 个后台显存/AI 进程，释放约 {freed_vram_mib:.0f} MB 显存。"
-            if killed_pids
-            else (
-                f"已释放已加载模型，当前无残留可清理的 GPU 进程（释放约 {freed_vram_mib:.0f} MB）。"
-                if freed_vram_mib > 0
-                else "当前未发现可清理的残留 GPU 计算进程。"
-            )
-        ),
+        "message": message,
     }
 
 
 _MANAGED_RUNTIME_MAP: dict[str, tuple[str, list[str], tuple[str, ...]]] = {
     "standard": ("原装 llama.cpp", ["standard", "llamacpp"], ("llama.cpp",)),
     "vllm": ("原装 vLLM", ["vllm", "vllm-venv"], ("vllm",)),
-    "cosmic_turbo": ("极速档专核", ["turbo", "cosmic-mlx-venv"], ("cosmic_runtime",)),
-    "cosmic_compress": ("均衡档专核", ["compress"], ("cosmic_runtime",)),
-    "cosmic_universe": ("巨模档专核", ["universe"], ("ktransformers",)),
+    "cosmic_turbo": ("极速模式", ["turbo", "cosmic-mlx-venv"], ("cosmic_runtime",)),
+    "cosmic_compress": ("中档模式", ["compress"], ("cosmic_runtime",)),
+    "cosmic_universe": ("极致模式", ["universe"], ("ktransformers",)),
     "cosmic_hyper": ("单卡极限工具", ["hyper"], ("cosmic_runtime",)),
     "cuda_toolkit": ("托管 CUDA 运行库", ["cuda"], ()),
 }
@@ -442,8 +404,8 @@ def uninstall_runtime(
     *,
     also_kill_processes: bool = True,
 ) -> dict[str, Any]:
-    """Stop lingering engine processes and cleanly remove managed runtime directories from disk."""
-    norm = (target or "all").strip().lower()
+    """Stop supervised models and remove only their managed runtime directories."""
+    norm = (target or "").strip().lower()
     norm = _RUNTIME_TARGET_ALIASES.get(norm, norm)
     if norm == "all":
         targets = list(_MANAGED_RUNTIME_MAP.keys())
@@ -452,32 +414,29 @@ def uninstall_runtime(
     else:
         raise ValueError(f"未知卸载目标: {target}")
 
-    # 1. Eject any active CosmicVLLM supervisor slots cleanly
-    if supervisor is not None:
-        try:
-            st = supervisor.status()
-            if norm == "all":
-                supervisor.eject()
-            else:
-                for slot in list(st.get("slots") or []):
-                    if slot.get("engine_id") in targets or (norm == "standard" and slot.get("engine_id") in ("standard", "cosmic_turbo", "cosmic_compress", "cosmic_universe")):
-                        supervisor.eject(slot.get("slot_id"))
-        except Exception:
-            pass
+    # Names such as "vllm" are not ownership evidence. Shared hosts
+    # commonly run other people's jobs with the same executable.
+    def matching_slots() -> list[str]:
+        if supervisor is None:
+            return []
+        result = []
+        for slot in supervisor.status().get("slots", []):
+            engine = slot.get("engine_id")
+            if (norm in ("all", "cuda_toolkit") or engine in targets or
+                    (norm == "standard" and engine in ("cosmic_turbo", "cosmic_compress", "cosmic_universe"))):
+                if not slot.get("slot_id"):
+                    raise ValueError("无法确认模型实例，未卸载运行时。")
+                result.append(slot["slot_id"])
+        return result
 
-    # 2. Terminate lingering background processes associated with target runtime(s)
+    slots = matching_slots()
+    if slots and not also_kill_processes:
+        raise ValueError("请先停止使用该运行时的工厂模型。")
+    for sid in slots:
+        supervisor.eject(sid)
+    if matching_slots():
+        raise ValueError("仍有工厂模型使用此运行时，未删除文件。")
     killed_pids: list[int] = []
-    if also_kill_processes:
-        target_cats: set[str] = set()
-        for t in targets:
-            target_cats.update(_MANAGED_RUNTIME_MAP[t][2])
-        if target_cats:
-            for proc in list_gpu_and_ai_processes()["processes"]:
-                if proc.get("killable") and proc.get("category") in target_cats:
-                    if _kill_pid(int(proc["pid"])):
-                        killed_pids.append(int(proc["pid"]))
-        if killed_pids:
-            time.sleep(0.35)
 
     # 3. Remove managed runtime directories ONLY inside managed runtime roots
     roots = _managed_runtime_roots()
@@ -495,7 +454,8 @@ def uninstall_runtime(
                 try:
                     # Safety boundary: ensure target lives strictly inside managed runtimes root
                     cand_resolved = cand.resolve()
-                    if root_resolved != cand_resolved and root_resolved not in cand_resolved.parents:
+                    if root.is_symlink() or cand.is_symlink() or cand_resolved.parent != root_resolved:
+                        errors.append(f"跳过非托管路径 {cand.name}")
                         continue
                     freed_mb += _dir_size_mb(cand)
                     if cand.is_symlink() or cand.is_file():
@@ -521,9 +481,12 @@ def uninstall_runtime(
             fk = field_map.get(t)
             if fk:
                 cur_val = str(getattr(cfg, fk, "") or "")
-                if cur_val and (not os.path.exists(cur_val) or any(cur_val.startswith(rp) for rp in removed_paths)):
+                if cur_val and any(Path(cur_val).is_relative_to(rp) for rp in removed_paths):
                     patch[fk] = ""
-        if "cuda_toolkit" in targets:
+        cuda_override = str(getattr(cfg, "preferred_cuda_path", "") or "")
+        if "cuda_toolkit" in targets and cuda_override and any(
+            Path(cuda_override).is_relative_to(rp) for rp in removed_paths
+        ):
             patch["preferred_cuda_path"] = ""
             patch["preferred_cuda_version"] = ""
         if patch:
@@ -532,8 +495,8 @@ def uninstall_runtime(
     clear_runtime_caches(targets)
     label = "全部推理运行时" if norm == "all" else _MANAGED_RUNTIME_MAP[norm][0]
     msg = (
-        f"已停止 {len(killed_pids)} 个残留进程并卸载 {label}（移除 {len(removed_paths)} 个目录，释放 {freed_mb:.1f} MB 磁盘空间）。"
-        if (removed_paths or killed_pids)
+        f"已停止 {len(slots)} 个工厂模型并卸载 {label}（移除 {len(removed_paths)} 个目录，释放 {freed_mb:.1f} MB 磁盘空间）。"
+        if (removed_paths or slots)
         else f"未检测到已安装的托管 {label} 目录（已清理缓存状态）。"
     )
     return {

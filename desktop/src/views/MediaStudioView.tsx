@@ -1,3 +1,4 @@
+import { gatewayAddresses } from "../lib/gatewayAddress";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import gsap from "gsap";
 import { useGSAP } from "@gsap/react";
@@ -72,11 +73,11 @@ export const MediaStudioView: React.FC<Props> = ({ edition, tunnel, initialSubTa
 
   // --- Video T2V / I2V state ---
   const [vidMode, setVidMode] = useState<"t2v" | "i2v">("t2v");
-  const [vidModel, setVidModel] = useState("cosmic-video-wan21-1.3b");
+  const [vidModel, setVidModel] = useState("");
   const [vidPrompt, setVidPrompt] = useState("赛博朋克雨夜霓虹都市街道，车灯光轨在湿润路面反射，电影级广角缓慢推进镜头");
   const [vidNeg, setVidNeg] = useState("模糊，低画质，变形，文字水印");
   const [vidSize, setVidSize] = useState("832x480");
-  const [vidSeconds, setVidSeconds] = useState(3);
+  const [vidSeconds, setVidSeconds] = useState("3");
   const [vidSteps, setVidSteps] = useState(24);
   const [vidAutoEject, setVidAutoEject] = useState(true);
   const [vidImageDataUrl, setVidImageDataUrl] = useState("");
@@ -158,7 +159,7 @@ export const MediaStudioView: React.FC<Props> = ({ edition, tunnel, initialSubTa
   );
 
   const apiBase = getApiBase();
-  const publicApiUrl = tunnel?.connected && tunnel.api_url ? tunnel.api_url : tunnel?.lan_api_url || "http://127.0.0.1:1234/v1";
+  const publicApiUrl = gatewayAddresses(tunnel).api;
 
   const copyText = async (id: string, text: string) => {
     try {
@@ -172,7 +173,20 @@ export const MediaStudioView: React.FC<Props> = ({ edition, tunnel, initialSubTa
   };
 
   const imageModels = useMemo(() => (status?.models || []).filter((m) => m.engine_id === "image"), [status]);
-  const videoModels = useMemo(() => (status?.models || []).filter((m) => m.engine_id === "video"), [status]);
+  const videoModels = useMemo(() => (status?.models || []).filter(
+    (m) => m.engine_id === "video" && m.modes?.includes(vidMode),
+  ), [status, vidMode]);
+  const videoModel = videoModels.find((m) => m.id === vidModel) ?? videoModels.find((m) => m.downloaded) ?? videoModels[0];
+  const align32 = videoModel?.id === "cosmic-video-wan22-5b" || videoModel?.id === "cosmic-video-ltx";
+  const videoSize = align32 && vidSize === "1280x720" ? "1280x704" : vidSize;
+  const videoSeconds = Number(vidSeconds);
+  const validDuration = Number.isInteger(videoSeconds) && videoSeconds >= 1 && videoSeconds <= 10;
+  const videoFps = validDuration ? Math.min(16, Math.floor(120 / videoSeconds)) : null;
+  const videoBlocker = !videoModel ? "暂无兼容模型"
+    : !videoModel.downloaded ? "请先下载所选模型"
+    : !status?.engines.some((e) => e.id === "video" && e.installed) ? "请先部署视频引擎"
+    : !validDuration ? "请输入 1 至 10 的整数秒数"
+    : vidMode === "i2v" && !vidImageDataUrl ? "请先上传首帧参考图" : "";
   const speechModels = useMemo(() => (status?.models || []).filter((m) => m.engine_id === "speech" && m.capability === "tts"), [status]);
   const avatarModels = useMemo(() => (status?.models || []).filter((m) => m.engine_id === "digital_human"), [status]);
   const imageTasks = useMemo(() => (status?.tasks || []).filter((t) => t.kind === "image"), [status]);
@@ -246,6 +260,7 @@ export const MediaStudioView: React.FC<Props> = ({ edition, tunnel, initialSubTa
   };
 
   const handleSubmitVideo = async () => {
+    if (!videoModel || videoBlocker) return;
     if (!vidPrompt.trim()) {
       notify("请输入视频提示词", false);
       return;
@@ -254,11 +269,11 @@ export const MediaStudioView: React.FC<Props> = ({ edition, tunnel, initialSubTa
     try {
       await api.mediaCreateVideo({
         prompt: vidPrompt.trim(),
-        model: vidModel,
+        model: videoModel.id,
         negative_prompt: vidNeg.trim(),
         image_base64: vidMode === "i2v" ? vidImageDataUrl : "",
-        size: vidSize,
-        seconds: vidSeconds,
+        size: videoSize,
+        seconds: videoSeconds,
         steps: vidSteps,
         auto_eject_llm: vidAutoEject,
       });
@@ -728,7 +743,7 @@ export const MediaStudioView: React.FC<Props> = ({ edition, tunnel, initialSubTa
               <ApplePillDropdown
                 ariaLabel="本地视频模型"
                 fullWidth
-                value={vidModel}
+                value={videoModel?.id ?? ""}
                 onChange={setVidModel}
                 options={videoModels.map((m) => ({
                   value: m.id,
@@ -756,7 +771,7 @@ export const MediaStudioView: React.FC<Props> = ({ edition, tunnel, initialSubTa
                     }}
                   />
                 </label>
-                <span style={{ fontSize: 12, color: "var(--ink-secondary)" }}>{vidImageName || "请选择首帧参考图"}</span>
+                <span style={{ fontSize: 12, color: "var(--ink-secondary)" }}>{vidImageName || "首帧将居中裁剪，保持原图比例"}</span>
               </div>
             )}
 
@@ -782,20 +797,21 @@ export const MediaStudioView: React.FC<Props> = ({ edition, tunnel, initialSubTa
                 <ApplePillDropdown
                   ariaLabel="视频分辨率"
                   fullWidth
-                  value={vidSize}
+                  value={videoSize}
                   onChange={setVidSize}
                   options={[
-                    { value: "832x480", label: "832×480 (16:9 轻量)" },
-                    { value: "480x832", label: "480×832 (9:16 竖屏)" },
-                    { value: "1280x704", label: "1280×704 (720p)" },
-                    { value: "1280x720", label: "1280×720 (HD)" },
+                    { value: "832x480", label: "832×480 (轻量)" },
+                    { value: "480x832", label: "480×832 (竖屏)" },
+                    { value: "1280x704", label: "1280×704" },
+                    ...(!align32 ? [{ value: "1280x720", label: "1280×720 (HD)" }] : []),
                     { value: "768x512", label: "768×512 (LTX 极速)" },
                   ]}
                 />
               </div>
               <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11.5, color: "var(--ink-secondary)" }}>
-                时长（秒）
-                <input type="number" className="input" min={1} max={10} value={vidSeconds} onChange={(e) => setVidSeconds(Number(e.target.value))} />
+                时长（秒）{videoFps ? `· ${videoFps} 帧/秒` : ""}
+                <input type="number" className="input" min={1} max={10} value={vidSeconds}
+                  onChange={(e) => setVidSeconds(e.target.value)} />
               </label>
               <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11.5, color: "var(--ink-secondary)" }}>
                 采样步数
@@ -809,9 +825,9 @@ export const MediaStudioView: React.FC<Props> = ({ edition, tunnel, initialSubTa
             </label>
 
             <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-              <button type="button" className="btn btn-primary" style={{ flex: 1 }} disabled={busy} onClick={handleSubmitVideo}>
+              <button type="button" className="btn btn-primary" style={{ flex: 1 }} disabled={busy || Boolean(videoBlocker)} onClick={handleSubmitVideo}>
                 <IconSparkle size={14} />
-                提交本地视频生成任务
+                {videoBlocker || "提交本地视频生成任务"}
               </button>
               <button type="button" className="btn" onClick={() => setSubTab("engines")}>
                 部署视频引擎与模型

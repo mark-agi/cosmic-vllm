@@ -1,0 +1,2 @@
+* text eol=lf
+compare.cu whitespace=-blank-at-eol

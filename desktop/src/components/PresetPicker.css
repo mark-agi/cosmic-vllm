@@ -1,0 +1,39 @@
+.quick-model {
+  display:flex; flex-direction:column; align-items:center; gap:14px;
+  width:min(100%, 540px); margin-inline:auto; text-align:center;
+  font-size:13px; color: var(--ink-secondary); min-width:0;
+}
+.quick-tiers {
+  display:grid; grid-template-columns: repeat(3, minmax(0, 1fr));
+  width:min(100%, 326px); padding:4px;
+  background:color-mix(in srgb,var(--ink) 5%,transparent);
+  border:1px solid color-mix(in srgb,var(--ink) 7%,transparent);
+  border-radius:15px;
+}
+.quick-tiers button {
+  display:flex; align-items:center; justify-content:center; gap:7px;
+  padding:10px 3px; line-height:18px; font:inherit; font-weight:540;
+  border:1px solid transparent; background:transparent; border-radius:11px;
+  color:var(--ink-secondary); cursor:pointer; transition:background .18s,color .18s;
+}
+.quick-tiers button[aria-pressed=true] {
+  font-weight:650; color:var(--ink);
+  background:color-mix(in srgb,var(--glass-bg) 85%,var(--accent-soft));
+  border-color:var(--glass-border);
+  box-shadow:0 1px 3px #00000012,0 4px 12px #00000008;
+}
+.quick-tiers button[aria-pressed=true] svg { color:var(--accent); }
+.quick-tiers button:hover:enabled { color:var(--ink); }
+.quick-model button:focus-visible {outline:2px solid var(--accent);outline-offset:2px}
+.quick-tiers button:disabled { opacity:.48; cursor:default }
+.quick-info {display:flex; flex-direction:column; align-items:center; gap:5px; line-height:1.45; width:100%; overflow-wrap:anywhere}
+.quick-info [role="status"] { text-wrap:balance; max-width:34em; line-height:1.65; }
+.quick-info strong {font-size:16px; font-weight:630; color:var(--ink); letter-spacing:-.02em}
+.quick-machine {font-size:12px; font-variant-numeric: tabular-nums}
+.quick-actions {display:flex; align-items:center; flex-wrap:wrap; justify-content:center; gap:6px}
+.quick-actions .btn {min-height:39px}
+.quick-actions .btn-primary {padding:0 21px; gap:7px}
+.quick-warning {color:var(--warn); overflow-wrap:anywhere; max-width:100%}
+.quick-hint {padding:10px}
+@media(max-height:770px) {.quick-model {gap:10px}.quick-info {gap:2px}}
+@media(prefers-reduced-motion:reduce) {.quick-tiers button {transition:none}}

@@ -548,9 +548,12 @@ export const ModelAvatar: React.FC<{ avatarUrl?: string; vendor?: string; name?:
   name = "",
   size = 52,
 }) => {
-  const [failed, setFailed] = useState(false);
-  const proxied = hubAvatarProxyUrl(avatarUrl);
-  if (proxied && !failed) {
+  const [failedUrl, setFailedUrl] = useState("");
+  // Prefer bundled marks for known model families. Installed models must keep
+  // their identity when the hub is offline or the upstream avatar has moved.
+  const bundled = VENDOR_ICON_MAP[detectVendor(vendor, name)];
+  const proxied = bundled ? "" : hubAvatarProxyUrl(avatarUrl);
+  if (proxied && failedUrl !== proxied) {
     return (
       <div
         className="model-avatar-lg"
@@ -561,7 +564,7 @@ export const ModelAvatar: React.FC<{ avatarUrl?: string; vendor?: string; name?:
           alt={name || "Model"}
           loading="lazy"
           referrerPolicy="no-referrer"
-          onError={() => setFailed(true)}
+          onError={() => setFailedUrl(proxied)}
           style={{ width: "100%", height: "100%", objectFit: "cover", display: "block" }}
         />
       </div>

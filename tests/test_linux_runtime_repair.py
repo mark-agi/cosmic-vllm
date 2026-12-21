@@ -165,7 +165,7 @@ class OfficialCoreIntegrityTests(unittest.TestCase):
         for mac, win, urls, size in [
             (True, False, rt.COSMIC_CORE_MAC_MIRRORS, 17018542),
             (False, True, rt.COSMIC_CORE_WIN_MIRRORS, 775825820),
-            (False, False, rt.COSMIC_CORE_LINUX_MIRRORS, 18439076),
+            (False, False, rt.COSMIC_CORE_LINUX_MIRRORS, 810967471),
         ]:
             with mock.patch.multiple(rt, IS_MACOS=mac, IS_WINDOWS=win):
                 self.assertEqual(len(set(urls)), 3)
@@ -180,7 +180,7 @@ class OfficialCoreIntegrityTests(unittest.TestCase):
                 rt._core_pin(url)
 
     def test_invalid_or_missing_pin_never_downloads(self):
-        for pins in [{}, {"linux": ("cosmic-core-linux-x64.tar.gz", 12, "")}]:
+        for pins in [{}, {"linux": ("cosmic-core-linux-cuda128-x64.tar.gz", 12, "")}]:
             with mock.patch.dict(rt._CORE_PINS, pins, clear=True), mock.patch.object(rt, "_download_stream") as fetch:
                 with self.assertRaises(RuntimeError):
                     rt._fetch_llama_release(self.root, "standard")
@@ -189,7 +189,7 @@ class OfficialCoreIntegrityTests(unittest.TestCase):
     def test_corruption_never_unpacks_executes_or_falls_back_to_an_unpinned_source(self):
         original = self.root / "llama-server"
         original.write_bytes(b"keep working")
-        pin = ("cosmic-core-linux-x64.tar.gz", 4096, hashlib.sha256(b"A" * 4096).hexdigest())
+        pin = ("cosmic-core-linux-cuda128-x64.tar.gz", 4096, hashlib.sha256(b"A" * 4096).hexdigest())
         def corrupt(url, archive, **kwargs):
             archive.write_bytes(b"B" * 4096)
         with mock.patch.dict(rt._CORE_PINS, linux=pin), mock.patch.object(rt, "_download_stream", side_effect=corrupt) as fetch, \

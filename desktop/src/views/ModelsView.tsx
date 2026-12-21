@@ -1,3 +1,4 @@
+import { assignedVramGiB } from "../lib/gpuInventory";
 import { LoadTiming } from "../components/LoadTiming";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import gsap from "gsap";
@@ -9,6 +10,7 @@ import {
   IconAvatar,
   IconCheck,
   IconDiscover,
+  IconDownload,
   IconFolder,
   IconImage,
   IconLock,
@@ -34,7 +36,7 @@ interface Props {
   onLoadModelClick: (modelId: string) => void;
   onEject: () => void;
   onOpenMediaTab?: (subTab: "image" | "video" | "speech" | "avatar" | "engines") => void;
-  onNavigateDiscover?: () => void;
+  onNavigateDiscover?: (repair?: LocalModel) => void;
 }
 
 type VaultModality = "all" | "llm" | "image" | "video" | "speech" | "digital_human";
@@ -184,7 +186,8 @@ export const ModelsView: React.FC<Props> = ({
   const totalMediaGib = downloadedMediaModels
     .filter((m) => m.downloaded)
     .reduce((acc, m) => acc + (m.size_gib || 0), 0);
-  const totalDownloadedCount = models.length + downloadedMediaCount;
+  const incompleteCount = models.filter(m => m.complete_shards === false).length;
+  const totalDownloadedCount = models.length - incompleteCount + downloadedMediaCount;
   const totalVaultGib = totalSizeGib + totalMediaGib;
   const hasAnyLocal = models.length > 0 || downloadedMediaModels.length > 0;
   const showLlmCards = (modality === "all" || modality === "llm") && filtered.length > 0;
@@ -196,7 +199,7 @@ export const ModelsView: React.FC<Props> = ({
         <div style={{ display: "flex", alignItems: "baseline", gap: 12 }}>
           <h1 className="page-title">本地模型库</h1>
           <span style={{ fontSize: 12.5, fontFamily: "var(--font-mono)", color: "var(--ink-muted)" }}>
-            {totalDownloadedCount > 0 ? `${totalDownloadedCount} 个已下载 · ${totalVaultGib.toFixed(1)}G` : "0 个已下载"}
+            {totalDownloadedCount} 个已下载{incompleteCount > 0 && " · " + incompleteCount + " 个待修复"} · {totalVaultGib.toFixed(1)} GiB
           </span>
         </div>
 
@@ -205,7 +208,7 @@ export const ModelsView: React.FC<Props> = ({
             <span className="tag cyan" style={{ height: 32, padding: "0 12px" }}>
               {edition === "macos" || hardware.is_apple_silicon
                 ? `统一内存 ${hardware.ram.total_gib.toFixed(0)}G`
-                : `显存 ${hardware.total_vram_gib.toFixed(0)}G · 内存 ${hardware.ram.total_gib.toFixed(0)}G`}
+                : `显存 ${assignedVramGiB(hardware).toFixed(0)}G · 内存 ${hardware.ram.total_gib.toFixed(0)}G`}
             </span>
           )}
           <button type="button" className="btn btn-primary" disabled={machineScanning} onClick={handleMachineScan}>
@@ -379,7 +382,7 @@ export const ModelsView: React.FC<Props> = ({
                 {machineScanning ? "正在扫描全机…" : "全机扫描本地模型"}
               </button>
               {onNavigateDiscover && (
-                <button type="button" className="btn" onClick={onNavigateDiscover}>
+                <button type="button" className="btn" onClick={() => onNavigateDiscover()}>
                   <IconDiscover size={14} />
                   前往模型广场
                 </button>
@@ -405,6 +408,9 @@ export const ModelsView: React.FC<Props> = ({
       {showLlmCards && (
         <div className="grid-3">
           {filtered.map((m) => {
+            const incomplete = m.complete_shards === false;
+            const expected = Number(/-(\d{5})-of-(\d{5})\.gguf$/i.exec(m.path)?.[2]);
+            const missing = expected - m.shards;
             const isLoaded = runtime?.status === "ready" && runtime.model?.id === m.id;
             const isLoadingThis = runtime?.status === "loading" && runtime.model?.id === m.id;
             const fitClass =
@@ -458,7 +464,11 @@ export const ModelsView: React.FC<Props> = ({
                       </div>
                     </div>
                   </div>
-                  <span className={`tag ${fitClass}`}>{m.fit.badge}</span>
+                  {incomplete ? (
+                    <span className="tag warn">{missing > 0 ? "缺 " + missing + " 片" : "分片不完整"}</span>
+                  ) : (
+                    <span className={`tag ${fitClass}`}>{m.fit.badge}</span>
+                  )}
                 </div>
 
                 {/* Objective Spec Strip — Zero noisy marketing tags */}
@@ -474,7 +484,7 @@ export const ModelsView: React.FC<Props> = ({
                   }}
                 >
                   <div>
-                    <div style={{ fontSize: 10.5, color: "var(--ink-muted)" }}>体积</div>
+                    <div style={{ fontSize: 10.5, color: "var(--ink-muted)" }}>{incomplete ? "已下载" : "体积"}</div>
                     <div style={{ fontFamily: "var(--font-mono)", fontWeight: 700, fontSize: 12.5 }}>
                       {m.size_gib.toFixed(1)}G
                     </div>
@@ -517,11 +527,9 @@ export const ModelsView: React.FC<Props> = ({
                       {m.block_count} 层{m.expert_count ? ` · ${m.expert_count} 专家` : ""}
                     </span>
                   )}
-                  {m.shards > 1 && (
-                    <span className={`tag ${m.complete_shards === false ? "warn" : ""}`}>
-                      {m.shards} 分片{m.complete_shards === false ? " (不完整)" : ""}
-                    </span>
-                  )}
+                  {incomplete && missing > 0 ? (
+                    <span className="tag warn">已有 {m.shards} / {expected} 片</span>
+                  ) : !incomplete && m.shards > 1 && <span className="tag">{m.shards} 分片</span>}
                   {isLoaded && runtime?.engine_id && (
                     <span className="tag ok">
                       <IconLock size={11} />
@@ -560,12 +568,20 @@ export const ModelsView: React.FC<Props> = ({
                     <button type="button" className="btn btn-primary" style={{ flex: 1 }} onClick={() => onLoadModelClick(m.id)}>
                       查看加载进度 ({runtime?.load_progress_pct ?? 10}%)
                     </button>
+                  ) : incomplete ? (
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      style={{ flex: 1 }}
+                      onClick={() => onNavigateDiscover ? onNavigateDiscover(m) : setError("请在模型广场选择同名版本补齐分片。")}
+                    >
+                      <IconDownload size={14} />修复分片
+                    </button>
                   ) : (
                     <button
                       type="button"
                       className="btn btn-primary"
                       style={{ flex: 1 }}
-                      disabled={m.complete_shards === false}
                       onClick={() => onLoadModelClick(m.id)}
                     >
                       <IconPlay size={14} />

@@ -1,6 +1,7 @@
+import { ClockStatus } from "./ClockStatus";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../lib/api";
-import type { AppEdition, GatewayLogEntry, HardwareSnapshot, SystemProcessesPayload } from "../types";
+import type { AppEdition, GatewayLogEntry, GpuProcessItem, HardwareSnapshot, SystemProcessesPayload } from "../types";
 import { IconAlertTriangle, IconBolt, IconCheck, IconCpu, IconRefresh, IconSearch, IconStop, IconTrash } from "./Icons";
 
 interface Props {
@@ -27,8 +28,8 @@ interface TelemetrySample {
   ramUsedGib: number;
   ramTotalGib: number;
   ramPct: number;
-  totalProcVramMib: number;
-  procCount: number;
+  totalProcVramMib: number | null;
+  procCount: number | null;
   gpus: GpuSample[];
 }
 
@@ -109,17 +110,22 @@ export const SystemTelemetryMonitor: React.FC<Props> = ({ hardware, edition, onA
   const [busyClear, setBusyClear] = useState(false);
   const [busyKillPid, setBusyKillPid] = useState<number | null>(null);
   const [busyUninstall, setBusyUninstall] = useState<string | null>(null);
-  const [uninstallTarget, setUninstallTarget] = useState<string>("all");
+  const [uninstallTarget, setUninstallTarget] = useState<string>("");
   const [notice, setNotice] = useState<{ ok: boolean; text: string } | null>(null);
-  const [showUninstallPanel, setShowUninstallPanel] = useState(false);
+  const [showMaintenance, setShowMaintenance] = useState(false);
   const seqRef = useRef(0);
   const procRef = useRef<SystemProcessesPayload | null>(null);
   procRef.current = procData;
 
   const isApple = Boolean(hardware?.is_apple_silicon || edition === "macos");
 
+  const processGeneration = useRef(0);
   const pollProcessesAndLogs = useCallback(() => {
-    api.systemProcesses().then(setProcData).catch(() => {});
+    const id = ++processGeneration.current;
+    api.systemProcesses().then(
+      (result) => { if (processGeneration.current === id) setProcData(result); },
+      () => { if (processGeneration.current === id) setProcData(null); },
+    );
     api.runtimeLogs(120).then((r) => setRuntimeLogLines(r.lines || [])).catch(() => {});
     api.gatewayLogs().then((r) => setGatewayEntries(r.entries || [])).catch(() => {});
   }, []);
@@ -162,8 +168,8 @@ export const SystemTelemetryMonitor: React.FC<Props> = ({ hardware, edition, onA
         ramUsedGib: Number((hw.ram?.used_gib ?? 0).toFixed(1)),
         ramTotalGib: Number((hw.ram?.total_gib ?? 0).toFixed(0)),
         ramPct: Math.max(0, Math.min(100, Math.round(hw.ram?.used_pct ?? 0))),
-        totalProcVramMib: Math.round(proc?.total_vram_mib ?? 0),
-        procCount: proc?.processes?.length ?? 0,
+        totalProcVramMib: proc ? Math.round(proc.total_vram_mib) : null,
+        procCount: proc?.processes?.length ?? null,
         gpus: gpusNow,
       };
       setHistory((prev) => [sample, ...prev].slice(0, MAX_HISTORY));
@@ -193,18 +199,17 @@ export const SystemTelemetryMonitor: React.FC<Props> = ({ hardware, edition, onA
     return () => window.clearInterval(t);
   }, [paused, pushSample]);
 
-  const handleClearVram = async (pids?: number[]) => {
-    if (!pids && !window.confirm("确认安全终止所有后台 GPU/AI 计算进程并清空显存？（不会关闭系统桌面或奇点工厂界面）")) {
-      return;
-    }
-    if (pids?.length) {
-      setBusyKillPid(pids[0]);
-    } else {
-      setBusyClear(true);
-    }
+  const handleClearVram = async (item?: GpuProcessItem) => {
+    if (item && (!item.killable || !item.slot_id)) return;
+    const prompt = item
+      ? `停止工厂进程「${item.name}」（PID ${item.pid}）？当前推理会中断。`
+      : "停止本机奇点工厂加载的所有模型？当前推理会中断，其他应用将保持运行。";
+    if (!window.confirm(prompt)) return;
+    if (item) setBusyKillPid(item.pid);
+    else setBusyClear(true);
     setNotice(null);
     try {
-      const res = await api.clearVram(pids);
+      const res = await api.clearVram(item ? [item.pid] : undefined, item?.slot_id ?? undefined);
       setNotice({ ok: res.ok, text: res.message });
       pollProcessesAndLogs();
       onAfterAction?.();
@@ -219,9 +224,9 @@ export const SystemTelemetryMonitor: React.FC<Props> = ({ hardware, edition, onA
   const handleUninstallRuntime = async (target: string) => {
     const label =
       target === "all"
-        ? "全部托管推理运行时（含原装 vLLM / llama.cpp 及残留后台进程）"
+        ? "全部托管的推理运行时"
         : procData?.runtimes.find((r) => r.id === target)?.name || target;
-    if (!window.confirm(`确认停止相关后台进程并从磁盘彻底卸载「${label}」吗？\n模型文件不会被删除。`)) {
+    if (!window.confirm(`确认停止相关工厂模型并从磁盘卸载「${label}」吗？\n模型文件不会被删除。`)) {
       return;
     }
     setBusyUninstall(target);
@@ -317,7 +322,7 @@ export const SystemTelemetryMonitor: React.FC<Props> = ({ hardware, edition, onA
             }}
           />
           <span style={{ fontWeight: 800, fontSize: 15.5, letterSpacing: "-0.02em", color: "var(--ink)" }}>
-            实时系统遥测台 · 历史过程与运行日志
+            硬件监控
           </span>
           <span
             style={{
@@ -343,7 +348,7 @@ export const SystemTelemetryMonitor: React.FC<Props> = ({ hardware, edition, onA
               fontWeight: 700,
             }}
           >
-            {paused ? "PAUSED" : `LIVE · 2.5s · #${history.length}`}
+            {paused ? "已暂停记录" : "采样中"}
           </span>
         </div>
 
@@ -354,44 +359,18 @@ export const SystemTelemetryMonitor: React.FC<Props> = ({ hardware, edition, onA
             style={{ height: 31, padding: "0 10px", fontSize: 12, fontFamily: "var(--font-mono)" }}
             onClick={() => setPaused((p) => !p)}
           >
-            {paused ? "恢复采样" : "暂停采样"}
+            {paused ? "继续记录" : "暂停记录"}
           </button>
 
           <button
             type="button"
-            disabled={busyClear}
-            onClick={() => void handleClearVram()}
+            aria-expanded={showMaintenance}
+            aria-controls="factory-maintenance"
+            onClick={() => setShowMaintenance((v) => !v)}
             className="btn"
-            style={{
-              height: 31,
-              padding: "0 11px",
-              fontSize: 12,
-              fontWeight: 700,
-              color: "var(--warn)",
-              borderColor: "rgba(180, 83, 9, 0.28)",
-              background: "var(--warn-soft)",
-            }}
+            style={{ height: 31, fontSize: 12 }}
           >
-            <IconBolt size={13} />
-            {busyClear ? "清理中…" : "一键清空显存"}
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setShowUninstallPanel((v) => !v)}
-            className="btn"
-            style={{
-              height: 31,
-              padding: "0 11px",
-              fontSize: 12,
-              fontWeight: 700,
-              color: "var(--danger)",
-              borderColor: "rgba(192, 57, 43, 0.26)",
-              background: showUninstallPanel ? "var(--danger-soft)" : "transparent",
-            }}
-          >
-            <IconTrash size={13} />
-            一键卸载程序
+            {showMaintenance ? "收起维护" : "运行维护"}
           </button>
 
           <button
@@ -403,15 +382,57 @@ export const SystemTelemetryMonitor: React.FC<Props> = ({ hardware, edition, onA
               onAfterAction?.();
             }}
             style={{ height: 31, width: 31, padding: 0, display: "grid", placeItems: "center" }}
-            title="立即采样刷新"
+            title="立即采样刷新" aria-label="立即采样刷新"
           >
             <IconRefresh size={13} />
           </button>
         </div>
       </div>
 
+      <div id="factory-maintenance" hidden={!showMaintenance}>
+        <div className="factory-maintenance">
+          <div>
+            <strong>释放显存</strong>
+            <span>停止工厂加载的模型，保留模型文件。</span>
+          </div>
+          <button className="btn" type="button" disabled={busyClear || busyUninstall !== null || busyKillPid !== null} onClick={() => void handleClearVram()}>
+            <IconBolt size={13} />
+            {busyClear ? "停止中…" : "停止全部工厂模型"}
+          </button>
+        </div>
+        <div className="factory-maintenance">
+          <div>
+            <strong>卸载运行时</strong>
+            <span>仅移除工厂管理的文件。正在使用它的模型会停止。</span>
+          </div>
+          <div className="factory-maintenance-actions">
+            <select
+              aria-label="选择要卸载的运行时"
+              value={uninstallTarget}
+              onChange={(e) => setUninstallTarget(e.target.value)}
+              className="input"
+            >
+              <option value="" disabled>选择运行时</option>
+              {runtimes.filter(r => r.managed).map(r => (
+                <option key={r.id} value={r.id}>{r.name}{r.size_mb > 0 ? ` · ${r.size_mb} MiB` : ""}</option>
+              ))}
+              {runtimes.some(r => r.managed) && <option value="all">全部托管运行时</option>}
+            </select>
+            <button
+              className="btn"
+              type="button"
+              disabled={busyClear || busyKillPid !== null || busyUninstall !== null || !runtimes.some(r => r.managed && (uninstallTarget === "all" || r.id === uninstallTarget))}
+              onClick={() => void handleUninstallRuntime(uninstallTarget)}
+              style={{ color: "var(--danger)" }}
+            >
+              <IconTrash size={12} /> {busyUninstall ? "卸载中…" : "卸载"}
+            </button>
+          </div>
+        </div>
+      </div>
+
       {/* Compact Beszel/nvitop-Inspired Live Metric Strip with Inline Mini Sparklines */}
-      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(230px, 1fr))", gap: 10 }}>
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 230px), 1fr))", gap: 10 }}>
         {/* CPU Card */}
         <div
           style={{
@@ -534,17 +555,12 @@ export const SystemTelemetryMonitor: React.FC<Props> = ({ hardware, edition, onA
                       {appleCard ? "METAL" : `GPU ${gpu.index}`}
                     </span>
                     <span
-                      style={{ fontWeight: 700, fontSize: 12.5, color: "var(--ink)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
-                      title={gpu.name}
+                      style={{ fontWeight: 700, fontSize: 12.5, color: "var(--ink)", overflowWrap: "anywhere" }}
+                      title={gpu.volta_revive_supported ? `${gpu.name} · sm_70` : gpu.name}
                     >
                       {gpu.name.replace(/^NVIDIA\s+/i, "")}
                     </span>
                   </div>
-                  {gpu.volta_revive_supported && (
-                    <span className="tag warn" style={{ fontSize: 10, padding: "1px 6px", fontFamily: "var(--font-mono)" }}>
-                      V100 sm_70
-                    </span>
-                  )}
                 </div>
 
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
@@ -562,11 +578,12 @@ export const SystemTelemetryMonitor: React.FC<Props> = ({ hardware, edition, onA
                 {!appleCard && (
                   <div style={{ display: "flex", justifyContent: "space-between", gap: 6, fontSize: 11, fontFamily: "var(--font-mono)", color: "var(--ink-secondary)" }}>
                     <span>算力 {Math.round(gpu.utilization_pct)}%</span>
-                    <span style={{ color: tempTone(gpu.temperature_c), fontWeight: 700 }}>{Math.round(gpu.temperature_c)}°C</span>
-                    <span>{Math.round(gpu.power_draw_w)}W</span>
+                    <span style={{ color: tempTone(gpu.temperature_c), fontWeight: 700 }}>{gpu.temperature_c > 0 ? Math.round(gpu.temperature_c) + "°C" : "—"}</span>
+                    <span>{gpu.power_draw_w > 0 ? Math.round(gpu.power_draw_w) + "W" : "—"}</span>
                     {gpu.pcie_width > 0 && <span style={{ color: "var(--ink-muted)" }}>PCIe{gpu.pcie_gen}×{gpu.pcie_width}</span>}
                   </div>
                 )}
+                {!appleCard && <ClockStatus gpu={gpu} />}
               </div>
             );
           })
@@ -610,70 +627,6 @@ export const SystemTelemetryMonitor: React.FC<Props> = ({ hardware, edition, onA
         </div>
       )}
 
-      {/* One-Click Runtime Uninstaller Drawer (Theme-Native) */}
-      {showUninstallPanel && (
-        <div
-          style={{
-            padding: "12px 14px",
-            borderRadius: 12,
-            background: "var(--danger-soft)",
-            border: "1px solid rgba(192, 57, 43, 0.22)",
-            display: "flex",
-            flexDirection: "column",
-            gap: 10,
-          }}
-        >
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-            <span style={{ fontSize: 12.5, fontWeight: 700, color: "var(--danger)" }}>
-              一键卸载程序（停止残留后台 vLLM / llama.cpp 并清理磁盘，模型文件不受影响）
-            </span>
-            <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
-              <select
-                value={uninstallTarget}
-                onChange={(e) => setUninstallTarget(e.target.value)}
-                className="input"
-                style={{ height: 30, padding: "0 8px", fontSize: 12, width: "auto", minWidth: 180 }}
-              >
-                <option value="all">全部托管推理运行时</option>
-                {runtimes.map((r) => (
-                  <option key={r.id} value={r.id}>
-                    {r.name} {r.size_mb > 0 ? `(${r.size_mb} MB)` : r.installed ? "(已装)" : "(未装)"}
-                  </option>
-                ))}
-              </select>
-              <button
-                type="button"
-                disabled={busyUninstall !== null}
-                onClick={() => void handleUninstallRuntime(uninstallTarget)}
-                style={{
-                  height: 30,
-                  padding: "0 12px",
-                  borderRadius: 8,
-                  border: "none",
-                  background: "var(--danger)",
-                  color: "#fff",
-                  fontSize: 12,
-                  fontWeight: 700,
-                  cursor: "pointer",
-                }}
-              >
-                {busyUninstall ? "卸载中…" : "确认卸载"}
-              </button>
-            </div>
-          </div>
-
-          <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-            {runtimes
-              .filter((r) => r.installed || r.size_mb > 0)
-              .map((r) => (
-                <span key={r.id} className="tag" style={{ fontFamily: "var(--font-mono)", fontSize: 11 }}>
-                  {r.name} · {r.size_mb > 0 ? `${r.size_mb} MB` : "外部"}
-                </span>
-              ))}
-          </div>
-        </div>
-      )}
-
       {/* Geek Sub-Tabs: Live Telemetry History Table | Live Engine Logs | Active GPU Processes */}
       <div
         style={{
@@ -697,27 +650,30 @@ export const SystemTelemetryMonitor: React.FC<Props> = ({ hardware, edition, onA
             flexWrap: "wrap",
           }}
         >
-          <div className="seg-pills">
+          <div className="seg-pills factory-monitor-tabs">
             <button
               type="button"
               className={`seg-btn ${activeTab === "history" ? "active" : ""}`}
+              aria-pressed={activeTab === "history"}
               onClick={() => setActiveTab("history")}
             >
-              动态历史过程表 ({history.length})
+              历史
             </button>
             <button
               type="button"
               className={`seg-btn ${activeTab === "logs" ? "active" : ""}`}
+              aria-pressed={activeTab === "logs"}
               onClick={() => setActiveTab("logs")}
             >
-              实时运行日志 ({combinedLogs.length})
+              日志
             </button>
             <button
               type="button"
               className={`seg-btn ${activeTab === "processes" ? "active" : ""}`}
+              aria-pressed={activeTab === "processes"}
               onClick={() => setActiveTab("processes")}
             >
-              GPU / AI 进程 ({processes.length})
+              进程
             </button>
           </div>
 
@@ -740,7 +696,7 @@ export const SystemTelemetryMonitor: React.FC<Props> = ({ hardware, edition, onA
                 color: (procData?.total_vram_mib ?? 0) > 0 ? "var(--warn)" : "var(--ok)",
               }}
             >
-              后台显存占用 {(procData?.total_vram_mib ?? 0).toFixed(0)} MB
+              进程显存 {procData ? `${procData.total_vram_mib.toFixed(0)} MiB` : "—"}
             </span>
           </div>
         </div>
@@ -826,8 +782,8 @@ export const SystemTelemetryMonitor: React.FC<Props> = ({ hardware, edition, onA
                           </td>
                         );
                       })}
-                      <td style={{ padding: "6px 10px", whiteSpace: "nowrap", color: row.totalProcVramMib > 0 ? "var(--warn)" : "var(--ink-muted)" }}>
-                        {row.procCount} 个 · {row.totalProcVramMib} MB
+                      <td style={{ padding: "6px 10px", whiteSpace: "nowrap", color: (row.totalProcVramMib ?? 0) > 0 ? "var(--warn)" : "var(--ink-muted)" }}>
+                        {row.procCount === null ? "—" : `${row.procCount} 个 · ${row.totalProcVramMib} MiB`}
                       </td>
                     </tr>
                   ))
@@ -864,7 +820,7 @@ export const SystemTelemetryMonitor: React.FC<Props> = ({ hardware, edition, onA
                   style={{ height: 28, paddingLeft: 28, fontSize: 11.5 }}
                 />
               </div>
-              <div className="seg-pills">
+              <div className="seg-pills factory-monitor-tabs">
                 <button
                   type="button"
                   className={`seg-btn ${logLevelFilter === "all" ? "active" : ""}`}
@@ -943,7 +899,7 @@ export const SystemTelemetryMonitor: React.FC<Props> = ({ hardware, edition, onA
                   <tr style={{ background: "var(--surface-table-head)", color: "var(--ink-muted)", borderBottom: "1px solid var(--line)" }}>
                     <th style={{ padding: "7px 10px", fontWeight: 700 }}>PID</th>
                     <th style={{ padding: "7px 10px", fontWeight: 700 }}>分类</th>
-                    <th style={{ padding: "7px 10px", fontWeight: 700 }}>进程 / 命令</th>
+                    <th style={{ padding: "7px 10px", fontWeight: 700 }}>进程</th>
                     <th style={{ padding: "7px 10px", fontWeight: 700 }}>显存 / 内存</th>
                     <th style={{ padding: "7px 10px", fontWeight: 700, textAlign: "right" }}>操作</th>
                   </tr>
@@ -959,19 +915,19 @@ export const SystemTelemetryMonitor: React.FC<Props> = ({ hardware, edition, onA
                       </td>
                       <td
                         style={{ padding: "6px 10px", color: "var(--ink)", maxWidth: 360, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
-                        title={p.cmdline}
+                        title={p.name}
                       >
                         {p.name}
                       </td>
                       <td style={{ padding: "6px 10px", fontWeight: 700, color: p.vram_mib > 0 ? "var(--warn)" : "var(--ink-muted)", whiteSpace: "nowrap" }}>
-                        {p.vram_mib > 0 ? `${p.vram_mib.toFixed(0)} MB VRAM` : `${p.ram_mib.toFixed(0)} MB RAM`}
+                        {p.vram_mib > 0 ? `${p.vram_mib.toFixed(0)} MiB VRAM` : `${p.ram_mib.toFixed(0)} MiB RAM`}
                       </td>
                       <td style={{ padding: "6px 10px", textAlign: "right", whiteSpace: "nowrap" }}>
-                        {p.killable ? (
+                        {p.killable && p.slot_id ? (
                           <button
                             type="button"
-                            disabled={busyKillPid === p.pid}
-                            onClick={() => void handleClearVram([p.pid])}
+                            disabled={busyClear || busyUninstall !== null || busyKillPid !== null}
+                            onClick={() => void handleClearVram(p)}
                             style={{
                               height: 24,
                               padding: "0 8px",
@@ -987,10 +943,10 @@ export const SystemTelemetryMonitor: React.FC<Props> = ({ hardware, edition, onA
                               gap: 4,
                             }}
                           >
-                            <IconStop size={9} /> 结束
+                            <IconStop size={9} /> 停止
                           </button>
                         ) : (
-                          <span style={{ fontSize: 11, color: "var(--ink-muted)" }}>受保护</span>
+                          <span style={{ fontSize: 11, color: "var(--ink-muted)" }}>只读</span>
                         )}
                       </td>
                     </tr>
@@ -1001,36 +957,7 @@ export const SystemTelemetryMonitor: React.FC<Props> = ({ hardware, edition, onA
           </div>
         )}
 
-        {/* Quick Warning Footer when GPU processes are occupying VRAM while viewing History Tab */}
-        {activeTab === "history" && processes.length > 0 && (procData?.total_vram_mib ?? 0) > 0 && (
-          <div
-            style={{
-              padding: "7px 12px",
-              background: "var(--warn-soft)",
-              borderTop: "1px solid rgba(154, 85, 52, 0.16)",
-              display: "flex",
-              justifyContent: "space-between",
-              alignItems: "center",
-              gap: 8,
-              fontSize: 11.5,
-              color: "var(--warn)",
-              flexWrap: "wrap",
-            }}
-          >
-            <span>
-              检测到 {processes.length} 个活跃 GPU 进程正在占用 <b>{(procData?.total_vram_mib ?? 0).toFixed(0)} MB</b> 显存（若加载大模型前未释放可能触发显存不足或降速）
-            </span>
-            <button
-              type="button"
-              className="btn"
-              style={{ height: 24, padding: "0 8px", fontSize: 11 }}
-              onClick={() => setActiveTab("processes")}
-            >
-              查看进程明细 →
-            </button>
-          </div>
-        )}
-      </div>
+        </div>
     </section>
   );
 };

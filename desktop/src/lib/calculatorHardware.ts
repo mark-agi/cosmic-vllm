@@ -3,15 +3,16 @@ import type { GpuInfo } from "../types";
 function matchHardwareGpuId(gpuName: string, totalVramGib: number): string {
   const n = gpuName.toLowerCase();
   if (n.includes("apple")) {
-    if (n.includes("m5") || (n.includes("ultra") && !n.includes("m3")) ||
-        ((n.includes("max") || n.includes("pro")) && !n.includes("m4"))) return "";
-    if (n.includes("ultra")) return totalVramGib >= 400 ? "apple_m3_ultra_512g" : "apple_m3_ultra_256g";
-    if (n.includes("max")) return totalVramGib >= 96 ? "apple_m4_max_128g" : "apple_m4_max_64g";
-    if (n.includes("pro")) return "apple_m4_pro_48g";
-    if (n.includes("m4") || n.includes("m5")) return totalVramGib >= 20 ? "apple_m4_24g" : "apple_m4_16g";
-    if (n.includes("m3")) return "apple_m3_24g";
-    if (n.includes("m2")) return "apple_m2_24g";
-    return "apple_m1_16g";
+    // The renderer receives the Metal working set separately from physical RAM.
+    const chip = /\bapple\s+(m[1-4])(?:\s+(pro|max|ultra))?\b/.exec(n);
+    if (!chip) return "";
+    const supported: Record<string, number[]> = {
+      m1: [8, 16], m2: [8, 16, 24], m3: [8, 16, 24], m4: [16, 24, 32],
+      m3_ultra: [256, 512], m4_pro: [48], m4_max: [64, 128],
+    };
+    const family = chip[2] ? `${chip[1]}_${chip[2]}` : chip[1];
+    const size = Math.round(totalVramGib);
+    return supported[family]?.includes(size) ? `apple_${family}_${size}g` : "";
   }
   if (n.includes("b200")) return "b200_192g";
   if (n.includes("h200")) return "h200_141g";
@@ -51,11 +52,12 @@ function matchHardwareGpuId(gpuName: string, totalVramGib: number): string {
   return "";
 }
 
-export function calculatorCards(cards: Pick<GpuInfo, "name" | "vram_total_mib" | "compute_available">[]) {
+export function calculatorCards(cards: Pick<GpuInfo, "name" | "vram_total_mib" | "compute_available" | "unified_memory">[], unifiedRamGib?: number) {
   const groups = new Map<string, number>();
   const skipped: string[] = [];
   for (const card of cards) {
-    const size = card.vram_total_mib / 1024;
+    const apple = card.unified_memory || /\bapple\s+m\d/i.test(card.name);
+    const size = apple && unifiedRamGib !== undefined ? unifiedRamGib : card.vram_total_mib / 1024;
     const key = matchHardwareGpuId(card.name, size);
     const nominal = Number(key.match(/_(\d+)g$/)?.[1]);
     if (!key || card.compute_available === false || !Number.isFinite(size) ||

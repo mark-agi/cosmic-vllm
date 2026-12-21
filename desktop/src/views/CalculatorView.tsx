@@ -1,3 +1,4 @@
+import { inferenceCards } from "../lib/gpuInventory";
 import { calculatorCards } from "../lib/calculatorHardware";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import gsap from "gsap";
@@ -75,12 +76,13 @@ export const CalculatorView: React.FC<Props> = ({ hardware, edition, onRefreshDo
 
   const syncFromLocalHardware = () => {
     if (!hardware) return;
-    const {primary, extra, skipped} = calculatorCards(hardware.gpus || []);
+    const allowed = inferenceCards(hardware);
+    const {primary, extra, skipped} = calculatorCards(allowed, hardware.ram.total_gib);
     setExtra(extra);
     if (primary) {
       setGpuModel(primary.gpu_model);
       setGpuCountStr(String(primary.gpu_count));
-      const links = hardware.gpus.map(c => c.pcie_gen).filter(gen => gen > 0);
+      const links = allowed.map(c => c.pcie_gen).filter(gen => gen > 0);
       if (links.length) setPcieGen(Math.max(3, Math.min(5, ...links)));
     }
     const space = Math.floor(Math.max(0, ...(hardware.disks || []).map(d => d.free_gib)));
@@ -90,8 +92,10 @@ export const CalculatorView: React.FC<Props> = ({ hardware, edition, onRefreshDo
     }
     setHardwareNote([
       !primary ? "未匹配本机 GPU，当前为手动示例" : "",
+      allowed.length < hardware.gpus.length ? `未分配的 ${hardware.gpus.length - allowed.length} 张显卡未计入${allowed.length ? "，仅使用 " + allowed.map(g => g.name).join("、") : ""}` : "",
       skipped.length ? "未计入 " + skipped.join("、") : "",
-      "内存通道和盘型需核对" + (hardware.disks?.length ? "，按单盘最大空闲空间估算" : ""),
+      (primary?.gpu_model.startsWith("apple_") ? "统一内存仅计一次" : "内存通道和盘型需核对")
+        + (hardware.disks?.length ? "，按单盘最大空闲空间估算" : ""),
     ].filter(Boolean).join(" · "));
     setRamGbStr(String(Math.max(8, Math.round(hardware.ram.total_gib))));
   };
@@ -314,77 +318,87 @@ export const CalculatorView: React.FC<Props> = ({ hardware, edition, onRefreshDo
             </div>
           </div>
 
-          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-            <label style={{ fontSize: 12, fontWeight: 700, color: "var(--ink-secondary)" }}>主卡组数量 (张)</label>
-            <input {...intInputProps(gpuCountStr, setGpuCountStr)} placeholder="1" />
-          </div>
-
-          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-            <label style={{ fontSize: 12, fontWeight: 700, color: "var(--ink-secondary)" }}>系统内存 RAM (GB)</label>
-            <input {...intInputProps(ramGbStr, setRamGbStr)} placeholder="128" />
-          </div>
-
-          <div style={{ gridColumn: "span 2", minWidth: 260, display: "flex", flexDirection: "column", gap: 6 }}>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
-              <label style={{ fontSize: 12, fontWeight: 700, color: "var(--ink-secondary)" }}>
-                内存代数与通道
-              </label>
-              <span style={{ fontSize: 11.5, fontFamily: "var(--font-mono)", fontWeight: 700, color: "var(--cyan-600)" }}>
-                {data?.summary?.ram_bw_gbs || "—"} GB/s
-              </span>
-            </div>
-            <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-              <div className="seg-pills">
-                <button
-                  type="button"
-                  className={`seg-btn ${ramType === "ddr4" ? "active" : ""}`}
-                  onClick={() => setRamType("ddr4")}
-                >
-                  DDR4
-                </button>
-                <button
-                  type="button"
-                  className={`seg-btn ${ramType === "ddr5" ? "active" : ""}`}
-                  onClick={() => setRamType("ddr5")}
-                >
-                  DDR5
-                </button>
+          {isAppleSelected ? (
+            <div style={{ gridColumn: "span 2", alignSelf: "center", minWidth: 0 }}>
+              <strong>Apple 统一内存</strong>
+              <div style={{ fontSize: 12, color: "var(--ink-secondary)", lineHeight: 1.6, marginTop: 6 }}>
+                CPU 和 GPU 共用内存。下方容量已预留系统空间，启动时会再检查实时余量。
               </div>
-              <div className="seg-pills">
-                {[2, 4, 8, 12].map((ch) => (
+            </div>
+          ) : <>
+            <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+              <label style={{ fontSize: 12, fontWeight: 700, color: "var(--ink-secondary)" }}>主卡组数量 (张)</label>
+              <input {...intInputProps(gpuCountStr, setGpuCountStr)} placeholder="1" />
+            </div>
+
+            <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+              <label style={{ fontSize: 12, fontWeight: 700, color: "var(--ink-secondary)" }}>系统内存 RAM (GB)</label>
+              <input {...intInputProps(ramGbStr, setRamGbStr)} placeholder="128" />
+            </div>
+
+            <div style={{ gridColumn: "span 2", minWidth: 260, display: "flex", flexDirection: "column", gap: 6 }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
+                <label style={{ fontSize: 12, fontWeight: 700, color: "var(--ink-secondary)" }}>
+                  内存代数与通道
+                </label>
+                <span style={{ fontSize: 11.5, fontFamily: "var(--font-mono)", fontWeight: 700, color: "var(--cyan-600)" }}>
+                  {data?.summary?.ram_bw_gbs || "—"} GB/s
+                </span>
+              </div>
+              <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                <div className="seg-pills">
                   <button
-                    key={ch}
                     type="button"
-                    className={`seg-btn ${ramChannels === ch ? "active" : ""}`}
-                    onClick={() => setRamChannelsStr(String(ch))}
+                    className={`seg-btn ${ramType === "ddr4" ? "active" : ""}`}
+                    onClick={() => setRamType("ddr4")}
                   >
-                    {ch}通道
+                    DDR4
+                  </button>
+                  <button
+                    type="button"
+                    className={`seg-btn ${ramType === "ddr5" ? "active" : ""}`}
+                    onClick={() => setRamType("ddr5")}
+                  >
+                    DDR5
+                  </button>
+                </div>
+                <div className="seg-pills">
+                  {[2, 4, 8, 12].map((ch) => (
+                    <button
+                      key={ch}
+                      type="button"
+                      className={`seg-btn ${ramChannels === ch ? "active" : ""}`}
+                      onClick={() => setRamChannelsStr(String(ch))}
+                    >
+                      {ch}通道
+                    </button>
+                  ))}
+                </div>
+                <div style={{ display: "flex", alignItems: "center", gap: 5, minWidth: 84, flex: "0 0 88px" }}>
+                  <input {...intInputProps(ramChannelsStr, setRamChannelsStr)} placeholder="4" title="自定义内存通道数（整数）" />
+                  <span style={{ fontSize: 11.5, color: "var(--ink-muted)", whiteSpace: "nowrap" }}>通道</span>
+                </div>
+              </div>
+            </div>
+
+            <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+              <label style={{ fontSize: 12, fontWeight: 700, color: "var(--ink-secondary)" }}>PCIe 总线代数</label>
+              <div className="seg-pills" style={{ width: "100%", justifyContent: "space-between" }}>
+                {[3, 4, 5].map((g) => (
+                  <button
+                    key={g}
+                    type="button"
+                    style={{ flex: 1 }}
+                    className={`seg-btn ${pcieGen === g ? "active" : ""}`}
+                    onClick={() => setPcieGen(g)}
+                  >
+                    PCIe {g}.0
                   </button>
                 ))}
               </div>
-              <div style={{ display: "flex", alignItems: "center", gap: 5, minWidth: 84, flex: "0 0 88px" }}>
-                <input {...intInputProps(ramChannelsStr, setRamChannelsStr)} placeholder="4" title="自定义内存通道数（整数）" />
-                <span style={{ fontSize: 11.5, color: "var(--ink-muted)", whiteSpace: "nowrap" }}>通道</span>
-              </div>
             </div>
-          </div>
 
-          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-            <label style={{ fontSize: 12, fontWeight: 700, color: "var(--ink-secondary)" }}>PCIe 总线代数</label>
-            <div className="seg-pills" style={{ width: "100%", justifyContent: "space-between" }}>
-              {[3, 4, 5].map((g) => (
-                <button
-                  key={g}
-                  type="button"
-                  style={{ flex: 1 }}
-                  className={`seg-btn ${pcieGen === g ? "active" : ""}`}
-                  onClick={() => setPcieGen(g)}
-                >
-                  PCIe {g}.0
-                </button>
-              ))}
-            </div>
-          </div>
+          </>}
 
           <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
             <label style={{ fontSize: 12, fontWeight: 700, color: "var(--ink-secondary)" }}>固态盘可用空间 (GiB)</label>
@@ -489,16 +503,16 @@ export const CalculatorView: React.FC<Props> = ({ hardware, edition, onRefreshDo
               {(isAppleSelected
                 ? ([
                     { id: "auto", label: "智能推荐" },
-                    { id: "cosmic_turbo", label: "超极速模式" },
-                    { id: "cosmic_compress", label: "适中模式" },
-                    { id: "cosmic_universe", label: "超级压缩模式" },
+                    { id: "cosmic_turbo", label: "极速模式" },
+                    { id: "cosmic_compress", label: "中档模式" },
+                    { id: "cosmic_universe", label: "极致模式" },
                     { id: "standard", label: "llama.cpp 官方推理" },
                   ] as const)
                 : ([
                     { id: "auto", label: "智能推荐" },
-                    { id: "cosmic_turbo", label: "超极速模式" },
-                    { id: "cosmic_compress", label: "适中模式" },
-                    { id: "cosmic_universe", label: "超级压缩模式" },
+                    { id: "cosmic_turbo", label: "极速模式" },
+                    { id: "cosmic_compress", label: "中档模式" },
+                    { id: "cosmic_universe", label: "极致模式" },
                     { id: "standard", label: "llama.cpp 官方推理" },
                     { id: "vllm", label: "vLLM 官方推理" },
                   ] as const)
@@ -532,8 +546,9 @@ export const CalculatorView: React.FC<Props> = ({ hardware, edition, onRefreshDo
           <div className="kpi-label">可用容量估算 (显存 + 内存)</div>
           <div className="kpi-value">{data ? `${data.summary.unified_pool_gib} GiB` : "—"}</div>
           <div className="kpi-sub">
-            VRAM {data?.inputs.total_vram_gib || 0}G ({data?.summary.vram_bw_gbs || 0} GB/s) · {ramType.toUpperCase()} {ramChannels}通道{" "}
-            {data?.summary.ram_bw_gbs || 0} GB/s · PCIe {data?.summary.pcie_bw_gbs || 0} GB/s
+            {isAppleSelected
+              ? `统一内存 ${data?.inputs.total_vram_gib ?? "—"} GiB · ${data?.summary.vram_bw_gbs ?? "—"} GB/s`
+              : `VRAM ${data?.inputs.total_vram_gib ?? "—"}G (${data?.summary.vram_bw_gbs ?? "—"} GB/s) · ${ramType.toUpperCase()} ${ramChannels}通道 ${data?.summary.ram_bw_gbs ?? "—"} GB/s · PCIe ${data?.summary.pcie_bw_gbs ?? "—"} GB/s`}
           </div>
         </div>
         <div className="kpi-tile calc-kpi">

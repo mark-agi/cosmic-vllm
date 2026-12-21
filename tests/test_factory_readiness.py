@@ -81,6 +81,7 @@ def test_manual_host_split_cannot_be_reported_as_full_gpu():
 
 
 def test_plan_and_load_preserve_native_context_sentinel(tmp_path, monkeypatch):
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")  # simulated RTX 4070
     import json
     from unittest.mock import Mock
     from fastapi.testclient import TestClient

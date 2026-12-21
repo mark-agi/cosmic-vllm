@@ -1,3 +1,5 @@
+import { gatewayAddresses } from "../lib/gatewayAddress";
+import { OwnerChannel } from "../components/OwnerChannel";
 import { remainingLabel } from "../lib/loadTiming";
 import { factoryName } from "../lib/brand";
 import React, { useEffect, useRef, useState } from "react";
@@ -20,7 +22,6 @@ import {
   IconBolt,
   IconBot,
   IconCheck,
-  IconCloud,
   IconCopy,
   IconGlobe,
   IconLock,
@@ -70,14 +71,20 @@ export const DeveloperView: React.FC<Props> = ({
   const [keyBusy, setKeyBusy] = useState<boolean>(false);
   const [apiKey, setApiKey] = useState<string>("");
   const [dashboardPin, setDashboardPin] = useState<string>("");
+  const [adminPassword, setAdminPassword] = useState("");
+  const [repeatPassword, setRepeatPassword] = useState("");
+  const [usesPassword, setUsesPassword] = useState(account?.dashboard_auth === "password");
+  const [editingPassword, setEditingPassword] = useState(false);
+  const [showPin, setShowPin] = useState(false);
   const [pinBusy, setPinBusy] = useState<boolean>(false);
   const [snippetTab, setSnippetTab] = useState<SnippetTab>("curl");
   const [copiedId, setCopiedId] = useState<string>("");
   const [toast, setToast] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
   const [tunnelBusy, setTunnelBusy] = useState<boolean>(false);
   const [botBusy, setBotBusy] = useState<boolean>(false);
-  const [botUseTunnel, setBotUseTunnel] = useState<boolean>(true);
-  const [accountBusy, setAccountBusy] = useState<boolean>(false);
+  const [botUseTunnel, setBotUseTunnel] = useState<boolean>(false);
+  const botWaiting = botUseTunnel && !(tunnel?.connected && tunnel.api_url);
+  const botReady = Boolean(models.length || runtime?.served_model_id);
 
   useGSAP(
     () => {
@@ -125,12 +132,17 @@ export const DeveloperView: React.FC<Props> = ({
   }, [tunnel?.api_key]);
 
   useEffect(() => {
+    if (account?.dashboard_auth === "password") {
+      setUsesPassword(true);
+      setDashboardPin("");
+      return;
+    }
     if (account?.dashboard_pin) {
       setDashboardPin(account.dashboard_pin);
     } else {
       api.getDashboardPin().then((r) => setDashboardPin(r.pin)).catch(() => {});
     }
-  }, [account?.dashboard_pin]);
+  }, [account?.dashboard_pin, account?.dashboard_auth]);
 
   const handleCreateExtraKey = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -157,12 +169,24 @@ export const DeveloperView: React.FC<Props> = ({
     }
   };
 
-  const handleSavePin = async (override?: string) => {
+  const closePasswordForm = () => {
+    setAdminPassword("");
+    setRepeatPassword("");
+    setEditingPassword(false);
+    setShowPin(false);
+  };
+
+  const saveAdminPassword = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (pinBusy) return;
+    if (adminPassword !== repeatPassword) return notify("两次输入的密码不同。", "err");
     setPinBusy(true);
     try {
-      const res = await api.setDashboardPin(override ?? dashboardPin.trim());
-      setDashboardPin(res.pin);
-      notify(`远程 PIN 码已更新为 ${res.pin}`);
+      await api.setDashboardPassword(adminPassword);
+      setUsesPassword(true);
+      setDashboardPin("");
+      closePasswordForm();
+      notify("远程管理密码已更新，其他浏览器需重新登录。");
       onRefreshAll();
     } catch (e) {
       notify(e instanceof Error ? e.message : String(e), "err");
@@ -171,11 +195,15 @@ export const DeveloperView: React.FC<Props> = ({
     }
   };
 
-  const copyText = (id: string, text: string) => {
+  const copyText = async (id: string, text: string) => {
     if (!text) return;
-    navigator.clipboard?.writeText(text).catch(() => {});
-    setCopiedId(id);
-    window.setTimeout(() => setCopiedId(""), 1500);
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedId(id);
+      window.setTimeout(() => setCopiedId(current => current === id ? "" : current), 1500);
+    } catch {
+      notify("复制失败，请检查当前窗口的剪贴板权限。", "err");
+    }
   };
 
   const handleToggleTunnel = async () => {
@@ -214,9 +242,12 @@ export const DeveloperView: React.FC<Props> = ({
   };
 
   const handleImportCosmicBot = async () => {
+    if (botBusy || botWaiting || !botReady) return;
     setBotBusy(true);
     try {
-      const res = await api.importCosmicBot(botUseTunnel && Boolean(tunnel?.api_url));
+      const res = await api.importCosmicBot(botUseTunnel);
+      if (!res.config_synced || !res.ok) throw new Error("配置未同步，请刷新奇点并检查连接。");
+      api.gatewayKeys().then(r => setExtraKeys(r.keys || [])).catch(() => {});
       notify(res.message);
     } catch (e) {
       notify(e instanceof Error ? e.message : String(e), "err");
@@ -225,36 +256,11 @@ export const DeveloperView: React.FC<Props> = ({
     }
   };
 
-  const handleSyncCloudChannel = async () => {
-    setAccountBusy(true);
-    try {
-      await api.accountBindChannel();
-      notify("已同步最新穿透地址与模型列表");
-      onRefreshAll();
-    } catch (e) {
-      notify(e instanceof Error ? e.message : String(e), "err");
-    } finally {
-      setAccountBusy(false);
-    }
-  };
-
-  const handleLogoutAccount = async () => {
-    setAccountBusy(true);
-    try {
-      await api.accountLogout();
-      notify("已解除云端算力绑定");
-      onRefreshAll();
-    } finally {
-      setAccountBusy(false);
-    }
-  };
-
-  const activeApiUrl = tunnel?.connected && tunnel.api_url ? tunnel.api_url : tunnel?.lan_api_url || "http://127.0.0.1:1234/v1";
+  const unifiedRam = live?.hardware?.gpus?.some(gpu => gpu.unified_memory) ? live.hardware.ram : undefined;
+  const { api: activeApiUrl, dashboard, listener } = gatewayAddresses(tunnel);
   const activeBaseUrl = activeApiUrl.replace(/\/v1$/, "");
   const modelId = runtime?.served_model_id || runtime?.model?.name || models[0]?.name || "cosmic-vllm-model";
-  const keyText = apiKey.trim() || "sk-cvllm-local";
-
-  const snippets: Record<SnippetTab, { label: string; code: string }> = {
+  const makeSnippets = (keyText: string): Record<SnippetTab, { label: string; code: string }> => ({
     curl: {
       label: "cURL",
       code: `curl ${activeApiUrl}/chat/completions \\
@@ -352,9 +358,8 @@ claude`,
 OPENAI_API_KEY=${keyText}
 MODEL=${modelId}`,
     },
-  };
-
-  const boundChannel = account?.channels?.[0] || account?.account?.channel;
+  });
+  const snippets = makeSnippets("YOUR_API_KEY");
 
   return (
     <div ref={rootRef} className="page-scroll scroll-area" style={{ gap: 24 }}>
@@ -392,7 +397,7 @@ MODEL=${modelId}`,
           <h2 className="section-title">服务状态</h2>
           <span className={`tag ${tunnel?.connected ? "ok" : ""}`}>
             <span className={`status-dot ${tunnel?.connected ? "ready" : "idle"}`} style={{ width: 6, height: 6 }} />
-            {tunnel?.connected ? `穿透在线 · 已转发 ${tunnel.requests_proxied} 次` : "仅本地监听 :1234"}
+            {tunnel?.connected ? `穿透在线 · 已转发 ${tunnel.requests_proxied} 次` : listener}
           </span>
         </div>
 
@@ -519,9 +524,11 @@ MODEL=${modelId}`,
               </div>
             </div>
             <div className="glass-card-subtle" style={{ padding: "12px 14px" }}>
-              <div style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>显存占用</div>
+              <div style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>{unifiedRam ? "统一内存占用" : "显存占用"}</div>
               <div style={{ fontSize: 18, fontWeight: 600, fontFamily: "var(--font-mono)", color: "var(--ink)", marginTop: 6 }}>
-                {live?.hardware?.gpus?.length
+                {unifiedRam && Number.isFinite(unifiedRam.used_gib) && Number.isFinite(unifiedRam.total_gib)
+                  ? `${unifiedRam.used_gib.toFixed(1)} / ${unifiedRam.total_gib.toFixed(0)}G`
+                  : live?.hardware?.gpus?.length
                   ? `${(live.hardware.gpus.reduce((m, g) => m + g.vram_used_mib, 0) / 1024).toFixed(1)} / ${live.hardware.total_vram_gib.toFixed(0)}G`
                   : "--"}
               </div>
@@ -556,7 +563,9 @@ MODEL=${modelId}`,
                 <span style={{ color: "var(--ink-muted)" }}>{live!.active_tasks[0].model}</span>
               </span>
               <span style={{ color: "var(--accent)", fontWeight: 600 }}>
-                {live!.active_tasks[0].tps} tok/s · {live!.active_tasks[0].tokens} tok
+                {live!.active_tasks[0].tps > 0
+                  ? `${live!.active_tasks[0].tps} tok/s · ${live!.active_tasks[0].tokens} tok`
+                  : live!.active_tasks[0].status === "generating" ? "正在生成" : "等待首字"}
               </span>
             </div>
           )}
@@ -607,7 +616,7 @@ MODEL=${modelId}`,
                 {
                   id: "lan-url",
                   label: tunnel?.lan_ips?.length ? "局域网直连" : "本机地址",
-                  val: tunnel?.lan_dashboard_url || "http://127.0.0.1:1234/",
+                  val: dashboard,
                   ready: true,
                   openable: true,
                 },
@@ -657,40 +666,34 @@ MODEL=${modelId}`,
               ))}
             </div>
 
-            <div
-              style={{
-                padding: "10px 12px",
-                borderRadius: 10,
-                background: "var(--surface-pin-banner)",
-                border: "1px solid var(--accent-border)",
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "space-between",
-                flexWrap: "wrap",
-                gap: 8,
-              }}
-            >
-              <span style={{ fontSize: 12, fontWeight: 600, color: "var(--ink)", display: "inline-flex", alignItems: "center", gap: 6 }}>
-                <IconLock size={13} />
-                远程 PIN 码
-              </span>
-              <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
-                <input
-                  type="text"
-                  inputMode="numeric"
-                  maxLength={6}
-                  className="input input-num"
-                  style={{ width: 104, minHeight: 30, padding: "4px 8px", letterSpacing: "0.2em", textAlign: "center" }}
-                  value={dashboardPin}
-                  onChange={(e) => setDashboardPin(e.target.value.replace(/[^0-9]/g, "").slice(0, 6))}
-                />
-                <button type="button" className="btn btn-sm btn-primary" disabled={pinBusy} onClick={() => handleSavePin()}>
-                  保存
-                </button>
-                <button type="button" className="btn btn-sm" disabled={pinBusy} onClick={() => handleSavePin("random")}>
-                  随机
-                </button>
+            <div style={{ padding: 14, borderRadius: 12, background: "var(--surface-pin-banner)", border: "1px solid var(--accent-border)" }}>
+              <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+                <IconLock size={14} />
+                <strong style={{ flex: 1, fontSize: 13 }}>远程管理密码</strong>
+                {!editingPassword && <button type="button" className="btn btn-sm" onClick={() => setEditingPassword(true)}>
+                  {usesPassword ? "修改密码" : "设置密码"}
+                </button>}
               </div>
+              {!editingPassword && <div style={{ marginTop: 7, fontSize: 12, lineHeight: 1.65 }}>
+                {usesPassword ? "已启用。修改后，所有远程浏览器都需重新登录。" :
+                  <>当前使用临时 PIN。设置远程管理密码后，PIN 将失效。
+                    {dashboardPin && <button type="button" className="btn btn-sm btn-ghost" aria-pressed={showPin}
+                      onClick={() => setShowPin(value => !value)}>{showPin ? "隐藏 PIN" : "查看 PIN"}</button>}
+                    {showPin && <code>{dashboardPin}</code>}
+                  </>}
+              </div>}
+              {editingPassword && <form onSubmit={saveAdminPassword} style={{ display: "grid", gap: 9, marginTop: 12 }}>
+                <label style={{ fontSize: 12 }} htmlFor="new-remote-password">设置 12–128 位密码，避免纯数字</label>
+                <input id="new-remote-password" className="input" type="password" minLength={12} maxLength={128} required
+                  placeholder="输入新密码" autoComplete="new-password" value={adminPassword} onChange={e => setAdminPassword(e.target.value)} />
+                <input className="input" type="password" minLength={12} maxLength={128} required aria-label="再次输入新密码"
+                  autoComplete="new-password" placeholder="再次输入新密码" value={repeatPassword} onChange={e => setRepeatPassword(e.target.value)} />
+                <span style={{ fontSize: 12 }}>保存后，旧 PIN 和已登录的远程会话会失效。</span>
+                <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+                  <button className="btn btn-sm" type="button" onClick={closePasswordForm} disabled={pinBusy}>取消</button>
+                  <button className="btn btn-sm btn-primary" type="submit" disabled={pinBusy}>{pinBusy ? "保存中…" : "保存密码"}</button>
+                </div>
+              </form>}
             </div>
           </div>
 
@@ -705,13 +708,14 @@ MODEL=${modelId}`,
                 <span className="tag">原生集成</span>
               </div>
               <p style={{ margin: 0, fontSize: 13, color: "var(--ink-secondary)", lineHeight: 1.6 }}>
-                将当前地址、密钥与本地模型清单一键写入奇点智能体。
+                写入模型列表和一枚仅用于对话的密钥，可在下方单独撤销。
               </p>
 
               <div className="seg-pills" style={{ alignSelf: "flex-start" }}>
                 <button
                   type="button"
                   className={`seg-btn ${!botUseTunnel ? "active" : ""}`}
+                  aria-pressed={!botUseTunnel} disabled={botBusy}
                   onClick={() => setBotUseTunnel(false)}
                 >
                   本地直连
@@ -719,6 +723,7 @@ MODEL=${modelId}`,
                 <button
                   type="button"
                   className={`seg-btn ${botUseTunnel ? "active" : ""}`}
+                  aria-pressed={botUseTunnel} disabled={botBusy}
                   onClick={() => setBotUseTunnel(true)}
                 >
                   公网穿透（跨设备）
@@ -745,10 +750,10 @@ MODEL=${modelId}`,
                 className="btn btn-primary btn-lg"
                 style={{ flex: 1 }}
                 onClick={handleImportCosmicBot}
-                disabled={botBusy}
+                disabled={botBusy || botWaiting || !botReady}
               >
                 <IconBot size={15} />
-                {botBusy ? "导入中…" : "一键导入奇点智能体"}
+                {botBusy ? "导入中…" : botWaiting ? "请先连接公网穿透" : !botReady ? "请先添加模型" : "一键导入奇点智能体"}
               </button>
               <a
                 href="https://cosmicagi.cn/software#download-center"
@@ -772,47 +777,16 @@ MODEL=${modelId}`,
         </div>
 
         <div className="grid-2">
-          {/* Cloud Channel Card */}
-          <div className="glass-card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-              <span style={{ fontWeight: 600, fontSize: 14.5, display: "inline-flex", alignItems: "center", gap: 7 }}>
-                <IconCloud size={16} />
-                云端个人分区
-              </span>
-              <span className={`tag ${account?.logged_in ? "ok" : ""}`}>
-                {account?.logged_in ? "已同步" : "未绑定"}
-              </span>
-            </div>
-
-            {account?.logged_in ? (
-              <>
-                <div className="glass-card-subtle" style={{ padding: "11px 13px", display: "flex", flexDirection: "column", gap: 6, fontSize: 12.5 }}>
-                  <div>
-                    <span style={{ color: "var(--ink-muted)" }}>绑定账号：</span>
-                    <strong>{account.account.username}</strong> ({account.account.site === "cn" ? "牛来 API" : "CosmicAPI"})
-                  </div>
-                  <div style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                    <span style={{ color: "var(--ink-muted)" }}>通道地址：</span>
-                    <code style={{ fontFamily: "var(--font-mono)", color: "var(--accent)", fontWeight: 600 }}>
-                      {boundChannel?.base_url || activeApiUrl}
-                    </code>
-                  </div>
-                </div>
-                <div style={{ display: "flex", gap: 8, marginTop: "auto" }}>
-                  <button type="button" className="btn btn-primary btn-sm" onClick={handleSyncCloudChannel} disabled={accountBusy}>
-                    同步模型与密钥
-                  </button>
-                  <button type="button" className="btn btn-danger btn-sm" onClick={handleLogoutAccount} disabled={accountBusy}>
-                    解除绑定
-                  </button>
-                </div>
-              </>
-            ) : (
-              <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                请在主机端登录后绑定。
-              </div>
-            )}
-          </div>
+          <OwnerChannel hasPassword={usesPassword} onChange={onRefreshAll}
+            setPassword={() => {
+              setEditingPassword(true);
+              requestAnimationFrame(() => {
+                const field = document.getElementById("new-remote-password");
+                field?.scrollIntoView({ block: "center" });
+                field?.focus({ preventScroll: true });
+              });
+            }}
+          />
 
           {/* API Keys Card */}
           <div className="glass-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
@@ -826,14 +800,16 @@ MODEL=${modelId}`,
 
             <div style={{ display: "flex", gap: 6 }}>
               <input
-                type="text"
+                type="password"
+                autoComplete="off"
+                aria-label="主 API Key"
                 className="input input-num"
                 value={apiKey}
                 onChange={(e) => setApiKey(e.target.value)}
                 placeholder="主 API Key"
               />
               <button type="button" className="btn btn-sm" onClick={handleSaveKey}>保存</button>
-              <button type="button" className="btn btn-sm" onClick={() => copyText("apikey", apiKey)}>
+              <button type="button" className="btn btn-sm" aria-label="复制主密钥" disabled={!apiKey.trim()} onClick={() => copyText("apikey", apiKey.trim())}>
                 {copiedId === "apikey" ? <IconCheck size={13} /> : <IconCopy size={13} />}
               </button>
             </div>
@@ -863,11 +839,11 @@ MODEL=${modelId}`,
                     <div style={{ minWidth: 0 }}>
                       <span style={{ fontSize: 12, fontWeight: 600 }}>{item.name}</span>
                       <span style={{ fontSize: 11.5, fontFamily: "var(--font-mono)", color: "var(--ink-muted)", marginLeft: 8 }}>
-                        {item.key}
+                        ••••••••
                       </span>
                     </div>
                     <div style={{ display: "flex", gap: 4, flexShrink: 0 }}>
-                      <button type="button" className="btn btn-sm" onClick={() => copyText(item.id, item.key)}>
+                      <button type="button" className="btn btn-sm" aria-label={`复制 ${item.name} 密钥`} onClick={() => copyText(item.id, item.key)}>
                         {copiedId === item.id ? <IconCheck size={12} /> : <IconCopy size={12} />}
                       </button>
                       <button type="button" className="btn btn-sm btn-danger" onClick={() => void handleDeleteExtraKey(item.id)}>
@@ -898,9 +874,9 @@ MODEL=${modelId}`,
                   </button>
                 ))}
               </div>
-              <button type="button" className="btn btn-sm btn-primary" onClick={() => copyText("snip", snippets[snippetTab].code)}>
+              <button type="button" className="btn btn-sm btn-primary" onClick={() => copyText("snip", makeSnippets(apiKey.trim() || "sk-cvllm-local")[snippetTab].code)}>
                 {copiedId === "snip" ? <IconCheck size={13} /> : <IconCopy size={13} />}
-                {copiedId === "snip" ? "已复制" : "复制"}
+                {copiedId === "snip" ? "已复制" : apiKey.trim() ? "复制（含密钥）" : "复制"}
               </button>
             </div>
             <pre className="code-block">{snippets[snippetTab].code}</pre>

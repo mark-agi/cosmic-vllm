@@ -1,4 +1,4 @@
-import type { AppEdition, GpuInfo, LoadPlanPreview, DriverCheckResult, GpuIdentity, HardwareSnapshot } from "../types";
+import type { AddonItem, MultiGpuTestResult, AppEdition, GpuInfo, LoadPlanPreview, DriverCheckResult, GpuIdentity, HardwareSnapshot } from "../types";
 
 // Local comparison only. Utilization, memory pressure, clocks and temperature change every poll.
 function boardKeys(cards?: GpuIdentity[]): string[] {
@@ -8,12 +8,27 @@ function boardKeys(cards?: GpuIdentity[]): string[] {
   ])).sort();
 }
 
+/** Hardware telemetry and permission to launch a process are distinct. */
+export function inferenceCards(hw?: HardwareSnapshot | null): GpuInfo[] {
+  const cards = (hw?.gpus ?? []).filter(g => g.compute_available !== false);
+  if (!hw?.launch_gpu_indices || hw.is_apple_silicon) return cards;
+  const byId = new Map(cards.map(g => [g.index, g]));
+  return Array.from(new Set(hw.launch_gpu_indices))
+    .map(index => byId.get(index)).filter((g): g is GpuInfo => g !== undefined);
+}
+
+/** Capacity available for model placement, before dynamic memory pressure. */
+export function assignedVramGiB(hw: HardwareSnapshot): number {
+  if (hw.launch_gpu_indices === undefined || hw.is_apple_silicon) return hw.total_vram_gib;
+  return inferenceCards(hw).reduce((sum, g) => sum + (g.vram_total_mib || 0) / 1024, 0);
+}
+
 export function gpuInventoryKey(edition: AppEdition, hw?: HardwareSnapshot | null): string {
   if (!hw) return "";
   return JSON.stringify([
     edition, hw.driver_version, hw.nvidia_kernel_flavor, hw.driver_installed,
     hw.gpu_inventory_complete, hw.gpu_driver_degraded, hw.gpu_count, hw.compute_gpu_count,
-    boardKeys(hw.gpus), boardKeys(hw.unavailable_gpus), boardKeys(hw.bare_gpus),
+    hw.launch_gpu_indices, boardKeys(hw.gpus), boardKeys(hw.unavailable_gpus), boardKeys(hw.bare_gpus),
   ]);
 }
 
@@ -47,4 +62,54 @@ export function singleCardCandidate(cards: GpuInfo[], plan: LoadPlanPreview): Gp
   const priority = (g: GpuInfo) => measuredPair && /RTX 4070\b/i.test(g.name) ? 1 : 0;
   return fits.sort((a, b) => Math.floor(a.utilization_pct / 10) - Math.floor(b.utilization_pct / 10) ||
     priority(b) - priority(a) || b.vram_free_mib - a.vram_free_mib || a.index - b.index)[0];
+}
+
+/** Only offer optimizations for assigned hardware. Rollback is host-wide. */
+export function gpuTools(edition: AppEdition, hw: HardwareSnapshot | null, hyperSupported: boolean,
+                         unlock?: {active?: boolean; installed_pending_reboot?: boolean; hardware_supported?: boolean},
+                         rollback = false) {
+  const assigned = edition === "macos" || hw?.is_apple_silicon ? [] : inferenceCards(hw).filter(g => !g.unified_memory);
+  const linux = edition === "linux" && !hw?.is_apple_silicon;
+  const volta = assigned.some(g => g.volta_revive_supported);
+  const hyper = linux && hyperSupported && hw?.gpu_inventory_complete !== false && assigned.length > 0;
+  const showUnlock = linux && Boolean(rollback || unlock?.active || unlock?.installed_pending_reboot ||
+    (unlock?.hardware_supported && assigned.some(g => g.gpu_unlock_supported)));
+  return {
+    volta, hyper, showUnlock,
+    unlockLabel: unlock?.active ? "模块已加载" : unlock?.installed_pending_reboot ? "已安装，未加载" : "未加载",
+  };
+}
+
+/** Compare physical identity and order, not only the number of boards. */
+export function sameCheckedCards(cards: GpuInfo[], requested: string, result: MultiGpuTestResult): boolean {
+  if (!requested || !result.ok || !Number.isFinite(result.free_vram_gib) || result.free_vram_gib <= 0) return false;
+  const ordered = requested.split(",").map(Number);
+  if (new Set(ordered).size !== ordered.length || ordered.length !== result.gpu_count ||
+      result.selected_gpus?.length !== ordered.length) return false;
+  return ordered.every((id, i) => {
+    const before = cards.find(g => g.index === id);
+    const after = result.selected_gpus[i];
+    if (!before || !after || after.index !== id || !Number.isFinite(after.vram_total_gib) ||
+        !Number.isFinite(after.vram_free_gib) || after.vram_free_gib <= 0 ||
+        after.vram_total_gib < after.vram_free_gib) return false;
+    return before.name === after.name && (before.gpu_uuid || "").toLowerCase() === (after.gpu_uuid || "").toLowerCase();
+  });
+}
+
+/** Display only current, usable suggestions. A boot module affects all physical cards. */
+export function hardwareOffer(edition: AppEdition, hw: HardwareSnapshot | null, addons?: AddonItem[]) {
+  if (edition !== "linux" || !hw?.gpu_inventory_complete || hw.gpu_driver_degraded ||
+      hw.is_apple_silicon || hw.unavailable_gpus?.length) return;
+  const cards = inferenceCards(hw);
+  return addons?.find(a => {
+    if (!a.available_on_edition || a.installed || !a.recommendation || !a.gpu_name) return false;
+    if (a.id === "volta_revive")
+      return a.recommendation === "recommended" && a.can_install && a.plan_id &&
+        hw.nvidia_kernel_flavor === "proprietary" && /^580(?:\.|$)/.test(hw.driver_version || "") &&
+        cards.some(g => g.volta_revive_supported && g.name === a.gpu_name);
+    return a.id === "gpu_unlock" && hw.nvidia_kernel_flavor === "open" &&
+      cards.length === (hw.bare_gpus?.length || hw.gpus.length) && cards.some(g => g.name === a.gpu_name) &&
+      cards.every(g => g.gpu_unlock_supported && !g.volta_revive_supported &&
+        (a.recommendation === "experimental" || g.gpu_unlock_status === "Stable"));
+  });
 }

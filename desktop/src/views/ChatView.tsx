@@ -1,9 +1,11 @@
+import { CompletionError, chatRequestError, completedTurns, readCompletion } from "../lib/chatStream";
+import { PresetPicker } from "../components/PresetPicker";
 import { LoadTiming } from "../components/LoadTiming";
 import { factoryName } from "../lib/brand";
 import React, { useEffect, useRef, useState } from "react";
 import gsap from "gsap";
 import { useGSAP } from "@gsap/react";
-import { api, fmtBytes, formatEngineLabel, getApiBase } from "../lib/api";
+import { api, fmtBytes, formatRunMode, getApiBase } from "../lib/api";
 import type { AppEdition, ChatAttachment, ChatMessage, ChatSession, NavTab, PerformanceModeId, RuntimeStatus } from "../types";
 import { MarkdownMessage } from "../components/MarkdownMessage";
 import { ApplePillDropdown } from "../components/ApplePillDropdown";
@@ -37,6 +39,7 @@ interface Props {
   edition: AppEdition;
   apiKey?: string;
   onOpenLoadModal: () => void;
+  onStarted: (runtime: RuntimeStatus, tier: PerformanceModeId) => void;
   onEject: () => void;
   onNavigate: (tab: NavTab) => void;
 }
@@ -114,14 +117,19 @@ const STARTERS: {
   },
 ];
 
-export const ChatView: React.FC<Props> = ({ runtime, edition, apiKey, onOpenLoadModal, onEject }) => {
+export const ChatView: React.FC<Props> = ({ runtime, edition, apiKey, onOpenLoadModal, onEject, onStarted, onNavigate }) => {
   const rootRef = useRef<HTMLDivElement | null>(null);
   const [sessions, setSessions] = useState<ChatSession[]>(() => {
     try {
       const saved = localStorage.getItem(STORAGE_KEY);
       if (saved) {
         const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          return (parsed as ChatSession[]).map(session => ({
+            ...session,
+            messages: session.messages.map(m => m.metricsSource === "engine" ? m : { ...m, tps: undefined, tokens: undefined }),
+          }));
+        }
       }
     } catch {
       /* noop */
@@ -407,7 +415,7 @@ export const ChatView: React.FC<Props> = ({ runtime, edition, apiKey, onOpenLoad
       role: "assistant",
       content: "",
       reasoning: "",
-      engine: runtime.engine_label || formatEngineLabel(runtime.engine_id),
+      engine: formatRunMode(runtime.mode),
       ts: Date.now(),
     };
 
@@ -430,17 +438,19 @@ export const ChatView: React.FC<Props> = ({ runtime, edition, apiKey, onOpenLoad
 
     const payloadMessages = [
       ...(systemPrompt.trim() ? [{ role: "system", content: systemPrompt.trim() }] : []),
-      ...prevMsgs.map((m) => ({ role: m.role, content: buildApiMessageContent(m) })),
+      ...completedTurns(prevMsgs).map((m) => ({ role: m.role, content: buildApiMessageContent(m) })),
       { role: "user", content: buildApiMessageContent(userMsg) },
     ];
 
     const ctrl = new AbortController();
     abortRef.current = ctrl;
     const t0 = performance.now();
-    let firstTokenAt: number | null = null;
-    let accContent = "";
-    let accReason = "";
-    let tokenCount = 0;
+    const showReply = (patch: Partial<ChatMessage>) => {
+      updateSession(sessionId, s => ({
+        ...s,
+        messages: s.messages.map(m => m.id === asstId ? { ...m, ...patch } : m),
+      }));
+    };
 
     try {
       const headers: Record<string, string> = {
@@ -460,68 +470,24 @@ export const ChatView: React.FC<Props> = ({ runtime, edition, apiKey, onOpenLoad
           top_p: topP,
           max_tokens: maxTokens,
           stream: true,
+          stream_options: { include_usage: true },
           chat_template_kwargs: { enable_thinking: enableThinking },
         }),
       });
-      if (!res.ok || !res.body) {
-        const errText = await res.text().catch(() => `HTTP ${res.status}`);
-        throw new Error(errText || `HTTP ${res.status}`);
+      if (!res.ok) {
+        showReply({ failure: chatRequestError(res.status, await res.text().catch(() => "")) });
+        return;
       }
-
-      const reader = res.body.getReader();
-      const decoder = new TextDecoder("utf-8");
-      let buffer = "";
-
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        const lines = buffer.split("\n");
-        buffer = lines.pop() || "";
-        for (const raw of lines) {
-          const line = raw.trim();
-          if (!line.startsWith("data:")) continue;
-          const dataStr = line.slice(5).trim();
-          if (!dataStr || dataStr === "[DONE]") continue;
-          try {
-            const evt = JSON.parse(dataStr);
-            const delta = evt?.choices?.[0]?.delta;
-            if (!delta) continue;
-            if (typeof delta.reasoning_content === "string" && delta.reasoning_content) {
-              if (firstTokenAt === null) firstTokenAt = performance.now();
-              accReason += delta.reasoning_content;
-              tokenCount += 1;
-            }
-            if (typeof delta.content === "string" && delta.content) {
-              if (firstTokenAt === null) firstTokenAt = performance.now();
-              accContent += delta.content;
-              tokenCount += 1;
-            }
-            const elapsedSec = Math.max((performance.now() - (firstTokenAt ?? t0)) / 1000, 0.05);
-            const tps = Number((tokenCount / elapsedSec).toFixed(1));
-            const ttftMs = firstTokenAt ? Math.round(firstTokenAt - t0) : undefined;
-            updateSession(sessionId, (s) => ({
-              ...s,
-              messages: s.messages.map((m) =>
-                m.id === asstId
-                  ? { ...m, content: accContent, reasoning: accReason, tokens: tokenCount, tps, ttftMs }
-                  : m,
-              ),
-            }));
-          } catch {
-            /* ignore partial chunk */
-          }
-        }
+      if (!res.body) {
+        showReply({ failure: "模型未返回数据，请重试。" });
+        return;
       }
+      await readCompletion(res.body, t0, showReply);
     } catch (err) {
-      if ((err as Error)?.name !== "AbortError") {
-        updateSession(sessionId, (s) => ({
-          ...s,
-          messages: s.messages.map((m) =>
-            m.id === asstId ? { ...m, content: `推理请求失败：${err instanceof Error ? err.message : String(err)}` } : m,
-          ),
-        }));
-      }
+      const failure = ctrl.signal.aborted ? "已停止生成。"
+        : err instanceof CompletionError
+          ? err.message : "连接中断，请检查模型状态后重试。";
+      showReply({ failure });
     } finally {
       abortRef.current = null;
       setStreaming(false);
@@ -700,7 +666,7 @@ export const ChatView: React.FC<Props> = ({ runtime, edition, apiKey, onOpenLoad
                 <div style={{ display: "flex", alignItems: "center", gap: 6, marginTop: 8, flexWrap: "wrap" }}>
                   <span className="tag cyan">
                     <IconLock size={10} />
-                    {runtime.engine_label || formatEngineLabel(runtime.engine_id)}
+                    {formatRunMode(runtime.mode)}
                   </span>
                   {runtime.context_length && (
                     <span className="tag">{Math.round(runtime.context_length / 1024)}K 上下文</span>
@@ -930,12 +896,8 @@ export const ChatView: React.FC<Props> = ({ runtime, edition, apiKey, onOpenLoad
                   </div>
                 </div>
               ) : !isModelLoaded && (
-                <div className="chat-hero-anim">
-                  <button type="button" className="btn btn-primary btn-lg" onClick={onOpenLoadModal}>
-                    <IconPlay size={14} />
-                    加载本地模型
-                  </button>
-                </div>
+                <PresetPicker runtime={runtime} onStarted={onStarted} onManual={onOpenLoadModal}
+                  onDiscover={() => onNavigate("discover")} />
               )}
 
               <div
@@ -1035,14 +997,15 @@ export const ChatView: React.FC<Props> = ({ runtime, edition, apiKey, onOpenLoad
                         <div style={{ lineHeight: 1.75, color: "var(--ink-secondary)" }}>
                           {isActiveStream
                             ? m.reasoning
-                              ? "思考完成，即将输出正文…"
-                              : "正在首字预填充（Prefill）…"
+                              ? "正在思考…"
+                              : "正在等待首字…"
                             : ""}
                         </div>
                       )
                     ) : (
                       <div style={{ whiteSpace: "pre-wrap", lineHeight: 1.75 }}>{m.content}</div>
                     )}
+                    {m.failure && <div role="status" style={{ color: "var(--ink-secondary)", marginTop: m.content ? 8 : 0 }}>{m.failure}</div>}
                     {m.role === "assistant" && (m.content || m.tps || m.ttftMs || isActiveStream) && (
                       <div
                         style={{
@@ -1059,9 +1022,9 @@ export const ChatView: React.FC<Props> = ({ runtime, edition, apiKey, onOpenLoad
                         }}
                       >
                         {m.engine && <span className="tag" style={{ height: 20, fontSize: 10.5 }}>{m.engine}</span>}
-                        {m.tps ? <span>{m.tps} tok/s</span> : isActiveStream ? <span>等待首字…</span> : null}
+                        {m.tps ? <span title="引擎报告的解码速度">{m.tps} tok/s</span> : isActiveStream && !m.ttftMs ? <span>等待首字…</span> : null}
                         {m.ttftMs && <span>首字 {m.ttftMs} ms</span>}
-                        {m.tokens && <span>{m.tokens} tokens</span>}
+                        {m.tokens && <span>{m.tokens} {m.tokens === 1 ? "token" : "tokens"}</span>}
                         {m.content && !isActiveStream && (
                           <button
                             type="button"
@@ -1184,7 +1147,7 @@ export const ChatView: React.FC<Props> = ({ runtime, edition, apiKey, onOpenLoad
               placeholder={
                 isModelLoaded
                   ? `向 ${runtime?.model?.name || "当前模型"} 提问，支持拖入/粘贴图片与 PDF/Word/代码文件（Enter 发送 · Shift+Enter 换行）…`
-                  : "先点击下方或右上角选择本地模型，支持拖入图片或文档附件…"
+                  : "先启动本地模型，再发送消息…"
               }
               value={input}
               onChange={(e) => setInput(e.target.value)}
@@ -1215,7 +1178,7 @@ export const ChatView: React.FC<Props> = ({ runtime, edition, apiKey, onOpenLoad
                 </button>
 
                 {readySlots.length > 1 ? (
-                  <div style={{ minWidth: 185, maxWidth: 245 }}>
+                  <div className="composer-model" style={{ minWidth: 185, maxWidth: 245 }}>
                     <ApplePillDropdown
                       ariaLabel="切换当前对话并发模型"
                       compact
@@ -1227,7 +1190,7 @@ export const ChatView: React.FC<Props> = ({ runtime, edition, apiKey, onOpenLoad
                         label: [s.model?.name || s.served_model_id,
                           readySlots.some(other => other !== s && other.served_model_id === s.served_model_id)
                             ? s.backend_name || s.slot_id : ""].filter(Boolean).join(" · "),
-                        subtitle: `${s.engine_label || formatEngineLabel(s.engine_id)}${s.gpu_ids ? ` · GPU ${s.gpu_ids}` : ""}`,
+                        subtitle: `${formatRunMode(s.mode)}${s.gpu_ids ? ` · GPU ${s.gpu_ids}` : ""}`,
                       }))}
                     />
                   </div>
@@ -1237,7 +1200,7 @@ export const ChatView: React.FC<Props> = ({ runtime, edition, apiKey, onOpenLoad
                     className="btn btn-sm"
                     style={{ minHeight: 30, padding: "0 11px", gap: 6, maxWidth: 230 }}
                     onClick={onOpenLoadModal}
-                    title="切换或配置当前本地模型"
+                    data-compact="model" title="切换或配置当前本地模型"
                   >
                     <span className={`status-dot ${runtime?.status || "idle"}`} />
                     <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
@@ -1291,7 +1254,7 @@ export const ChatView: React.FC<Props> = ({ runtime, edition, apiKey, onOpenLoad
                     setInspectorOpen((v) => !v);
                     setSessionsOpen(false);
                   }}
-                  title="调节系统提示词、Temperature、Top-P 与 Max Tokens"
+                  data-compact="settings" title="调节系统提示词、Temperature、Top-P 与 Max Tokens"
                 >
                   <IconSliders size={12} />
                   <span>T {temperature.toFixed(1)} · {maxTokens}</span>

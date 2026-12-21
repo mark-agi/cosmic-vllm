@@ -1,8 +1,11 @@
+import { InferenceTiers } from "../components/InferenceTiers";
+import { HardwareDiagnostics } from "../components/HardwareDiagnostics";
+import { GpuCheck, useGpuCheck } from "../components/GpuCheck";
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import gsap from "gsap";
 import { useGSAP } from "@gsap/react";
 import { api } from "../lib/api";
-import { driverPlan, gpuInventoryKey } from "../lib/gpuInventory";
+import { driverPlan, gpuInventoryKey, gpuTools, inferenceCards, hardwareOffer } from "../lib/gpuInventory";
 import { SystemTelemetryMonitor } from "../components/SystemTelemetryMonitor";
 import type {
   AddonItem,
@@ -12,7 +15,6 @@ import type {
   DriverCheckResult,
   EngineInfo,
   HardwareSnapshot,
-  MultiGpuTestResult,
   PluginsPayload,
   RuntimeStatus,
 } from "../types";
@@ -33,6 +35,17 @@ import {
   IconVideo,
   IconX,
 } from "../components/Icons";
+
+import type { GpuTest } from "../lib/hardwareDiagnostics";
+import "./GpuTools.css";
+
+const cudaSetupGuide = "https://docs.nvidia.com/cuda/cuda-installation-guide-linux/index.html";
+
+const TODESK_LINUX_PAGE = "https://www.todesk.com/linux.html?product=remote&type=individual";
+const GPU_TOOL_DOCS: Record<string, string> = {
+  gpu_burn: "https://github.com/wilicc/gpu-burn#readme",
+  dcgm: "https://docs.nvidia.com/datacenter/dcgm/latest/user-guide/getting-started.html",
+};
 
 const DRIVER_LABELS: Record<string, string> = {
   ready: "驱动正常",
@@ -73,7 +86,7 @@ export const PluginsView: React.FC<Props> = ({
   const rootRef = useRef<HTMLDivElement | null>(null);
   const [installingAddonId, setInstallingAddonId] = useState<string | null>(null);
   const [installingToolId, setInstallingToolId] = useState<string | null>(null);
-  const [installingEngineId, setInstallingEngineId] = useState<string | null>(null);
+  const [otherRequests, setOtherRequests] = useState<Set<string>>(new Set());
   const [uninstallingTarget, setUninstallingTarget] = useState<string | null>(null);
   const inventoryKey = gpuInventoryKey(edition, hardware);
   const [driverRevision, setDriverRevision] = useState(0);
@@ -81,7 +94,12 @@ export const PluginsView: React.FC<Props> = ({
   const [driverCheckBusy, setDriverCheckBusy] = useState(false);
   const [driverError, setDriverError] = useState("");
   const [driverReport, setDriverReport] = useState<DriverCheckResult | null>(null);
+  const [gpuTest, setGpuTest] = useState<GpuTest | null>(null);
   const [activeTask, setActiveTask] = useState<AddonTask | null>(null);
+  useEffect(() => {
+    const task = plugins?.tasks?.find(t => ["volta_revive", "gpu_burn", "dcgm"].includes(t.addon_id) && t.status === "running");
+    if (task) setActiveTask(current => current?.id === task.id || current?.status === "running" ? current : task);
+  }, [plugins?.tasks]);
   const [toast, setToast] = useState<{ ok: boolean; message: string } | null>(null);
 
   // Independent CUDA / Driver env actions
@@ -96,12 +114,11 @@ export const PluginsView: React.FC<Props> = ({
 
   // Multi-GPU & Heterogeneous test state
   const discreteGpus = useMemo(
-    () => (hardware?.gpus || []).filter((g) => !g.unified_memory && !hardware?.is_apple_silicon),
+    () => inferenceCards(hardware).filter((g) => !g.unified_memory && !hardware?.is_apple_silicon),
     [hardware],
   );
   const [selectedGpus, setSelectedGpus] = useState<number[]>([]);
-  const [multiGpuBusy, setMultiGpuBusy] = useState(false);
-  const [multiGpuResult, setMultiGpuResult] = useState<MultiGpuTestResult | null>(null);
+  const gpuCheck = useGpuCheck(inventoryKey, discreteGpus, selectedGpus.join(","), "standard");
 
   // Sudo prompt state
   const [sudoPrompt, setSudoPrompt] = useState<{ addon: AddonItem; planId?: string } | null>(null);
@@ -164,27 +181,43 @@ export const PluginsView: React.FC<Props> = ({
 
   useEffect(() => {
     if (!activeTask || activeTask.status !== "running") return;
-    const t = window.setInterval(() => {
-      api
-        .addonTaskDetail(activeTask.id)
-        .then((next) => {
-          setActiveTask(next);
-          if (next.status !== "running") {
-            if (next.addon_id === "nvidia_driver") setDriverRevision((v) => v + 1);
-            onRefresh();
-          }
-        })
-        .catch(() => {});
-    }, 1200);
-    return () => window.clearInterval(t);
-  }, [activeTask, onRefresh]);
+    const taskId = activeTask.id;
+    let stopped = false;
+    let failures = 0;
+    let timer: number;
+    const poll = async () => {
+      try {
+        const next = await api.addonTaskDetail(taskId);
+        if (stopped) return;
+        failures = 0;
+        setActiveTask(next);
+        if (next.status !== "running") {
+          if (next.addon_id === "nvidia_driver") setDriverRevision((v) => v + 1);
+          refreshRef.current();
+          return;
+        }
+      } catch {
+        if (stopped) return;
+        if (++failures >= 4) {
+          setActiveTask(null);
+          setToast({ ok: false, message: "暂时无法读取安装进度，请刷新组件状态。" });
+          refreshRef.current();
+          return;
+        }
+      }
+      timer = window.setTimeout(poll, 1200);
+    };
+    timer = window.setTimeout(poll, 900);
+    return () => { stopped = true; window.clearTimeout(timer); };
+  }, [activeTask?.id, activeTask?.status]);
 
+  const otherEngineBusy = engines.some(e => !["cosmic_turbo", "cosmic_compress", "cosmic_universe"].includes(e.id)
+    && e.install_state?.status === "installing");
   useEffect(() => {
-    const busyEngine = engines.some((e) => e.install_state?.status === "installing");
-    if (!busyEngine) return;
-    const t = window.setInterval(onRefresh, 1800);
+    if (!otherEngineBusy) return;
+    const t = window.setInterval(() => refreshRef.current(), 1800);
     return () => window.clearInterval(t);
-  }, [engines, onRefresh]);
+  }, [otherEngineBusy]);
 
   const refreshRef = useRef(onRefresh);
   useLayoutEffect(() => {
@@ -195,7 +228,7 @@ export const PluginsView: React.FC<Props> = ({
     const generation = ++driverGeneration.current;
     setDriverError("");
     setDriverReport(null);
-    if (sudoPrompt?.planId) closeSudoPrompt();
+    if (sudoPrompt?.addon.id === "nvidia_driver" && sudoPrompt?.planId) closeSudoPrompt();
     if (!inventoryKey || edition === "macos") {
       setDriverCheckBusy(false);
       return;
@@ -231,8 +264,18 @@ export const PluginsView: React.FC<Props> = ({
 
   const plan = driverPlan(edition, hardware, driverReport);
   const driverAddon = plugins?.addons?.find((a) => a.id === "nvidia_driver");
+  const offer = hardwareOffer(edition, hardware, plugins?.addons);
+  const voltaAddon = plugins?.addons?.find((a) => a.id === "volta_revive");
   const gpuUnlockAddon = plugins?.addons?.find((a) => a.id === "gpu_unlock");
-  const todeskAddon = plugins?.addons?.find((a) => a.id === "todesk");
+  const [toDeskCopy, setToDeskCopy] = useState<"ok" | "manual" | null>(null);
+  const copyToDeskLink = async () => {
+    try {
+      await navigator.clipboard.writeText(TODESK_LINUX_PAGE);
+      setToDeskCopy("ok");
+    } catch {
+      setToDeskCopy("manual");
+    }
+  };
   const driverInstalling =
     installingAddonId === "nvidia_driver" || (activeTask?.addon_id === "nvidia_driver" && activeTask.status === "running");
   const driverStatus = driverReport?.status === "available" && !plan ? "review" : driverReport?.status;
@@ -282,6 +325,15 @@ export const PluginsView: React.FC<Props> = ({
       "安装完成后需重启电脑生效。",
     ].join("\n");
     if (window.confirm(message)) void handleInstallAddon(driverAddon, "", plan.id);
+  };
+
+  const openOffer = (addon: AddonItem) => {
+    if (addon.id === "volta_revive" && addon.can_install && addon.plan_id) {
+      if (window.confirm("安装 Volta Forever 0.1.7？\n将从 GitHub 和 NVIDIA 下载约 1 GB，包含受 NVIDIA 许可约束的运行库。请预留 3 GiB 空间。仅安装到当前用户目录，不修改驱动。"))
+        void handleInstallAddon(addon, "", addon.plan_id);
+    } else if (addon.id === "gpu_unlock") {
+      window.open("https://github.com/Zagitta/gpu-unlock#how-to-install", "_blank", "noopener,noreferrer");
+    }
   };
 
   const confirmUnlockRollback = (addon: AddonItem) => {
@@ -341,7 +393,7 @@ export const PluginsView: React.FC<Props> = ({
   };
 
   const handleInstallEngine = async (engineId: string) => {
-    setInstallingEngineId(engineId);
+    setOtherRequests(pending => new Set(pending).add(engineId));
     setToast(null);
     try {
       const res = await api.enginesInstall(engineId);
@@ -350,13 +402,17 @@ export const PluginsView: React.FC<Props> = ({
     } catch (e) {
       setToast({ ok: false, message: e instanceof Error ? e.message : String(e) });
     } finally {
-      setInstallingEngineId(null);
+      setOtherRequests(pending => {
+        const next = new Set(pending);
+        next.delete(engineId);
+        return next;
+      });
     }
   };
 
   const handleUninstallBaseline = async (engineId: string, label: string) => {
     const target = engineId === "vllm" ? "vllm" : "llama_cpp";
-    if (!window.confirm(`确认停止进程并彻底卸载「${label}」？（不会删除模型文件）`)) return;
+    if (!window.confirm(`确认停止相关工厂模型并卸载「${label}」？（不会删除模型文件）`)) return;
     setUninstallingTarget(engineId);
     setToast(null);
     try {
@@ -390,7 +446,7 @@ export const PluginsView: React.FC<Props> = ({
     try {
       await api.patchConfig({ v100_enforce_eager: next });
       setV100Eager(next);
-      setToast({ ok: true, message: `V100 Eager 防崩溃模式已${next ? "开启" : "关闭"}` });
+      setToast({ ok: true, message: `V100 即时执行模式已${next ? "开启" : "关闭"}` });
       onRefresh();
     } catch (e) {
       setToast({ ok: false, message: e instanceof Error ? e.message : String(e) });
@@ -408,31 +464,11 @@ export const PluginsView: React.FC<Props> = ({
     });
   };
 
-  const handleTestMultiGpu = async () => {
-    setMultiGpuBusy(true);
-    setToast(null);
-    try {
-      const ids = selectedGpus.join(",");
-      const res = await api.testMultiGpu(ids, "standard");
-      setMultiGpuResult(res);
-      setToast({ ok: res.ok, message: res.summary });
-    } catch (e) {
-      setToast({ ok: false, message: e instanceof Error ? e.message : String(e) });
-    } finally {
-      setMultiGpuBusy(false);
-    }
-  };
-
   const handleInstallCompanion = async (toolId: string, downloadUrl: string) => {
     setInstallingToolId(toolId);
     setToast(null);
     try {
       const res = await api.installCompanionTool(toolId, edition);
-      if (res.needs_sudo_password && todeskAddon && toolId === "todesk") {
-        setSudoPrompt({ addon: todeskAddon });
-        setSudoPassword("");
-        return;
-      }
       if (res.task) {
         setActiveTask(res.task);
       }
@@ -451,16 +487,6 @@ export const PluginsView: React.FC<Props> = ({
     }
   };
 
-  // Partition engines into 3 Tiers + 2 Baselines + Hardware Plugin
-  const tierEngines = useMemo(
-    () =>
-      engines.filter(
-        (e) =>
-          e.group === "tier" ||
-          (!e.group && ["cosmic_turbo", "cosmic_compress", "cosmic_universe"].includes(e.id)),
-      ),
-    [engines],
-  );
   const baselineEngines = useMemo(
     () =>
       engines.filter(
@@ -470,11 +496,17 @@ export const PluginsView: React.FC<Props> = ({
   );
   const hyperEngine = useMemo(() => engines.find((e) => e.id === "cosmic_hyper") || null, [engines]);
 
-  const pendingItems = plugins?.pending_required_items || [];
-  const pendingCount = plugins?.pending_required_count || 0;
+  const pendingItems = (plugins?.pending_required_items || []).filter(item =>
+    item.id !== "cosmic_core" && item.id !== "cosmic_turbo" && item.id !== "cosmic_compress");
+  const pendingCount = pendingItems.length;
   const nvDriver = plugins?.nvidia_driver;
   const cudaEnv = plugins?.cuda_toolkit;
   const v100Info = plugins?.v100_optimizer || nvDriver?.v100_compat;
+  const tools = gpuTools(edition, hardware, Boolean(hyperProbe?.supported), plugins?.gpu_unlock, gpuUnlockAddon?.can_rollback);
+  const gpuToolsList = edition === "linux" ? plugins?.addons?.filter(a =>
+    a.id === "gpu_burn" || a.id === "dcgm" ||
+    (a.id === "gpu_unlock" && offer?.id !== a.id && !tools.showUnlock)
+  ) : undefined;
   const isMixedSelected =
     selectedGpus.length > 1 &&
     new Set(
@@ -495,6 +527,114 @@ export const PluginsView: React.FC<Props> = ({
           </button>
         </div>
       </div>
+
+      <InferenceTiers key={edition} edition={edition} engines={engines} onRefresh={onRefresh} />
+
+
+      {offer && (
+        <section className="glass-card" aria-label="显卡插件建议" style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 16, padding: "18px 20px" }}>
+          <div style={{ flex: "1 1 320px", minWidth: 0 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+              <span className={offer.recommendation === "recommended" ? "tag cyan" : "tag warn"}>
+                {offer.recommendation === "recommended" ? "推荐" : "实验性"}
+              </span>
+              <strong>{offer.name}</strong>
+              <span style={{ color: "var(--ink-secondary)", fontSize: 12 }}>{offer.gpu_name}</span>
+            </div>
+            <div style={{ color: "var(--ink-secondary)", fontSize: 13, lineHeight: 1.6, marginTop: 7 }}>
+              {offer.summary}
+            </div>
+          </div>
+          <button type="button" className={offer.recommendation === "recommended" ? "btn btn-primary" : "btn"}
+            disabled={installingAddonId !== null || activeTask?.status === "running"}
+            onClick={() => openOffer(offer)}>
+            {offer.id === "volta_revive" ? <IconDownload size={14} /> : <IconArrowUpRight size={14} />}
+            {offer.action_label}
+          </button>
+        </section>
+      )}
+
+      {!!gpuToolsList?.length && (
+        <section className="glass-card gpu-tools" aria-label="显卡检测插件">
+          <h2>显卡工具</h2>
+          {gpuToolsList.map(addon => {
+            const Icon = addon.id === "gpu_burn" ? IconBolt : addon.id === "gpu_unlock" ? IconLock : IconShield;
+            const busy = installingAddonId === addon.id ||
+              (activeTask?.addon_id === addon.id && activeTask.status === "running");
+            const blocked = installingAddonId !== null || activeTask?.status === "running";
+            const gpuKey = addon.id === "gpu_burn" || addon.id === "dcgm" ? addon.id : null;
+            const installable = addon.can_install && addon.plan_id && !addon.installed;
+            return (
+              <div key={addon.id} className="gpu-tool">
+                <span className="gpu-tool-icon"><Icon size={17} /></span>
+                <div className="gpu-tool-info">
+                  <strong>{addon.name}</strong>
+                  <p>{addon.summary}</p>
+                  {addon.setup_hint && <details className="gpu-help">
+                    <summary>{addon.installed ? "服务检查说明" : "安装准备"}</summary>
+                    <p>{addon.setup_hint}</p>
+                    {(addon.setup_url === cudaSetupGuide || addon.setup_url === GPU_TOOL_DOCS.dcgm) &&
+                      <a href={addon.setup_url} target="_blank" rel="noopener noreferrer">NVIDIA 官方配置指南 ↗</a>}
+                  </details>}
+                </div>
+                <div className="gpu-tool-actions">
+                  {GPU_TOOL_DOCS[addon.id] && (
+                    <a className="btn btn-sm" target="_blank" rel="noopener noreferrer"
+                      aria-label={addon.name + " 安装说明"} href={GPU_TOOL_DOCS[addon.id]}>
+                      {installable || addon.installed ? "说明" : "查看要求"} <IconArrowUpRight size={12} />
+                    </a>
+                  )}
+                  {addon.installed ? (
+                    <>
+                      <span className={gpuKey && !addon.diagnostic_ready ? "tag" : "tag ok"}>
+                        {addon.diagnostic_ready ? <><IconCheck size={12} /> 可运行</> : "已安装"}
+                      </span>
+                      {gpuKey && addon.check_plan_id && <button type="button" className="btn btn-sm"
+                        aria-label={"检查可用性 " + addon.name} disabled={blocked}
+                        onClick={() => void handleInstallAddon(addon, "", addon.check_plan_id)}>
+                        <IconRefresh size={13} /> {busy ? "检查中" : "检查可用性"}
+                      </button>}
+                      {gpuKey && addon.diagnostic_ready && <button className="btn btn-sm btn-primary"
+                        type="button" disabled={blocked} onClick={() => setGpuTest(gpuKey)}>
+                        {gpuKey === "gpu_burn" ? "压力短测" : "显卡诊断"}
+                      </button>}
+                    </>
+                  ) : installable ? (
+                    <button type="button" className="btn btn-sm btn-primary" aria-label={"安装 " + addon.name}
+                      disabled={installingAddonId !== null || activeTask?.status === "running"}
+                      onClick={() => void handleInstallAddon(addon, "", addon.plan_id)}>
+                      <IconDownload size={13} /> {busy ? "安装中" : addon.action_label || "安装"}
+                    </button>
+                  ) : addon.id === "gpu_unlock" && <span className="tag">暂不适用</span>}
+                </div>
+              </div>
+            );
+          })}
+        </section>
+      )}
+
+      {(edition === "windows" || edition === "linux") && <HardwareDiagnostics
+        cards={discreteGpus} dismissGpu={() => setGpuTest(null)}
+        gpuTest={gpuToolsList?.some(a => a.id === gpuTest && a.diagnostic_ready) ? gpuTest : null} />}
+
+      {activeTask && (
+        <section className="glass-card" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+            <span style={{ fontWeight: 600, fontSize: 13.5, display: "inline-flex", alignItems: "center", gap: 6 }}>
+              <IconSettings size={14} /> {activeTask.title} · {activeTask.message}
+            </span>
+            <span className={`tag ${activeTask.status === "completed" ? "ok" : activeTask.status === "failed" ? "danger" : "cyan"}`}>
+              {activeTask.status === "completed" ? "已完成" : activeTask.status === "failed" ? "失败" : `${activeTask.progress}%`}
+            </span>
+          </div>
+          <div className="progress-track">
+            <div className="progress-fill" style={{ width: `${activeTask.progress}%` }} />
+          </div>
+          {activeTask.logs.length > 0 && (
+            <pre className="code-block scroll-area" style={{ maxHeight: 140, fontSize: 11 }}>{activeTask.logs.join("\n")}</pre>
+          )}
+        </section>
+      )}
 
       {/* Required Components Banner (only shown if genuine core missing, never false-positive on installed driver) */}
       {pendingCount > 0 && (
@@ -522,16 +662,6 @@ export const PluginsView: React.FC<Props> = ({
               </span>
             ))}
           </div>
-          {pendingItems.some((it) => it.id === "cosmic_core" || it.id === "cosmic_turbo") && (
-            <button
-              type="button"
-              className="btn btn-primary btn-sm"
-              disabled={installingEngineId !== null}
-              onClick={() => handleInstallEngine(edition === "macos" ? "cosmic_turbo" : "standard")}
-            >
-              <IconDownload size={13} /> 一键部署核心引擎
-            </button>
-          )}
         </section>
       )}
 
@@ -562,9 +692,8 @@ export const PluginsView: React.FC<Props> = ({
       {edition !== "macos" && !hardware?.is_apple_silicon && (
         <section style={{ display: "flex", flexDirection: "column", gap: 10 }}>
           <div className="section-heading">
-            <h2 className="section-title">底层加速环境（独立检测）</h2>
-            <span className="tag">驱动与 CUDA 分离管理</span>
-          </div>
+            <h2 className="section-title">驱动与计算环境</h2>
+            </div>
 
           <div className="grid-2">
             {/* Card A: NVIDIA GPU Driver */}
@@ -575,7 +704,7 @@ export const PluginsView: React.FC<Props> = ({
                 </span>
                 <span
                   className={`tag ${
-                    nvDriver?.ready || driverStatus === "ready"
+                    driverCheckBusy ? "" : nvDriver?.ready || driverStatus === "ready"
                       ? "ok"
                       : nvDriver?.installed
                         ? "warn"
@@ -587,7 +716,7 @@ export const PluginsView: React.FC<Props> = ({
               </div>
 
               <div style={{ display: "flex", gap: 10, flexWrap: "wrap", fontSize: 12, fontFamily: "var(--font-mono)", color: "var(--ink-secondary)" }}>
-                <span>版本: {nvDriver?.driver_version || hardware?.driver_version || "未安装"}</span>
+                <span>版本: {nvDriver?.driver_version || hardware?.driver_version || (nvDriver ? "未检测到" : "—")}</span>
                 {nvDriver?.driver_mode && <span>模式: {nvDriver.driver_mode}</span>}
                 <span>GPU: {nvDriver?.compute_gpu_count ?? hardware?.gpus.length ?? 0} 张就绪</span>
               </div>
@@ -659,15 +788,15 @@ export const PluginsView: React.FC<Props> = ({
                 <span style={{ fontWeight: 700, fontSize: 14, display: "inline-flex", alignItems: "center", gap: 7 }}>
                   <IconCpu size={15} /> CUDA 计算环境
                 </span>
-                <span className={`tag ${cudaEnv?.ready ? "ok" : "warn"}`}>
-                  {cudaEnv?.status_label || (hardware?.cuda_version ? `CUDA ${hardware.cuda_version}` : "待检测")}
+                <span className={`tag ${!cudaEnv ? "" : cudaEnv.ready ? "ok" : "warn"}`}>
+                  {cudaEnv?.status_label || "待检测"}
                 </span>
               </div>
 
               <div style={{ display: "flex", gap: 10, flexWrap: "wrap", fontSize: 12, fontFamily: "var(--font-mono)", color: "var(--ink-secondary)" }}>
-                <span>nvcc: {cudaEnv?.nvcc_version || "未装"}</span>
-                <span>驱动最高支持: {cudaEnv?.driver_max_cuda || hardware?.cuda_version || "—"}</span>
-                <span>内置 cudart: {cudaEnv?.bundled_cudart?.length || 0}</span>
+                <span>编译器 {cudaEnv?.nvcc_version || (cudaEnv?.toolkit_installed ? "已安装" : cudaEnv ? "未检测到" : "—")}</span>
+                <span>驱动支持至 {cudaEnv?.driver_max_cuda || hardware?.cuda_version || "—"}</span>
+                <span>内置运行库 {cudaEnv?.bundled_cudart?.length ?? "—"}</span>
               </div>
 
               {cudaEnv?.cuda_path && (
@@ -732,106 +861,13 @@ export const PluginsView: React.FC<Props> = ({
         </section>
       )}
 
-      {/* SECTION 3: 3 Clean Speed/Compression Modes */}
-      <section style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-        <div className="section-heading">
-          <h2 className="section-title">三大核心模式</h2>
-          <span className="tag cyan">超极速 · 适中 · 超级压缩</span>
-        </div>
-
-        <div className="grid-3">
-          {tierEngines.map((eng) => {
-            const inst = eng.install_state;
-            const isInstalling = inst?.status === "installing" || installingEngineId === eng.id;
-            return (
-              <div
-                key={eng.id}
-                onMouseMove={handleCardPointerMove}
-                className="glass-card interactive-tile hw-card-anim"
-                style={{ display: "flex", flexDirection: "column", gap: 10 }}
-              >
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-                  <span style={{ fontWeight: 700, fontSize: 14.5, color: "var(--ink)" }}>{eng.name}</span>
-                  <span className={`tag ${eng.available ? "ok" : isInstalling ? "cyan" : "warn"}`}>
-                    {isInstalling ? `${inst?.progress || 0}%` : eng.status_label || (eng.available ? "就绪" : "待装")}
-                  </span>
-                </div>
-
-                <div style={{ fontSize: 12, color: "var(--ink-secondary)", lineHeight: 1.45 }}>
-                  {eng.role}
-                  {eng.update?.message && <div style={{marginTop: 4}}>{eng.update.message}</div>}
-                </div>
-
-                {inst && (isInstalling || inst.status === "failed") && (
-                  <div role={isInstalling ? "status" : "alert"} style={{ fontSize: 12, overflowWrap: "anywhere", color: isInstalling ? "var(--ink-secondary)" : "var(--danger)" }}>
-                    {inst.message}
-                  </div>
-                )}
-                {isInstalling && (
-                  <div className="progress-track">
-                    <div className="progress-fill" style={{ width: `${Math.max(8, inst?.progress || 8)}%` }} />
-                  </div>
-                )}
-
-                <div style={{ marginTop: "auto", paddingTop: 2 }}>
-                  {eng.update?.update_available || (eng.available && eng.installable && eng.runtime_tier !== "dedicated") ? (
-                    <button
-                      type="button"
-                      className="btn btn-primary btn-sm"
-                      style={{ width: "100%" }}
-                      disabled={isInstalling}
-                      onClick={() => handleInstallEngine(eng.id)}
-                    >
-                      <IconDownload size={13} />
-                      {isInstalling ? `升级中 ${inst?.progress || 0}%` : eng.update?.update_available ? "更新专核至 " + eng.update.target_version : "升级专属核心"}
-                    </button>
-                  ) : eng.available ? (
-                    <div
-                      style={{
-                        padding: "6px 10px",
-                        borderRadius: 8,
-                        background: "var(--ok-soft)",
-                        color: "var(--ok)",
-                        fontSize: 12,
-                        fontWeight: 600,
-                        display: "flex",
-                        alignItems: "center",
-                        justifyContent: "center",
-                        gap: 5,
-                      }}
-                    >
-                      <IconCheck size={13} /> 已就绪
-                    </div>
-                  ) : eng.installable ? (
-                    <button
-                      type="button"
-                      className="btn btn-primary btn-sm"
-                      style={{ width: "100%" }}
-                      disabled={isInstalling}
-                      onClick={() => handleInstallEngine(eng.id)}
-                    >
-                      <IconDownload size={13} />
-                      {isInstalling ? `部署中 ${inst?.progress || 0}%` : "一键部署"}
-                    </button>
-                  ) : null}
-                </div>
-              </div>
-            );
-          })}
-        </div>
-      </section>
-
-      {/* SECTION 4: 2 Official Reference Engines (llama.cpp & vLLM) */}
-      <section style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-        <div className="section-heading">
-          <h2 className="section-title">官方原生推理引擎</h2>
-          <span className="tag">llama.cpp 官方 · vLLM 官方</span>
-        </div>
-
+      {baselineEngines.length > 0 && (
+        <details className="tier-baselines">
+        <summary>其他推理引擎 · 手动安装</summary>
         <div className="grid-2">
           {baselineEngines.map((eng) => {
             const inst = eng.install_state;
-            const isInstalling = inst?.status === "installing" || installingEngineId === eng.id;
+            const isInstalling = inst?.status === "installing" || otherRequests.has(eng.id);
             const isUninstalling = uninstallingTarget === eng.id;
             return (
               <div
@@ -887,15 +923,21 @@ export const PluginsView: React.FC<Props> = ({
             );
           })}
         </div>
-      </section>
+        </details>
+      )}
 
+      {!hardware?.is_apple_silicon && hardware?.launch_gpu_indices !== undefined && discreteGpus.length < hardware.gpus.length && (
+        <div role="status" className="glass-card" style={{ padding: "12px 16px", fontSize: 13 }}>
+          系统识别 {hardware.gpus.length} 张显卡，本次允许推理的有 {discreteGpus.length} 张。其余显卡仅用于监控。
+        </div>
+      )}
       {/* SECTION 5: Explicit Multi-GPU & Mixed Heterogeneous Verification */}
       {discreteGpus.length >= 1 && (
         <section className="glass-card hw-card-anim" style={{ padding: "14px 16px", display: "flex", flexDirection: "column", gap: 12 }}>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
             <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-              <span style={{ fontWeight: 700, fontSize: 14 }}>多卡 / 异构混搭测试</span>
-              {isMixedSelected && <span className="tag cyan">检测到异构混搭</span>}
+              <span style={{ fontWeight: 700, fontSize: 14 }}>显卡组合</span>
+              {isMixedSelected && <span className="tag cyan">不同型号</span>}
             </div>
             <div style={{ display: "flex", gap: 8 }}>
               {discreteGpus.length > 1 && (
@@ -910,10 +952,10 @@ export const PluginsView: React.FC<Props> = ({
               <button
                 type="button"
                 className="btn btn-primary btn-sm"
-                disabled={multiGpuBusy || selectedGpus.length === 0}
-                onClick={() => void handleTestMultiGpu()}
+                disabled={gpuCheck.busy || selectedGpus.length === 0}
+                onClick={() => void gpuCheck.run()}
               >
-                <IconBolt size={13} /> {multiGpuBusy ? "验证中…" : "测试所选显卡组合"}
+                <IconBolt size={13} /> {gpuCheck.busy ? "验证中…" : "检查所选显卡"}
               </button>
             </div>
           </div>
@@ -946,189 +988,155 @@ export const PluginsView: React.FC<Props> = ({
             })}
           </div>
 
-          {multiGpuResult && (
-            <div
-              style={{
-                padding: "10px 12px",
-                borderRadius: 10,
-                background: multiGpuResult.ok ? "var(--ok-soft)" : "var(--danger-soft)",
-                border: `1px solid ${multiGpuResult.ok ? "rgba(52, 211, 153, 0.3)" : "rgba(248, 113, 113, 0.35)"}`,
-                display: "flex",
-                flexDirection: "column",
-                gap: 6,
-                fontSize: 12,
-              }}
-            >
-              <div style={{ fontWeight: 700, color: multiGpuResult.ok ? "var(--ok)" : "var(--danger)" }}>
-                {multiGpuResult.summary}
-              </div>
-              <div style={{ display: "flex", gap: 12, flexWrap: "wrap", fontFamily: "var(--font-mono)", fontSize: 11.5, color: "var(--ink-secondary)" }}>
-                <span>CUDA_VISIBLE_DEVICES={multiGpuResult.cuda_visible_devices}</span>
-                {multiGpuResult.tensor_split && <span>--tensor-split {multiGpuResult.tensor_split}</span>}
-                <span>显存池 {multiGpuResult.total_vram_gib} GiB</span>
-              </div>
-              {multiGpuResult.warnings.map((w, i) => (
-                <div key={i} style={{ fontSize: 11.5, color: "var(--warn)" }}>
-                  · {w}
-                </div>
-              ))}
-            </div>
-          )}
+          <GpuCheck {...gpuCheck} />
         </section>
       )}
 
       {/* Active Background Task Progress */}
-      {activeTask && (
-        <section className="glass-card" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-            <span style={{ fontWeight: 600, fontSize: 13.5, display: "inline-flex", alignItems: "center", gap: 6 }}>
-              <IconSettings size={14} /> {activeTask.title} · {activeTask.message}
-            </span>
-            <span className={`tag ${activeTask.status === "completed" ? "ok" : activeTask.status === "failed" ? "danger" : "cyan"}`}>
-              {activeTask.status === "completed" ? "已完成" : activeTask.status === "failed" ? "失败" : `${activeTask.progress}%`}
-            </span>
-          </div>
-          <div className="progress-track">
-            <div className="progress-fill" style={{ width: `${activeTask.progress}%` }} />
-          </div>
-          {activeTask.logs.length > 0 && (
-            <pre className="code-block scroll-area" style={{ maxHeight: 140, fontSize: 11 }}>{activeTask.logs.join("\n")}</pre>
-          )}
-        </section>
-      )}
-
-      {/* SECTION 6: Unified Toolbox (Hardware Accelerators + AI Ecosystem Companion Software Library) */}
+      {(tools.volta || (tools.showUnlock && offer?.id !== "gpu_unlock") || tools.hyper) && (
       <section style={{ display: "flex", flexDirection: "column", gap: 10 }}>
         <div className="section-heading">
-          <h2 className="section-title">工具箱（硬件加速与 V100 / GPU Unlock）</h2>
+          <h2 className="section-title">硬件工具</h2>
           <span className="tag">按需启用</span>
         </div>
 
         <div className="grid-3">
           {/* 1. V100 Dedicated Optimizer */}
-          <div onMouseMove={handleCardPointerMove} className="glass-card interactive-tile hw-card-anim" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-              <span style={{ fontWeight: 700, fontSize: 14 }}>V100 专属优化</span>
-              <span className={`tag ${v100Info?.has_volta ? (v100Info.compatible ? "ok" : "warn") : ""}`}>
-                {v100Info?.has_volta ? (v100Info.compatible ? "Volta 已生效" : "驱动待检查") : "sm_70 就绪"}
-              </span>
+          {tools.volta && (
+            <div onMouseMove={handleCardPointerMove} className="glass-card interactive-tile hw-card-anim" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                <span style={{ fontWeight: 700, fontSize: 14 }}>V100 专属优化</span>
+                <span className={`tag ${v100Info?.has_volta ? (v100Info.compatible ? "ok" : "warn") : ""}`}>
+                  {v100Info?.has_volta ? (v100Info.compatible ? "驱动兼容" : "驱动待检查") : "待检测"}
+                </span>
+              </div>
+              <div style={{ fontSize: 12, color: "var(--ink-secondary)", lineHeight: 1.45 }}>
+                为 V100 优先选择 FP16。部分引擎可关闭 CUDA Graph，降低启动时的显存需求。
+              </div>
+              {edition === "linux" && voltaAddon && !voltaAddon.recommendation && (
+                <div style={{ fontSize: 12, color: "var(--ink-secondary)" }}>
+                  Volta Forever · {voltaAddon.summary}
+                </div>
+              )}
+              {v100Info?.warning && (
+                <div style={{ fontSize: 11.5, color: "var(--warn)" }}>{v100Info.warning}</div>
+              )}
+              <label
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 7,
+                  fontSize: 12,
+                  cursor: "pointer",
+                  marginTop: "auto",
+                  padding: "6px 9px",
+                  borderRadius: 8,
+                  background: "var(--surface-subtle)",
+                }}
+              >
+                <input
+                  type="checkbox"
+                  checked={v100Eager}
+                  disabled={v100Busy || !v100Info?.has_volta}
+                  onChange={() => void handleToggleV100Eager()}
+                />
+                <span>使用即时执行模式（vLLM）</span>
+              </label>
             </div>
-            <div style={{ fontSize: 12, color: "var(--ink-secondary)", lineHeight: 1.45 }}>
-              自动强制 FP16、禁用 BF16/FA2 与不兼容核函数，Windows/Linux 双端保护。
-            </div>
-            {v100Info?.warning && (
-              <div style={{ fontSize: 11.5, color: "var(--warn)" }}>{v100Info.warning}</div>
-            )}
-            <label
-              style={{
-                display: "flex",
-                alignItems: "center",
-                gap: 7,
-                fontSize: 12,
-                cursor: "pointer",
-                marginTop: "auto",
-                padding: "6px 9px",
-                borderRadius: 8,
-                background: "var(--surface-subtle)",
-              }}
-            >
-              <input
-                type="checkbox"
-                checked={v100Eager}
-                disabled={v100Busy}
-                onChange={() => void handleToggleV100Eager()}
-              />
-              <span>启用 --enforce-eager 防崩溃</span>
-            </label>
-          </div>
+          )}
 
           {/* 2. GPU Unlock */}
-          <div onMouseMove={handleCardPointerMove} className="glass-card interactive-tile hw-card-anim" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-              <span style={{ fontWeight: 700, fontSize: 14 }}>GPU 解锁 (gpu-unlock)</span>
-              <span className={`tag ${gpuUnlockAddon?.installed ? "ok" : edition === "linux" ? "" : "indigo"}`}>
-                {gpuUnlockAddon?.installed ? "已激活" : edition === "linux" ? "未激活" : "Linux"}
-              </span>
+          {tools.showUnlock && offer?.id !== "gpu_unlock" && (
+            <div onMouseMove={handleCardPointerMove} className="glass-card interactive-tile hw-card-anim" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                <span style={{ fontWeight: 700, fontSize: 14 }}>GPU Unlock</span>
+                <span className={`tag ${plugins?.gpu_unlock?.active ? "ok" : ""}`}>
+                  {tools.unlockLabel}
+                </span>
+              </div>
+              <div style={{ fontSize: 12, color: "var(--ink-secondary)", lineHeight: 1.45 }}>
+                {plugins?.gpu_unlock?.note || "显示本机内核模块的加载状态。"}
+              </div>
+              <div style={{ marginTop: "auto", paddingTop: 2 }}>
+                {gpuUnlockAddon?.can_rollback && edition === "linux" ? (
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    style={{ width: "100%" }}
+                    disabled={installingAddonId !== null || activeTask?.status === "running"}
+                    onClick={() => confirmUnlockRollback(gpuUnlockAddon)}
+                  >
+                    停用并回滚启动项
+                  </button>
+                ) : (
+                  <div style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
+                    {"模块状态不能代表实际加速效果。"}
+                  </div>
+                )}
+              </div>
             </div>
-            <div style={{ fontSize: 12, color: "var(--ink-secondary)", lineHeight: 1.45 }}>
-              {gpuUnlockAddon?.summary || "Linux 显卡算力/P2P 解锁检测与安全回滚。"}
-            </div>
-            <div style={{ marginTop: "auto", paddingTop: 2 }}>
-              {gpuUnlockAddon?.can_rollback && edition === "linux" ? (
+          )}
+
+          {/* 3. Single-GPU Hyper Tool (with fast timeout/cached verify!) */}
+          {tools.hyper && (
+            <div onMouseMove={handleCardPointerMove} className="glass-card interactive-tile hw-card-anim" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                <span style={{ fontWeight: 700, fontSize: 14 }}>单卡极限工具</span>
+                <span className={`tag ${hyperProbe?.verified ? "ok" : hyperEngine?.install_state?.status === "installing" ? "cyan" : edition === "linux" ? "warn" : "indigo"}`}>
+                  {hyperVerifyBusy
+                    ? "校验中…"
+                    : hyperProbe?.verified
+                      ? "程序可执行"
+                      : hyperEngine?.install_state?.status === "installing"
+                        ? `${hyperEngine.install_state.progress}%`
+                        : edition === "linux"
+                          ? "未就绪"
+                          : "Linux"}
+                </span>
+              </div>
+              <div style={{ fontSize: 12, color: "var(--ink-secondary)", lineHeight: 1.45 }}>
+                用于匹配的单卡推理。快速校验只检查程序能否启动。
+              </div>
+              {hyperProbe?.error && (
+                <div style={{ fontSize: 11.5, color: "var(--danger)", lineHeight: 1.4 }}>
+                  {hyperProbe.error}
+                </div>
+              )}
+              {!hyperProbe?.error && hyperProbe?.message && (
+                <div style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>{hyperProbe.message}</div>
+              )}
+              <div style={{ display: "flex", gap: 6, marginTop: "auto", paddingTop: 2 }}>
                 <button
                   type="button"
                   className="btn btn-sm"
-                  style={{ width: "100%" }}
-                  disabled={installingAddonId !== null || activeTask?.status === "running"}
-                  onClick={() => confirmUnlockRollback(gpuUnlockAddon)}
-                >
-                  停用并回滚启动项
-                </button>
-              ) : (
-                <div style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
-                  {hardware?.has_volta_gpu ? "V100 无需解锁" : edition === "linux" ? "检测到本机状态自动同步" : "仅 Linux 支持"}
-                </div>
-              )}
-            </div>
-          </div>
-
-          {/* 3. Single-GPU Hyper Tool (with fast timeout/cached verify!) */}
-          <div onMouseMove={handleCardPointerMove} className="glass-card interactive-tile hw-card-anim" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-              <span style={{ fontWeight: 700, fontSize: 14 }}>单卡极限工具</span>
-              <span className={`tag ${hyperProbe?.verified ? "ok" : hyperEngine?.install_state?.status === "installing" ? "cyan" : edition === "linux" ? "warn" : "indigo"}`}>
-                {hyperVerifyBusy
-                  ? "校验中…"
-                  : hyperProbe?.verified
-                    ? "校验通过"
-                    : hyperEngine?.install_state?.status === "installing"
-                      ? `${hyperEngine.install_state.progress}%`
-                      : edition === "linux"
-                        ? "未就绪"
-                        : "Linux"}
-              </span>
-            </div>
-            <div style={{ fontSize: 12, color: "var(--ink-secondary)", lineHeight: 1.45 }}>
-              V100 32G / RTX 5090 单卡高吞吐专用工具（快速探测不卡死）。
-            </div>
-            {hyperProbe?.error && (
-              <div style={{ fontSize: 11.5, color: "var(--danger)", lineHeight: 1.4 }}>
-                {hyperProbe.error}
-              </div>
-            )}
-            {!hyperProbe?.error && hyperProbe?.message && (
-              <div style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>{hyperProbe.message}</div>
-            )}
-            <div style={{ display: "flex", gap: 6, marginTop: "auto", paddingTop: 2 }}>
-              <button
-                type="button"
-                className="btn btn-sm"
-                style={{ flex: 1 }}
-                disabled={hyperVerifyBusy}
-                onClick={() => void handleVerifyHyperCore()}
-              >
-                <IconSearch size={12} /> {hyperVerifyBusy ? "检测中…" : "快速校验"}
-              </button>
-              {edition === "linux" && hyperEngine?.installable && !hyperProbe?.verified && (
-                <button
-                  type="button"
-                  className="btn btn-primary btn-sm"
                   style={{ flex: 1 }}
-                  disabled={installingEngineId === "cosmic_hyper" || hyperEngine.install_state?.status === "installing"}
-                  onClick={() => handleInstallEngine("cosmic_hyper")}
+                  disabled={hyperVerifyBusy}
+                  onClick={() => void handleVerifyHyperCore()}
                 >
-                  <IconDownload size={12} /> 一键安装
+                  <IconSearch size={12} /> {hyperVerifyBusy ? "检测中…" : "快速校验"}
                 </button>
-              )}
+                {edition === "linux" && hyperEngine?.installable && !hyperProbe?.verified && (
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    style={{ flex: 1 }}
+                    disabled={otherRequests.has("cosmic_hyper") || hyperEngine.install_state?.status === "installing"}
+                    onClick={() => handleInstallEngine("cosmic_hyper")}
+                  >
+                    <IconDownload size={12} /> 一键安装
+                  </button>
+                )}
+              </div>
             </div>
-          </div>
+          )}
         </div>
       </section>
+      )}
 
       {/* SECTION 7: One-Click AI Ecosystem Companion Software Library + Workbenches */}
       <section style={{ display: "flex", flexDirection: "column", gap: 10 }}>
         <div className="section-heading">
-          <h2 className="section-title">一键安装常用软件库 & 扩展工坊</h2>
+          <h2 className="section-title">常用软件与扩展</h2>
           <span className="tag indigo">奇点智能体 · CC Switch · ChatGPT · 视频/微调</span>
         </div>
 
@@ -1152,6 +1160,19 @@ export const PluginsView: React.FC<Props> = ({
                   <div style={{ fontSize: 11.5, color: "var(--ink-secondary)", lineHeight: 1.45 }}>
                     {tool.summary}
                   </div>
+                  {tool.id === "todesk" && edition === "linux" ? (
+                    <div className="gpu-todesk-links">
+                      <a className="btn btn-sm btn-primary" href={TODESK_LINUX_PAGE}
+                        target="_blank" rel="noopener noreferrer">
+                        <IconArrowUpRight size={12} /> ToDesk 官方下载
+                      </a>
+                      <button className="btn btn-sm" type="button" onClick={() => void copyToDeskLink()}>
+                        {toDeskCopy === "ok" ? "已复制" : "复制链接"}
+                      </button>
+                      {toDeskCopy === "manual" && <input aria-label="ToDesk 下载链接" readOnly
+                        value={TODESK_LINUX_PAGE} onFocus={event => event.currentTarget.select()} />}
+                    </div>
+                  ) : (
                   <div style={{ marginTop: "auto", paddingTop: 2 }}>
                     <button
                       type="button"
@@ -1164,6 +1185,7 @@ export const PluginsView: React.FC<Props> = ({
                       {busyTool ? "处理中…" : tool.installed ? "打开官方页 / 更新" : tool.action_label}
                     </button>
                   </div>
+                  )}
                 </div>
               );
             })}
@@ -1225,11 +1247,11 @@ export const PluginsView: React.FC<Props> = ({
               </button>
             </div>
             <p style={{ margin: 0, fontSize: 12.5, color: "var(--ink-secondary)", lineHeight: 1.55 }}>
-              {sudoPrompt?.planId
+              {sudoPromptAddon.id === "nvidia_driver" && sudoPrompt?.planId
                 ? `确认安装 ${plan?.spec}。完成后需手动重启电脑。`
                 : sudoPromptAddon.id === "gpu_unlock_rollback"
                   ? "授权后将备份启动设置，重启后停用 GPU Unlock。"
-                  : "输入本机管理员密码以继续。"}
+                  : `授权后将自动配置官方软件源并安装 ${sudoPromptAddon.name}（密码仅用于本次授权，不保存）。`}
             </p>
             <input
               type="password"

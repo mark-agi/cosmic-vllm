@@ -108,7 +108,8 @@ def empty_cuda_cache(env: dict[str, str]) -> bool:
 
 
 class LoadTiming:
-    def __init__(self, driver: str, size_gib: float, previous: float | None = None, *, cold_volta: bool = False):
+    def __init__(self, driver: str, size_gib: float, previous: float | None = None, *,
+                 cold_volta: bool = False, cold_gguf: bool = False):
         self.total = previous or cold_seconds(driver, size_gib)
         self.source = "history" if previous else "cold"
         self.size_gib = size_gib
@@ -118,7 +119,15 @@ class LoadTiming:
         if cold_volta and driver == "native_cuda_core" and not previous:
             self.total = 240 + size_gib
             self.source = "jit"
-        self.timeout = 720 if driver == "compress_core" else 480
+        self.cold_gguf = cold_gguf and driver == "turbo_core"
+        if self.cold_gguf and not previous:
+            # Linux/cu13, 31 JIT units, three workers. The 1.5B run took
+            # 735s including discovery. Real object timings replace this prior.
+            self.total = 720 + 4 * size_gib
+            self.source = "jit"
+        # CUDA graph capture can compile the first kernel for several minutes.
+        # Keep the timeout independent from the displayed estimate.
+        self.timeout = {"compress_core": 720, "turbo_core": 1500}.get(driver, 480)
         self.sample: tuple[float, int, int] | None = None
         self.last_change = 0.0
         self.live_total: float | None = None
@@ -127,6 +136,9 @@ class LoadTiming:
         if self.driver != "turbo_core":
             return
         low = line.lower()
+        if self.cold_gguf and self.source in ("history", "jit"):
+            # Early frontend messages say "warmup" before the first object exists.
+            return
         if "expert banks: slow path" in low:
             # The 35B serial build took 211s cold and 9s cached. Never extrapolate
             # a percentage from total process memory or the number of layer messages.

@@ -3,8 +3,10 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
@@ -12,6 +14,8 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, asdict
 from pathlib import Path
 from typing import Any
+
+from .gguf import AUXILIARY_MESSAGE, DFLASH_MESSAGE, has_dflash_header, has_dflash_prefix, is_gguf_sidecar
 
 USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) CosmicVLLM/3.1.0"
 CHUNK_SIZE = 16 * 1024 * 1024  # 16 MiB per range slice
@@ -35,6 +39,13 @@ class _Redirect308Handler(urllib.request.HTTPRedirectHandler):
     http_error_308 = urllib.request.HTTPRedirectHandler.http_error_307
 
 
+class _FixedEndpoint(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_AUTH_DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}), _FixedEndpoint())
+_AUTH_SYSTEM = urllib.request.build_opener(_FixedEndpoint())
 _DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _Redirect308Handler())
 _SYS_OPENER = urllib.request.build_opener(_Redirect308Handler())
 
@@ -55,22 +66,44 @@ def open_url_resilient(req: urllib.request.Request, timeout: int = 25):
     downloads at 0 KB; fall back to the active system proxy if direct fails.
     """
     direct_first = _prefers_direct(req.full_url)
-    if direct_first:
-        try:
-            return _DIRECT_OPENER.open(req, timeout=timeout)
-        except Exception as direct_err:
-            try:
-                return _SYS_OPENER.open(req, timeout=timeout)
-            except Exception:
-                raise direct_err
+    # Account requests include login cookies, authorization codes or short-lived
+    # access tokens. Never let redirects forward those to a different endpoint.
+    host = (urllib.parse.urlsplit(req.full_url).hostname or "").lower()
+    sensitive = host in {"xn--api-o99fw79b.com", "cosmicapi.online", "cosmicapi.cn"} or any(
+        name.lower() in {"cookie", "x-auth-session"} for name, _ in req.header_items()
+    )
+    pair = (_AUTH_DIRECT, _AUTH_SYSTEM) if sensitive else (_DIRECT_OPENER, _SYS_OPENER)
+    first, second = pair if direct_first else pair[::-1]
     try:
-        return _SYS_OPENER.open(req, timeout=timeout)
-    except Exception as sys_err:
-        # If system proxy died (e.g., VPN just closed), retry direct automatically!
+        return first.open(req, timeout=timeout)
+    except urllib.error.HTTPError:
+        # A response from the server already arrived. Never retry a rejection.
+        raise
+    except (OSError, urllib.error.URLError) as original:
+        if req.get_method() not in ("GET", "HEAD"):
+            raise
         try:
-            return _DIRECT_OPENER.open(req, timeout=timeout)
+            return second.open(req, timeout=timeout)
         except Exception:
-            raise sys_err
+            raise original
+
+
+class AuxiliaryWeightError(ValueError):
+    """An auxiliary GGUF cannot be installed as standalone model weights."""
+
+
+def _auxiliary_source(filename: str, url: str) -> str:
+    # A rename can hide the original file's role. Inspect the decoded URL path
+    # too, but allow the shared ISTA N-gram payload under its local 2/2 alias.
+    try:
+        remote = urllib.parse.unquote(urllib.parse.urlsplit(url).path)
+    except ValueError:
+        remote = ""
+    if is_gguf_sidecar(filename):
+        return DFLASH_MESSAGE if "dflash" in filename.lower() else AUXILIARY_MESSAGE
+    if is_gguf_sidecar(remote) and "dflash" in remote.lower():
+        return DFLASH_MESSAGE
+    return ""
 
 
 @dataclass
@@ -91,6 +124,17 @@ class DownloadTask:
     error: str = ""
     created_at: float = 0.0
     updated_at: float = 0.0
+    blocked_reason: str = ""
+
+    def check_auxiliary(self) -> str:
+        if not self.blocked_reason:
+            self.blocked_reason = _auxiliary_source(self.filename, self.url)
+        if not self.blocked_reason:
+            # Recheck historical and paused tasks without touching their files.
+            path = self.dest_path if self.status == "completed" else self.dest_path + ".part"
+            if has_dflash_header(path, fresh=True):
+                self.blocked_reason = DFLASH_MESSAGE
+        return self.blocked_reason
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
@@ -110,6 +154,7 @@ class DownloadManager:
         self._lock = threading.RLock()
         self._tasks: dict[str, DownloadTask] = {}
         self._cancel_flags: dict[str, threading.Event] = {}
+        self._destination_locks: dict[str, threading.Lock] = {}
         self._load()
 
     def _load(self) -> None:
@@ -121,6 +166,7 @@ class DownloadManager:
                     t = DownloadTask(**valid)
                     if t.status in ("queued", "downloading", "verifying"):
                         t.status = "paused"
+                    t.check_auxiliary()
                     self._tasks[t.id] = t
             except Exception:
                 pass
@@ -147,6 +193,9 @@ class DownloadManager:
     ) -> dict[str, Any]:
         safe_repo = repo_id.replace("/", os.sep).replace("\\", os.sep).strip(os.sep)
         safe_name = filename.replace("/", os.sep).replace("\\", os.sep).lstrip(os.sep)
+        reason = _auxiliary_source(filename, url)
+        if reason:
+            raise AuxiliaryWeightError(reason)
         dest_path = os.path.join(dest_dir, safe_repo.split(os.sep)[-1], os.path.basename(safe_name))
         os.makedirs(os.path.dirname(dest_path), exist_ok=True)
         # Persist repo metadata & real avatar URL alongside the model folder for Local Library display
@@ -207,6 +256,8 @@ class DownloadManager:
                 return None
             if task.status in ("queued", "downloading", "verifying"):
                 return task.to_dict()
+            if task.check_auxiliary():
+                raise AuxiliaryWeightError(task.blocked_reason)
             task.status = "queued"
             task.error = ""
             task.speed_bps = 0.0
@@ -245,10 +296,93 @@ class DownloadManager:
     def _worker(self, task_id: str, cancel_ev: threading.Event) -> None:
         with self._lock:
             task = self._tasks.get(task_id)
-        if not task:
-            return
+            if not task:
+                return
+            key = os.path.normcase(os.path.abspath(task.dest_path))
+            guard = self._destination_locks.setdefault(key, threading.Lock())
+        # A cancelled worker can still be draining a response when Retry starts.
+        with guard:
+            self._transfer(task, cancel_ev)
+
+    def _stream(self, task: DownloadTask, cancel_ev: threading.Event, part_path: str) -> None:
+        req = urllib.request.Request(task.url, headers={"User-Agent": USER_AGENT, "Accept-Encoding": "identity"})
+        got = 0
+        start = time.monotonic()
+        last_ui = 0.0
+        with open_url_resilient(req, timeout=30) as resp:
+            if resp.getcode() not in (200, None) or resp.headers.get("Content-Range"):
+                raise ValueError("下载源未返回完整文件，请换源后重试。")
+            length = resp.headers.get("Content-Length", "")
+            if length.isdigit():
+                if task.total_bytes > 0 and int(length) != task.total_bytes:
+                    raise ValueError(f"文件大小不符，预期 {task.total_bytes} 字节，下载源返回 {length} 字节。")
+                task.total_bytes = int(length)
+            if task.filename.lower().endswith(".gguf") and not (task.total_bytes > 0 or task.expected_sha256):
+                raise ValueError("下载源没有提供 GGUF 大小或校验信息，请更换下载源。")
+            with open(part_path, "wb") as f:
+                while not cancel_ev.is_set():
+                    chunk = resp.read(READ_SLICE)
+                    if not chunk:
+                        break
+                    if got == 0 and has_dflash_prefix(chunk):
+                        raise AuxiliaryWeightError(DFLASH_MESSAGE)
+                    got += len(chunk)
+                    if task.total_bytes > 0 and got > task.total_bytes:
+                        raise ValueError("下载数据超出预期大小，请换源后重试。")
+                    f.write(chunk)
+                    now = time.monotonic()
+                    if now - last_ui >= 0.25 or got == task.total_bytes:
+                        last_ui = now
+                        with self._lock:
+                            task.downloaded_bytes = got
+                            task.speed_bps = got / max(now - start, 0.1)
+                            task.eta_seconds = ((task.total_bytes - got) / task.speed_bps
+                                                if task.total_bytes > 0 else None)
+                            task.updated_at = time.time()
+
+    def _verify(self, task: DownloadTask, path: str, cancel_ev: threading.Event) -> None:
+        size = os.path.getsize(path)
+        if size == 0 or (task.total_bytes > 0 and size != task.total_bytes):
+            raise ValueError(f"下载不完整，实际 {size} 字节，预期 {task.total_bytes} 字节。请重试。")
+        with self._lock:
+            if cancel_ev.is_set():
+                return
+            task.status = "verifying"
+            task.downloaded_bytes = size
+            task.total_bytes = size
+            task.speed_bps = 0.0
+            task.eta_seconds = None
+            task.updated_at = time.time()
+            self._persist()
+        with open(path, "rb") as f:
+            header = f.read(24)
+            if task.filename.lower().endswith(".gguf") or header.startswith(b"GGUF"):
+                if len(header) != 24 or header[:4] != b"GGUF" or int.from_bytes(header[4:8], "little") not in (2, 3):
+                    raise ValueError("文件不是有效的 GGUF 模型，请核对下载源。")
+                if has_dflash_header(path, fresh=True):
+                    raise AuxiliaryWeightError(DFLASH_MESSAGE)
+            if task.expected_sha256:
+                f.seek(0)
+                h = hashlib.sha256()
+                while True:
+                    if cancel_ev.is_set():
+                        return
+                    b = f.read(16 * 1024 * 1024)
+                    if not b:
+                        break
+                    h.update(b)
+                if h.hexdigest().lower() != task.expected_sha256.lower():
+                    raise ValueError("SHA-256 校验失败，文件未入库。请重试。")
+
+    def _transfer(self, task: DownloadTask, cancel_ev: threading.Event) -> None:
         try:
+            # Never replace a user-owned auxiliary model when a new task
+            # happens to target that same path.
+            if has_dflash_header(task.dest_path, fresh=True):
+                raise AuxiliaryWeightError(DFLASH_MESSAGE)
             with self._lock:
+                if cancel_ev.is_set():
+                    return
                 task.status = "downloading"
                 task.error = ""
                 task.updated_at = time.time()
@@ -283,56 +417,51 @@ class DownloadManager:
             part_path = task.dest_path + ".part"
             state_path = task.dest_path + ".state.json"
 
-            # Small file or unknown total -> resumable single stream with live 256 KiB ticks
+            # A missing second shard must not force another 20 GiB transfer.
+            # Only reuse existing bytes against a trusted upstream digest.
+            if (task.expected_sha256 and total > 0 and os.path.isfile(task.dest_path)
+                    and not os.path.exists(state_path) and os.path.getsize(task.dest_path) == total):
+                try:
+                    self._verify(task, task.dest_path, cancel_ev)
+                except AuxiliaryWeightError:
+                    raise
+                except ValueError:
+                    with self._lock:
+                        if cancel_ev.is_set():
+                            return
+                        task.status = "downloading"
+                        task.downloaded_bytes = 0
+                else:
+                    with self._lock:
+                        if cancel_ev.is_set():
+                            return
+                        task.status = "completed"
+                    self._finish(task)
+                    return
+
             if total <= CHUNK_SIZE:
-                last_err: Exception | None = None
                 for attempt in range(5):
                     if cancel_ev.is_set():
                         return
                     try:
-                        req = urllib.request.Request(task.url, headers={"User-Agent": USER_AGENT})
-                        t0 = time.time()
-                        got = 0
-                        last_ui = 0.0
-                        with open_url_resilient(req, timeout=25) as resp, open(part_path, "wb") as f:
-                            while True:
-                                if cancel_ev.is_set():
-                                    return
-                                chunk = resp.read(READ_SLICE)
-                                if not chunk:
-                                    break
-                                f.write(chunk)
-                                got += len(chunk)
-                                now = time.time()
-                                if now - last_ui >= 0.25 or got == total:
-                                    last_ui = now
-                                    dt = max(now - t0, 0.1)
-                                    with self._lock:
-                                        task.downloaded_bytes = got
-                                        if total <= 0:
-                                            task.total_bytes = got
-                                        task.speed_bps = got / dt
-                                        task.eta_seconds = (
-                                            (task.total_bytes - got) / task.speed_bps
-                                            if task.speed_bps > 0 and task.total_bytes > got
-                                            else 0.0
-                                        )
-                                        task.updated_at = now
-                        last_err = None
+                        self._stream(task, cancel_ev, part_path)
                         break
-                    except Exception as e:
-                        last_err = e
-                        time.sleep(min(2 * (attempt + 1), 6))
-                if last_err is not None:
-                    raise last_err
-                os.replace(part_path, task.dest_path)
+                    except ValueError:
+                        raise
+                    except Exception:
+                        if attempt == 4:
+                            raise
+                        cancel_ev.wait(min(2 * (attempt + 1), 6))
             else:
                 num_chunks = (total + CHUNK_SIZE - 1) // CHUNK_SIZE
                 done: set[int] = set()
+                source_id = hashlib.sha256(task.url.encode("utf-8")).hexdigest()
                 if os.path.exists(state_path) and os.path.exists(part_path) and os.path.getsize(part_path) == total:
                     try:
                         st = json.loads(Path(state_path).read_text(encoding="utf-8"))
-                        if st.get("total") == total and st.get("chunk_size") == CHUNK_SIZE:
+                        # Without an independent checksum, never mix saved ranges across URLs.
+                        if (st.get("total") == total and st.get("chunk_size") == CHUNK_SIZE
+                                and (task.expected_sha256 or st.get("source_id") == source_id)):
                             done = {int(i) for i in st.get("done", []) if 0 <= int(i) < num_chunks}
                     except Exception:
                         pass
@@ -365,18 +494,6 @@ class DownloadManager:
                         task.eta_seconds = round(eta, 1) if eta is not None else None
                         task.updated_at = now
 
-                def _safe_replace(src: str, dst: str) -> None:
-                    last_exc: Exception | None = None
-                    for i in range(6):
-                        try:
-                            os.replace(src, dst)
-                            return
-                        except PermissionError as exc:
-                            last_exc = exc
-                            time.sleep(0.35 * (i + 1))
-                    if last_exc is not None:
-                        raise last_exc
-
                 fallback_single_stream = threading.Event()
 
                 def fetch_chunk(idx: int) -> None:
@@ -393,7 +510,7 @@ class DownloadManager:
                         try:
                             req = urllib.request.Request(
                                 task.url,
-                                headers={"User-Agent": USER_AGENT, "Range": f"bytes={s}-{e}"},
+                                headers={"User-Agent": USER_AGENT, "Range": f"bytes={s}-{e}", "Accept-Encoding": "identity"},
                             )
                             with open_url_resilient(req, timeout=25) as resp:
                                 status_code = getattr(resp, "status", None) or resp.getcode()
@@ -401,12 +518,21 @@ class DownloadManager:
                                 if status_code == 200 and total > CHUNK_SIZE:
                                     fallback_single_stream.set()
                                     return
+                                cr = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)", resp.headers.get("Content-Range", "").strip(), re.I)
+                                if status_code != 206 or not cr or tuple(map(int, cr.groups())) != (s, e, total):
+                                    raise ValueError("分段下载范围与预期不符，请换源后重试。")
                                 while True:
                                     if cancel_ev.is_set() or fallback_single_stream.is_set():
                                         return
                                     piece = resp.read(READ_SLICE)
                                     if not piece:
                                         break
+                                    if idx == 0 and chunk_got == 0 and has_dflash_prefix(piece):
+                                        # Stop the other range workers before queuing more transfers.
+                                        fallback_single_stream.set()
+                                        raise AuxiliaryWeightError(DFLASH_MESSAGE)
+                                    if chunk_got + len(piece) > elen:
+                                        raise ValueError("下载分段超出预期大小。")
                                     parts.append(piece)
                                     plen = len(piece)
                                     chunk_got += plen
@@ -428,10 +554,13 @@ class DownloadManager:
                                 _report_progress(True)
                                 if len(done) % 4 == 0 or len(done) == num_chunks:
                                     Path(state_path).write_text(
-                                        json.dumps({"total": total, "chunk_size": CHUNK_SIZE, "done": sorted(done)}),
+                                        json.dumps({"total": total, "chunk_size": CHUNK_SIZE,
+                                                    "source_id": source_id, "done": sorted(done)}),
                                         encoding="utf-8",
                                     )
                             return
+                        except ValueError:
+                            raise
                         except Exception:
                             with wlock:
                                 prev = inflight_by_chunk.pop(idx, 0)
@@ -439,7 +568,7 @@ class DownloadManager:
                                 _report_progress(True)
                             if attempt == 5:
                                 raise
-                            time.sleep(min(2 * (attempt + 1), 6))
+                            cancel_ev.wait(min(2 * (attempt + 1), 6))
 
                 with ThreadPoolExecutor(max_workers=WORKERS) as ex:
                     list(ex.map(fetch_chunk, pending))
@@ -447,74 +576,53 @@ class DownloadManager:
                 if cancel_ev.is_set():
                     return
                 if fallback_single_stream.is_set():
-                    # Server ignored Range: download cleanly via single resumable stream without OOM
-                    req_s = urllib.request.Request(task.url, headers={"User-Agent": USER_AGENT})
-                    got_s = 0
-                    t0_s = time.time()
-                    last_ui_s = 0.0
-                    with open_url_resilient(req_s, timeout=30) as resp, open(part_path, "wb") as f:
-                        while True:
-                            if cancel_ev.is_set():
-                                return
-                            piece = resp.read(READ_SLICE)
-                            if not piece:
-                                break
-                            f.write(piece)
-                            got_s += len(piece)
-                            now_s = time.time()
-                            if now_s - last_ui_s >= 0.25 or got_s == total:
-                                last_ui_s = now_s
-                                spd_s = got_s / max(now_s - t0_s, 0.1)
-                                with self._lock:
-                                    task.downloaded_bytes = got_s
-                                    task.total_bytes = max(total, got_s)
-                                    task.speed_bps = spd_s
-                                    task.eta_seconds = round((task.total_bytes - got_s) / spd_s, 1) if spd_s > 0 else None
-                                    task.updated_at = now_s
-                _safe_replace(part_path, task.dest_path)
-                if os.path.exists(state_path):
-                    try:
-                        os.remove(state_path)
-                    except OSError:
-                        pass
+                    # A stream overwrites the sparse file, invalidating every saved range.
+                    Path(state_path).unlink(missing_ok=True)
+                    self._stream(task, cancel_ev, part_path)
 
-            if task.expected_sha256:
-                with self._lock:
-                    task.status = "verifying"
-                    task.speed_bps = 0.0
-                    task.eta_seconds = None
-                    task.updated_at = time.time()
-                    self._persist()
-                h = hashlib.sha256()
-                with open(task.dest_path, "rb") as f:
-                    while True:
+            if cancel_ev.is_set():
+                return
+            try:
+                self._verify(task, part_path, cancel_ev)
+            except ValueError:
+                Path(state_path).unlink(missing_ok=True)
+                raise
+
+            # Only a verified file may become visible to the model library.
+            for attempt in range(6):
+                try:
+                    with self._lock:
                         if cancel_ev.is_set():
                             return
-                        b = f.read(16 * 1024 * 1024)
-                        if not b:
-                            break
-                        h.update(b)
-                if h.hexdigest().lower() != task.expected_sha256.lower():
-                    raise ValueError("SHA-256 checksum mismatch")
-
-            with self._lock:
-                task.status = "completed"
-                task.downloaded_bytes = task.total_bytes or os.path.getsize(task.dest_path)
-                task.speed_bps = 0.0
-                task.eta_seconds = 0.0
-                task.updated_at = time.time()
-                self._persist()
-            if self.on_complete:
-                try:
-                    self.on_complete()
-                except Exception:
-                    pass
+                        Path(state_path).unlink(missing_ok=True)
+                        os.replace(part_path, task.dest_path)
+                        task.status = "completed"
+                    break
+                except PermissionError:
+                    if attempt == 5:
+                        raise
+                    cancel_ev.wait(0.35 * (attempt + 1))
+            self._finish(task)
         except Exception as e:
             with self._lock:
-                if task.status != "cancelled":
+                if not cancel_ev.is_set() and task.status != "cancelled":
                     task.status = "failed"
                     task.error = str(e)
+                    if isinstance(e, AuxiliaryWeightError):
+                        task.blocked_reason = str(e)
                     task.speed_bps = 0.0
                     task.eta_seconds = None
                     task.updated_at = time.time()
                     self._persist()
+
+    def _finish(self, task: DownloadTask) -> None:
+        with self._lock:
+            task.speed_bps = 0.0
+            task.eta_seconds = 0.0
+            task.updated_at = time.time()
+            self._persist()
+        if self.on_complete:
+            try:
+                self.on_complete()
+            except Exception:
+                pass

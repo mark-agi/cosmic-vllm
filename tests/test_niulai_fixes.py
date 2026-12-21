@@ -20,7 +20,6 @@ from cosmicvllm.hub import _hf_candidate_bases, list_github_files
 from cosmicvllm.media_studio import MediaStudioManager
 from cosmicvllm.tunnel import (
     _PREFERRED_SITE_CACHE,
-    bind_cloud_compute_channel,
     detect_preferred_site,
     fetch_cosmic_profile,
     login_cosmicapi_with_password,
@@ -152,34 +151,11 @@ def test_cn_tunnel_and_cloud_relay_origin_selection_and_failover():
     # Custom relay origin is preserved exclusively
     assert resolve_relay_origins("cn", "http://127.0.0.1:9999") == ["http://127.0.0.1:9999"]
 
-    # Automatic failover on bind_cloud_compute_channel: CN tries xn--api-o99fw79b.com first, then cosmicagi.cn
-    seen_urls: list[str] = []
-
-    def fake_failover(req, timeout=12):
-        seen_urls.append(req.full_url)
-        if "xn--api-o99fw79b.com" in req.full_url:
-            raise RuntimeError("primary timeout")
-        return _DummyHTTPResp({"ok": True, "channel": {"base_url": "https://cosmicagi.cn/vllm-tunnel/abc/v1"}})
-
-    with mock.patch("cosmicvllm.tunnel.open_url_resilient", side_effect=fake_failover):
-        res = bind_cloud_compute_channel(
-            relay_origin="https://cosmicagi.online",
-            account={"site": "cn", "account_id": "42", "username": "cn42"},
-            device_id="dev-1",
-            machine_name="rig-1",
-            dashboard_url="https://xn--api-o99fw79b.com/vllm-tunnel/abc/",
-            base_url="https://xn--api-o99fw79b.com/vllm-tunnel/abc/v1",
-            api_key="sk-test",
-            models=["qwen"],
-            active_model="qwen",
-            tunnel_id="abc",
-            gpu_summary="1x RTX 4090",
-        )
-    assert res["ok"] is True
-    assert seen_urls == [
-        "https://xn--api-o99fw79b.com/vllm-cloud/bind",
-        "https://cosmicagi.cn/vllm-cloud/bind",
-    ]
+    # A public tunnel address may fail over. An account operation must
+    # never send a gateway key or a session token through those alternatives.
+    from cosmicvllm import tunnel
+    assert not hasattr(tunnel, "bind_cloud_compute_channel")
+    assert not hasattr(tunnel, "fetch_cloud_compute_channels")
 
 
 def test_unbind_cloud_compute_channel_includes_site_and_switch_site_unbinds_previous(tmp_path):
@@ -204,7 +180,7 @@ def test_unbind_cloud_compute_channel_includes_site_and_switch_site_unbinds_prev
     assert captured_reqs[0][1]["site"] == "cn"
     assert captured_reqs[0][1]["account_id"] == "42"
 
-    # Verify /callback after switching from Global -> CN unbinds Global (#42) BEFORE binding CN (#42)
+    # Verify /callback after switching from Global -> CN unbinds Global (#42) without silently enrolling the new account
     (tmp_path / "config.json").write_text(
         json.dumps({
             "device_id": "dev-switch",
@@ -226,10 +202,6 @@ def test_unbind_cloud_compute_channel_includes_site_and_switch_site_unbinds_prev
         call_order.append(("unbind", site))
         return {"ok": True}
 
-    def fake_bind(**kwargs):
-        call_order.append(("bind", kwargs["account"].get("site")))
-        return {"ok": True, "channel": {"site": kwargs["account"].get("site")}}
-
     with (
         mock.patch("cosmicvllm.api.exchange_cosmicapi_oauth", return_value={
             "logged_in": True,
@@ -241,7 +213,7 @@ def test_unbind_cloud_compute_channel_includes_site_and_switch_site_unbinds_prev
             "display_name": "CN 42",
         }),
         mock.patch("cosmicvllm.api.unbind_cloud_compute_channel", side_effect=fake_unbind),
-        mock.patch("cosmicvllm.api.bind_cloud_compute_channel", side_effect=fake_bind),
+        mock.patch("cosmicvllm.tunnel.open_url_resilient") as network,
         mock.patch("cosmicvllm.tunnel.CosmicTunnelManager.start", return_value={"connected": True, "tunnel_id": "t1", "api_url": "https://xn--api-o99fw79b.com/vllm-tunnel/t1/v1"}),
     ):
         with mock.patch("cosmicvllm.api.start_cosmicapi_oauth", return_value={"state": "xyz", "expires_at": time.time() + 120}):
@@ -249,10 +221,12 @@ def test_unbind_cloud_compute_channel_includes_site_and_switch_site_unbinds_prev
         resp = client.get("/callback?code=abc&state=xyz")
         assert resp.status_code == 200
 
-    assert call_order == [("unbind", "global"), ("bind", "cn")]
+    assert call_order == [("unbind", "global")]
+    assert not network.called
+    assert not app.state.owner_channel.status()["enabled"]
 
 
-def test_auto_sync_retries_initial_bind_after_transient_error_and_respects_explicit_unbind(tmp_path):
+def test_legacy_autobind_never_uploads_gateway_credentials_or_grants_remote_access(tmp_path):
     (tmp_path / "config.json").write_text(
         json.dumps({
             "cosmic_account": {
@@ -268,19 +242,16 @@ def test_auto_sync_retries_initial_bind_after_transient_error_and_respects_expli
     )
     app = create_app(data_dir=tmp_path)
     client = TestClient(app, client=("127.0.0.1", 50000))
-    bind_calls: list[str] = []
-
-    def fake_bind(**kwargs):
-        bind_calls.append(kwargs["account"]["account_id"])
-        return {"ok": True, "channel": {"site": "cn"}}
-
     with (
         mock.patch("cosmicvllm.tunnel.CosmicTunnelManager.start", return_value={"connected": True, "tunnel_id": "t2", "api_url": "https://xn--api-o99fw79b.com/vllm-tunnel/t2/v1"}),
-        mock.patch("cosmicvllm.api.bind_cloud_compute_channel", side_effect=fake_bind),
+        mock.patch("cosmicvllm.tunnel.open_url_resilient") as network,
     ):
         r = client.post("/api/tunnel/start")
         assert r.status_code == 200
-    assert bind_calls == ["88"]
+        assert client.post("/api/account/bind-channel", json={}).status_code == 410
+        assert client.get("/api/account/status").json()["channels"] == []
+    assert not network.called
+    assert not app.state.owner_channel.status()["enabled"]
 
     # After explicit unbind-channel, auto_bind_cloud becomes False and tunnel start must NOT rebind automatically
     with mock.patch("cosmicvllm.api.unbind_cloud_compute_channel", return_value={"ok": True}) as m_unbind:
@@ -288,14 +259,14 @@ def test_auto_sync_retries_initial_bind_after_transient_error_and_respects_expli
         assert ru.status_code == 200
         assert m_unbind.call_args.kwargs.get("site") == "cn"
 
-    bind_calls.clear()
     with (
         mock.patch("cosmicvllm.tunnel.CosmicTunnelManager.start", return_value={"connected": True, "tunnel_id": "t2", "api_url": "https://xn--api-o99fw79b.com/vllm-tunnel/t2/v1"}),
-        mock.patch("cosmicvllm.api.bind_cloud_compute_channel", side_effect=fake_bind),
+        mock.patch("cosmicvllm.tunnel.open_url_resilient") as network,
     ):
         r2 = client.post("/api/tunnel/start")
         assert r2.status_code == 200
-    assert bind_calls == []
+    assert not network.called
+    assert not app.state.owner_channel.status()["enabled"]
 
 
 def test_detect_preferred_site_and_endpoint(tmp_path):
@@ -450,8 +421,8 @@ def test_media_studio_modelscope_hf_mirror_and_git_clone_returncode(tmp_path):
         mgr._download_model_worker(dh_meta, edition="windows")
 
     assert len(clone_urls) >= 3
-    assert any("ghfast.top" in u for u in clone_urls)
-    assert any("gh-proxy.com" in u for u in clone_urls)
+    assert any("gh-proxy.org" in u for u in clone_urls)
+    assert any("hk.gh-proxy.com" in u for u in clone_urls)
     assert not (mgr._model_dir(dh_meta["id"]) / ".cosmic_ready").exists()
     assert mgr._download_states[dh_meta["id"]]["error"]
 

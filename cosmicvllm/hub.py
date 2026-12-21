@@ -9,6 +9,7 @@ import urllib.request
 from typing import Any
 
 from .downloads import open_url_resilient
+from .gguf import is_gguf_sidecar
 from .hardware import evaluate_model_fit
 
 USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) CosmicVLLM/4.0.3"
@@ -67,7 +68,7 @@ def resolve_official_avatar(repo_or_name: str, vendor: str = "", raw_avatar: str
             return OFFICIAL_ORG_AVATARS[key]
     return ""
 QUANT_RE = re.compile(
-    r"(UD-?(?:IQ|Q)[0-9]_[A-Z0-9_]+|IQ[0-9]_[A-Z0-9_]+|Q[0-9]_[A-Z0-9_]+|MXFP4(?:_MOE)?|NVFP4|FP8|BF16|FP16|F16)",
+    r"(UD-?(?:IQ|Q)[0-9]_[A-Z0-9_]+|IQ[0-9]_[A-Z0-9_]+|Q[0-9]_[A-Z0-9_]+|MXFP4(?:_MOE)?|NVFP4|FP4|FP8|BF16|FP16|F16)",
     re.IGNORECASE,
 )
 SHARD_PART_RE = re.compile(r"^(.+)-(\d{5})-of-(\d{5})\.gguf$", re.IGNORECASE)
@@ -260,15 +261,72 @@ def _build_upstream_query(
     return " ".join(parts)
 
 
+QWEN_35B_Q4_FILE = "Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf"
+QWEN_35B_Q4_BYTES = 22_360_456_160
+
+
+def _model_weights(repo_id: str, files: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    weights = [f for f in files if not is_gguf_sidecar(f["path"])]
+    if repo_id.casefold() != "ista-daslab/qwen4-35b-a3b-gsq-rco-gguf":
+        return weights
+
+    # ISTA ships one shared embedding table instead of N per-quant copies.
+    # Its model card explicitly supports saving this file as 00002-of-00002.
+    # Keep the real URL and digest. Only its local name and group key change.
+    table = next((f for f in files
+                  if f["path"] == "ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf"
+                  and f["size_bytes"] == 21_760_487_616
+                  and f["sha256"].lower() == "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e"), None)
+    if table:
+        paths = {f["path"] for f in weights}
+        for path in sorted(paths):
+            if re.fullmatch(r"Qwen4-35B-A3B-GSQ-RCO-[A-Z0-9_]+-00001-of-00002\.gguf", path):
+                alias = path.replace("-00001-of-", "-00002-of-")
+                if alias not in paths:
+                    weights.append({**table, "path": alias, "name": alias, "quant": parse_quant(alias)})
+    return weights
+
+
+def _gguf_group(file: dict[str, Any]) -> tuple[str, int | None]:
+    # Include the repository directory (or GitHub release tag) in the stem.
+    path = file.get("path") or file.get("name") or ""
+    part = SHARD_PART_RE.fullmatch(path)
+    return (part[1], int(part[3])) if part else (path, None)
+
+
 def pick_recommended_file(files: list[dict[str, Any]], hw: dict[str, Any], preferred_file: str = "") -> list[dict[str, Any]]:
     """Select the single best GGUF (or all shards of a sharded quant) to one-click download."""
+    pref = (preferred_file or "").strip().lower()
+    if is_gguf_sidecar(pref):
+        return []
+    files = [f for f in files if not is_gguf_sidecar(f.get("path") or f.get("name") or "")]
     if not files:
         return []
-    pref = (preferred_file or "").strip().lower()
     if pref:
-        exact = [f for f in files if (f.get("name") or "").lower() == pref or pref in (f.get("path") or "").lower()]
+        # A suffix match can select both a main weight and an unrelated smaller GGUF.
+        exact = [f for f in files if (f.get("path") or "").lower() == pref] or [
+            f for f in files if (f.get("name") or f.get("path") or "").rsplit("/", 1)[-1].lower() == pref
+        ]
+        if not exact and SHARD_PART_RE.fullmatch(pref):
+            return []
+        if not exact and pref.endswith(".gguf"):
+            # Some catalogs name the logical model even when a provider only serves shards.
+            exact = [
+                f for f in files
+                if (part := SHARD_PART_RE.fullmatch(f.get("path") or f.get("name") or ""))
+                and pref[:-5] in (part[1].lower(), part[1].rsplit("/", 1)[-1].lower())
+            ]
+        if not exact and not pref.endswith(".gguf"):
+            exact = [f for f in files if pref in (f.get("path") or f.get("name") or "").lower()]
         if exact:
-            return exact
+            keys = {_gguf_group(f) for f in exact}
+            if len(keys) != 1:
+                return []
+            if next(iter(keys))[1] is None:
+                if pref == QWEN_35B_Q4_FILE.lower() and exact[0].get("size_bytes") != QWEN_35B_Q4_BYTES:
+                    return []
+                return exact if len(exact) == 1 else []
+            files = [f for f in files if _gguf_group(f) in keys]
 
     vram_gib = float(hw.get("total_vram_gib") or 0.0)
     ram_gib = float((hw.get("ram") or {}).get("total_gib") or 0.0)
@@ -281,24 +339,20 @@ def pick_recommended_file(files: list[dict[str, Any]], hw: dict[str, Any], prefe
         if st_files:
             return sorted(st_files, key=lambda x: x.get("path") or x.get("name") or "")
     candidates = ggufs or files
-    if ggufs:
-        non_sidecar = [
-            f for f in ggufs
-            if not any(
-                tok in (f.get("name") or f.get("path") or "").lower()
-                for tok in ("mmproj", "imatrix", "mtp-", "-mtp.", "draft-")
-            )
-        ]
-        if non_sidecar:
-            candidates = non_sidecar
 
-    # Group multi-part shards together by prefix + directory so we never download orphan shard 1/N
-    groups: dict[str, list[dict[str, Any]]] = {}
+    groups: dict[tuple[str, int | None], list[dict[str, Any]]] = {}
     for f in candidates:
-        name = f.get("name") or f.get("path", "").split("/")[-1]
-        m = SHARD_PART_RE.match(name)
-        key = m.group(1) if m else (f.get("path") or name)
-        groups.setdefault(key, []).append(f)
+        groups.setdefault(_gguf_group(f), []).append(f)
+
+    for key, items in list(groups.items()):
+        _, count = key
+        if count is None:
+            continue
+        indices = {int(m[2]) for f in items if (m := SHARD_PART_RE.fullmatch(f.get("path") or f["name"]))}
+        if len(items) != count or indices != set(range(1, count + 1)):
+            del groups[key]
+    if not groups:
+        return []
 
     def _score_group(items: list[dict[str, Any]]) -> tuple[int, int]:
         total_sz = sum(int(x.get("size_bytes") or 0) for x in items)
@@ -428,8 +482,8 @@ def get_featured_models(hw: dict[str, Any]) -> list[dict[str, Any]]:
             "alt_modelscope_id": "unsloth/Qwen3.6-35B-A3B-GGUF",
             "category": "max_speed",
             "params": "35B · 3B Active MoE",
-            "recommended_file": "Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf",
-            "size_bytes": 22_853_663_008,
+            "recommended_file": QWEN_35B_Q4_FILE,
+            "size_bytes": QWEN_35B_Q4_BYTES,
             "is_moe": True,
             "benchmark_note": "轻量稀疏专家架构 · 兼顾高吞吐与低显存占用",
             "recommended_engine": "Cosmic 极速狂飙模式",
@@ -580,7 +634,9 @@ def search_modelscope(
             data = json.loads(resp.read().decode("utf-8", errors="replace"))
 
         model_block = (data.get("Data") or {}).get("Model") or {}
-        raw_models = model_block.get("Models") or []
+        if data.get("Success") is False or not isinstance(model_block.get("Models"), list):
+            raise ValueError("Invalid ModelScope search response")
+        raw_models = model_block["Models"]
         total = max(total, int(model_block.get("TotalCount") or len(raw_models)))
         if not raw_models:
             break
@@ -723,8 +779,6 @@ def list_modelscope_files(repo_id: str, hw: dict[str, Any]) -> dict[str, Any]:
             continue
         if not (low.endswith(".gguf") or low.endswith(".safetensors")):
             continue
-        if "mmproj" in low:
-            continue
         files.append({
             "path": path,
             "name": f.get("Name") or path.split("/")[-1],
@@ -735,6 +789,7 @@ def list_modelscope_files(repo_id: str, hw: dict[str, Any]) -> dict[str, Any]:
             "download_url": dl_url,
             "fit": evaluate_model_fit(size, is_moe, f"{repo_id}/{path}", hw),
         })
+    files = _model_weights(repo_id, files)
     files.sort(key=lambda x: (x["format"] != "gguf", x["size_bytes"]))
     return {"source": "modelscope", "repo_id": repo_id, "files": files, "companion_files": companion_files, "total_files": len(files)}
 
@@ -754,52 +809,13 @@ def search_github(query: str, page: int = 1, page_size: int = 18) -> dict[str, A
         url,
         headers={"User-Agent": USER_AGENT, "Accept": "application/vnd.github+json"},
     )
-    try:
-        with open_url_resilient(req, timeout=15) as resp:
-            data = json.loads(resp.read().decode("utf-8", errors="replace"))
-    except Exception as e:
-        # Graceful fallback when unauthenticated GitHub API hits 403 rate limit
-        curated = [
-            ("QwenLM/Qwen3", "QwenLM", "Qwen3", "qwen", "Qwen3 official open-weight series (Dense & MoE) with 256K+ context", 28500),
-            ("deepseek-ai/DeepSeek-R1", "deepseek-ai", "DeepSeek-R1", "deepseek", "DeepSeek-R1 open reasoning MoE model", 92000),
-            ("ggml-org/llama.cpp", "ggml-org", "llama.cpp", "llama", "LLM inference in C/C++ with CUDA & GGUF quantization", 85000),
-            ("vllm-project/vllm", "vllm-project", "vllm", "generic", "High-throughput PagedAttention LLM serving engine", 56000),
-            ("hiyouga/LLaMA-Factory", "hiyouga", "LLaMA-Factory", "llama", "Unified efficient fine-tuning of 100+ LLMs & VLMs", 52000),
-            ("unslothai/unsloth", "unslothai", "unsloth", "qwen", "Fast fine-tuning & dynamic GGUF quantization for Qwen, DeepSeek, Llama", 44000),
-        ]
-        ql = q.lower()
-        matched = [c for c in curated if ql in (c[0] + " " + c[4]).lower()] or curated
-        fallback_items = [
-            {
-                "repo_id": rid,
-                "owner": own,
-                "name": nm,
-                "vendor": vnd,
-                "avatar_url": resolve_official_avatar(rid, vnd),
-                "org_name": own,
-                "chinese_name": "",
-                "description": desc,
-                "downloads": 0,
-                "stars": st,
-                "license": "Apache-2.0",
-                "tags": ["GitHub", "OpenSource"],
-                "updated_at": "",
-                "source": "github",
-                "is_moe": guess_is_moe(rid + " " + desc),
-                "is_gguf": "gguf" in (rid + " " + desc).lower(),
-                "web_url": f"https://github.com/{rid}",
-            }
-            for rid, own, nm, vnd, desc, st in matched
-        ]
-        return {
-            "source": "github",
-            "query": q,
-            "page": page,
-            "total": len(fallback_items),
-            "items": fallback_items,
-            "notice": f"GitHub 匿名检索暂时触发频控（{e}），已展示精选开源仓库；推荐使用 ModelScope 或 HuggingFace 极速检索权重。",
-        }
-    raw = data.get("items") or []
+    # Never replace failed searches with unrelated repositories, synthetic
+    # star counts or a made-up license. /hub/featured is a separate choice.
+    with open_url_resilient(req, timeout=15) as resp:
+        data = json.loads(resp.read().decode("utf-8", errors="replace"))
+    if not isinstance(data, dict) or not isinstance(data.get("items"), list):
+        raise ValueError("Invalid GitHub search response")
+    raw = data["items"]
     items: list[dict[str, Any]] = []
     for r in raw:
         repo_id = r.get("full_name") or ""
@@ -846,6 +862,8 @@ def list_github_files(repo_id: str, hw: dict[str, Any]) -> dict[str, Any]:
             name = asset.get("name") or ""
             low = name.lower()
             if not (low.endswith(".gguf") or low.endswith(".safetensors") or low.endswith(".bin") or low.endswith(".zip") or low.endswith(".tar.gz")):
+                continue
+            if is_gguf_sidecar(name):
                 continue
             size = int(asset.get("size") or 0)
             files.append({
@@ -970,6 +988,8 @@ def search_huggingface(
         else:
             raise
 
+    if not isinstance(raw_models, list):
+        raise ValueError("Invalid Hugging Face search response")
     all_matched: list[dict[str, Any]] = []
     for m in raw_models:
         repo_id = m.get("id") or m.get("modelId") or ""
@@ -1085,8 +1105,6 @@ def list_huggingface_files(repo_id: str, hw: dict[str, Any], mirror: str = "http
             continue
         if not (low.endswith(".gguf") or low.endswith(".safetensors")):
             continue
-        if "mmproj" in low:
-            continue
         files.append({
             "path": path,
             "name": path.split("/")[-1],
@@ -1097,5 +1115,6 @@ def list_huggingface_files(repo_id: str, hw: dict[str, Any], mirror: str = "http
             "download_url": dl_url,
             "fit": evaluate_model_fit(size, is_moe, f"{repo_id}/{path}", hw),
         })
+    files = _model_weights(repo_id, files)
     files.sort(key=lambda x: (x["format"] != "gguf", x["size_bytes"]))
     return {"source": "huggingface", "repo_id": repo_id, "files": files, "companion_files": companion_files, "total_files": len(files)}

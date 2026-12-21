@@ -8,7 +8,6 @@ import os
 import platform
 import re
 import secrets
-import shutil
 import socket
 import ssl
 import struct
@@ -24,7 +23,15 @@ from typing import Any, Callable
 import httpx
 
 from .config import BUILTIN_RELAY_ORIGINS, resolve_relay_origins, resolve_tunnel_ws_candidates
-from .downloads import open_url_resilient
+from . import account_transport
+from .downloads import open_url_resilient as _open_relay_url
+
+
+def open_url_resilient(req: urllib.request.Request, timeout: float = 25):
+    if urllib.parse.urlsplit(req.full_url).path.startswith("/vllm-cloud/"):
+        return _open_relay_url(req, timeout=timeout)
+    return account_transport.open_account(req, timeout=timeout)
+
 
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
@@ -400,7 +407,11 @@ class CosmicTunnelManager:
         method = str(msg.get("method") or "GET").upper()
         path = str(msg.get("path") or "/")
         prefix = str(msg.get("prefix") or "")
-        headers = dict(msg.get("headers") or {})
+        # Never let forwarded metadata impersonate the local Electron renderer.
+        private = {"host", "x-cosmic-tunnel-prefix", "x-cosmic-request-source", "sec-cosmic-desktop",
+                   "connection", "transfer-encoding", "content-length", "forwarded", "x-forwarded-host"}
+        headers = {str(k).lower(): v for k, v in (msg.get("headers") or {}).items()
+                   if str(k).lower() not in private}
         if prefix:
             headers["x-cosmic-tunnel-prefix"] = prefix
         headers["x-cosmic-request-source"] = "tunnel"
@@ -480,117 +491,15 @@ def import_to_local_cosmic_bot(
     tunnel_url: str = "",
     account: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    cb_dir = find_cosmic_bots_dir()
-    existed = cb_dir.is_dir()
-    providers_dir = cb_dir / "providers"
-    engine_models_dir = providers_dir / "engine-models"
-    providers_dir.mkdir(parents=True, exist_ok=True)
-    engine_models_dir.mkdir(parents=True, exist_ok=True)
-
-    clean_models = [m for m in models if m]
-    if active_model and active_model not in clean_models:
-        clean_models.insert(0, active_model)
-    if not clean_models:
-        clean_models = ["cosmicvllm-local"]
-
+    from .bot_import import write_bot_config
     acc = account or {}
     site = str(acc.get("site") or detect_preferred_site())
-    site_origin = COSMIC_API_SITES.get(site, COSMIC_API_SITES["cn"])["origin"]
-    site_cn = "牛来 API" if site == "cn" else "CosmicAPI"
-
-    provider_file = providers_dir / "cosmicvllm.json"
-    if provider_file.is_file():
-        bak = providers_dir / f"cosmicvllm.json.bak.{int(time.time())}"
-        shutil.copy2(provider_file, bak)
-
-    host_label = platform.node() or "CosmicVLLM"
-    provider_payload = {
-        "id": "cosmicvllm",
-        "name": host_label,
-        "driver": "openai-compat",
-        "baseUrl": base_url,
-        "remoteBaseUrl": tunnel_url or base_url,
-        "apiKey": api_key or "cosmic-local",
-        "defaultModel": active_model or clean_models[0],
-        "models": clean_models,
-        "site": site,
-        "siteOrigin": site_origin,
-        "accountId": str(acc.get("account_id") or ""),
-        "username": str(acc.get("username") or ""),
-        "importedBy": "CosmicVLLM/4.0.3",
-        "updatedAt": int(time.time() * 1000),
-    }
-    provider_file.write_text(json.dumps(provider_payload, indent=2, ensure_ascii=False), encoding="utf-8")
-
-    models_file = engine_models_dir / "cosmicvllm.json"
-    models_payload = {
-        "default": active_model or clean_models[0],
-        "options": [{"id": m, "label": m} for m in clean_models],
-        "site": site,
-        "accountId": str(acc.get("account_id") or ""),
-        "checkedAt": int(time.time() * 1000),
-        "source": "cosmicvllm-local",
-    }
-    models_file.write_text(json.dumps(models_payload, indent=2, ensure_ascii=False), encoding="utf-8")
-
-    # Also register as a native OpenAI-compatible instance in Cosmic Bots config.json
-    # so Cosmic Bots immediately recognizes this CosmicVLLM endpoint in its provider/model picker.
-    cb_config_file = cb_dir / "config.json"
-    instance_id = "openai-compat-cosmicvllm-local"
-    config_synced = False
-    try:
-        cb_cfg: dict[str, Any] = {}
-        if cb_config_file.is_file():
-            raw_txt = cb_config_file.read_text(encoding="utf-8")
-            parsed_cfg = json.loads(raw_txt)
-            if isinstance(parsed_cfg, dict):
-                cb_cfg = parsed_cfg
-            shutil.copy2(cb_config_file, cb_dir / f"config.json.bak.cvllm.{int(time.time())}")
-        instances = cb_cfg.get("instances")
-        if not isinstance(instances, dict):
-            instances = {}
-        clean_url = base_url.strip().rstrip("/")
-        instances[instance_id] = {
-            "driver": "openai-compat",
-            "displayName": host_label,
-            "access": "api",
-            "config": {
-                "key": (api_key or "cosmic-local").strip(),
-                "url": clean_url,
-                "managedModels": clean_models[:64],
-            },
-        }
-        cb_cfg["instances"] = instances
-        tmp_cfg = cb_dir / f".config.json.cvllm.{os.getpid()}.tmp"
-        tmp_cfg.write_text(json.dumps(cb_cfg, indent=2, ensure_ascii=False), encoding="utf-8")
-        if os.name != "nt":
-            try:
-                os.chmod(tmp_cfg, 0o600)
-            except Exception:
-                pass
-        os.replace(tmp_cfg, cb_config_file)
-        config_synced = True
-    except Exception:
-        config_synced = False
-
-    return {
-        "ok": True,
-        "cosmic_bots_detected": existed,
-        "config_synced": config_synced,
-        "instance_id": instance_id,
-        "provider_file": str(provider_file),
-        "models_file": str(models_file),
-        "base_url": base_url,
-        "remote_url": tunnel_url or base_url,
-        "site": site,
-        "model_count": len(clean_models),
-        "default_model": active_model or clean_models[0],
-        "message": (
-            f"已一键导入本机奇点智能体（{site_cn}，写入 {len(clean_models)} 个模型与密钥，已同步至奇点智能体实例配置），打开或刷新奇点智能体即可直接选用！"
-            if existed
-            else f"已预写入奇点智能体配置目录（{site_cn} · {cb_config_file}）；安装并打开奇点智能体后将自动识别本机奇点工厂算力！"
-        ),
-    }
+    return write_bot_config(
+        find_cosmic_bots_dir(), base_url=base_url.strip().rstrip("/"), api_key=api_key,
+        models=models, active_model=active_model, tunnel_url=tunnel_url, account=acc, site=site,
+        origin=COSMIC_API_SITES.get(site, COSMIC_API_SITES["cn"])["origin"],
+        host=platform.node() or "Cosmic Factory",
+    )
 
 
 # ---------------- CosmicAPI Account OAuth & Cloud Compute Channel Binding ----------------
@@ -709,21 +618,43 @@ def _verified_login_url(site: str, data: dict[str, Any], redirect_uri: str) -> s
     nested = "/desktop-auth/complete?state=" + state
     if target not in {nested, "/api" + nested}:
         raise invalid
+    if "agi_url" in data:
+        agi = f"https://cosmicagi.cn/connect/desktop?site={site}#{state}"
+        if data["agi_url"] != agi:
+            raise invalid
+        return agi
     return origin + "/sign-in?" + urllib.parse.urlencode({"mode": "login", "redirect": nested})
+
+
+class DesktopLoginError(RuntimeError):
+    """Only fixed, app-owned error codes and messages can reach the renderer."""
+    def __init__(self, reason: str):
+        status, message = {
+            "site_region": (451, "当前网络暂时无法访问所选站点，请确认站点设置。"),
+            "timeout": (504, "连接授权服务超时，请检查网络后重试。"),
+            "network": (502, "无法连接授权服务，请检查网络后重试。"),
+            "denied": (502, "授权未通过，请重新登录。"),
+        }[reason]
+        self.reason, self.status = reason, status
+        super().__init__(message)
 
 
 def _auth_post(origin: str, action: str, payload: dict[str, Any]) -> tuple[dict[str, Any], str]:
     """Do not follow redirects or replay one-use authorization codes on transport failures."""
     try:
-        response = httpx.post(
+        response = account_transport.post_login(
             f"{origin}/api/desktop-auth/{action}", json=payload,
             headers={"Accept": "application/json", "User-Agent": "CosmicVLLM/4"},
-            timeout=15.0, follow_redirects=False,
+            timeout=30.0 if action == "start" else 18.0, follow_redirects=False,
         )
+    except httpx.TimeoutException as exc:
+        raise DesktopLoginError("timeout") from exc
     except httpx.HTTPError as exc:
-        raise RuntimeError("无法连接登录服务，请检查网络后重试。") from exc
+        raise DesktopLoginError("network") from exc
+    if response.status_code == 451:
+        raise DesktopLoginError("site_region")
     if response.status_code in (401, 403):
-        raise RuntimeError("授权未通过，请重新登录。")
+        raise DesktopLoginError("denied")
     if response.status_code != 200 or "application/json" not in response.headers.get("content-type", "").lower():
         raise RuntimeError("登录服务暂时不可用，请稍后重试。")
     try:
@@ -1026,13 +957,40 @@ def _auth_headers_for_account(account: dict[str, Any]) -> dict[str, str]:
     return headers
 
 
+def revoke_cosmic_session(account: dict[str, Any]) -> bool:
+    """Retire just this desktop session. Never use an API key or log out the browser."""
+    issuer = COSMIC_API_SITES.get(account.get("site"), {}).get("origin")
+    if not issuer or account.get("origin") != issuer or not account.get("access_token") or not account.get("session_id"):
+        return False
+    if account.get("auth_method") == "api_key":
+        return False
+    headers = _auth_headers_for_account(account)
+    headers.update({"Content-Type": "application/json", "Origin": issuer})
+    try:
+        req = urllib.request.Request(f"{issuer}/api/user/auth/logout", data=b"{}", method="POST", headers=headers)
+        with open_url_resilient(req, timeout=3.5) as resp:
+            reply = json.loads(resp.read(65536))
+        revoked = (reply.get("data") or {}).get("revoked_sid")
+        sid = account.get("session_id")
+        return bool(reply.get("success") is True and revoked and str(sid) == str(revoked))
+    except (ValueError, AttributeError, TypeError, OSError, httpx.HTTPError):
+        return False
+
+
 def refresh_cosmic_session(account: dict[str, Any]) -> bool:
     """Refresh an expired 15-minute CosmicAPI access_token using the stored 30-day refresh cookie."""
     cookie = str(account.get("session_cookie") or "").strip()
-    if not cookie:
+    if not cookie or account.get("site") not in COSMIC_API_SITES or account.get("auth_method") == "api_key":
         return False
-    site = "cn" if account.get("site") == "cn" else "global"
+    # Snapshot before the network round trip. Replaced or signed-out accounts
+    # must not receive credentials from a request they did not initiate.
+    original = {k: account.get(k) for k in (
+        "site", "origin", "user_id", "account_id", "session_id", "session_cookie", "access_token",
+    )}
+    site = account["site"]
     origin = COSMIC_API_SITES[site]["origin"]
+    if account.get("origin") and account["origin"] != origin:
+        return False
     hdrs = {
         "User-Agent": "CosmicVLLM/3.1.0",
         "Accept": "application/json",
@@ -1055,6 +1013,13 @@ def refresh_cosmic_session(account: dict[str, Any]) -> bool:
         new_tok = str(d.get("access_token") or d.get("token") or "").strip()
         if not new_tok:
             return False
+        who = d.get("user") if isinstance(d.get("user"), dict) else {}
+        owners = {str(v) for v in (account.get("user_id"), account.get("account_id")) if v and str(v).isdigit()}
+        incoming = {str(v) for v in (d.get("user_id"), who.get("id")) if v is not None}
+        if len(owners) > 1 or len(incoming) > 1 or (incoming and owners and incoming != owners):
+            return False
+        if any(account.get(k) != v for k, v in original.items()):
+            return False
         account["access_token"] = new_tok
         if new_cookie:
             account["session_cookie"] = new_cookie
@@ -1076,7 +1041,12 @@ def _open_with_auto_refresh(
     timeout: int = 10,
 ) -> dict[str, Any]:
     """Execute an authenticated CosmicAPI JSON request, transparently refreshing expired JWT tokens once."""
+    issuer = COSMIC_API_SITES.get(account.get("site"), {}).get("origin")
+    if not issuer or not url.startswith(issuer + "/api/") or (account.get("origin") and account["origin"] != issuer):
+        raise ValueError("请使用当前账号所属的站点。")
     for attempt in range(2):
+        if COSMIC_API_SITES.get(account.get("site"), {}).get("origin") != issuer:
+            raise ValueError("请使用当前账号所属的站点。")
         hdrs = _auth_headers_for_account(account)
         if extra_headers:
             hdrs.update(extra_headers)
@@ -1353,63 +1323,6 @@ def upload_cosmic_avatar(account: dict[str, Any], img_bytes: bytes, content_type
         return {"cloud_synced": False, "avatar_url": "", "message": f"已保存本地头像（云端同步稍后重试：{str(e)[:60]}）"}
 
 
-def bind_cloud_compute_channel(
-    relay_origin: str,
-    account: dict[str, Any],
-    device_id: str,
-    machine_name: str,
-    dashboard_url: str,
-    base_url: str,
-    api_key: str,
-    models: list[str],
-    active_model: str,
-    tunnel_id: str,
-    gpu_summary: str,
-    tunnel_secret: str = "",
-    os_info: str = "",
-    vram_gb: float = 0.0,
-) -> dict[str, Any]:
-    site = "cn" if account.get("site") == "cn" else "global"
-    body = json.dumps({
-        "account_id": account.get("account_id") or account.get("username"),
-        "username": account.get("username") or account.get("display_name"),
-        "site": site,
-        "device_id": device_id,
-        "machine_name": machine_name,
-        "channel_name": machine_name,
-        "dashboard_url": dashboard_url,
-        "base_url": base_url,
-        "api_key": api_key,
-        "models": models,
-        "active_model": active_model,
-        "tunnel_id": tunnel_id,
-        "tunnel_secret": tunnel_secret,
-        "gpu_summary": gpu_summary,
-        "os_info": os_info,
-        "vram_gb": round(float(vram_gb or 0.0), 1),
-    }).encode("utf-8")
-    headers = {"Content-Type": "application/json", "User-Agent": "CosmicVLLM/3.1.0"}
-    if tunnel_secret:
-        headers["X-Cosmic-Tunnel-Secret"] = tunnel_secret
-    origins = resolve_relay_origins(site, relay_origin)
-    last_err: Exception | None = None
-    for origin in origins:
-        req = urllib.request.Request(
-            f"{origin.rstrip('/')}/vllm-cloud/bind",
-            data=body,
-            method="POST",
-            headers=headers,
-        )
-        try:
-            with open_url_resilient(req, timeout=12) as resp:
-                return json.loads(resp.read().decode("utf-8", errors="replace"))
-        except Exception as e:
-            last_err = e
-            continue
-    assert last_err is not None
-    raise last_err
-
-
 def unbind_cloud_compute_channel(
     relay_origin: str,
     account_id: str,
@@ -1441,27 +1354,6 @@ def unbind_cloud_compute_channel(
         try:
             with open_url_resilient(req, timeout=12) as resp:
                 return json.loads(resp.read().decode("utf-8", errors="replace"))
-        except Exception as e:
-            last_err = e
-            continue
-    assert last_err is not None
-    raise last_err
-
-
-def fetch_cloud_compute_channels(relay_origin: str, account_id: str, site: str | None = None) -> list[dict[str, Any]]:
-    params: dict[str, str] = {"account_id": account_id}
-    s_key = (site or "").strip().lower()
-    if s_key in ("cn", "global"):
-        params["site"] = s_key
-    origins = resolve_relay_origins(s_key or None, relay_origin)
-    last_err: Exception | None = None
-    for origin in origins:
-        url = f"{origin.rstrip('/')}/vllm-cloud/channels?{urllib.parse.urlencode(params)}"
-        req = urllib.request.Request(url, headers={"User-Agent": "CosmicVLLM/3.1.0"})
-        try:
-            with open_url_resilient(req, timeout=10) as resp:
-                data = json.loads(resp.read().decode("utf-8", errors="replace"))
-            return list(data.get("channels") or [])
         except Exception as e:
             last_err = e
             continue

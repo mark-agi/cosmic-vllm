@@ -23,6 +23,7 @@ STATE = "a" * 43
 CODE = "b" * 43
 CALLBACK = "http://127.0.0.1:19841/callback"
 TARGET = "/desktop-auth/complete?state=" + STATE
+NAVIGATION = {"Sec-Fetch-Site":"cross-site", "Sec-Fetch-Mode":"navigate", "Sec-Fetch-Dest":"document"}
 CN = "https://xn--api-o99fw79b.com"
 GL = "https://cosmicapi.online"
 
@@ -67,16 +68,21 @@ def test_reject_invalid_handoff(value):
 
 
 @pytest.mark.parametrize("site", ["cn", "global"])
-def test_socket_port_is_used_for_login_and_exchange(tmp_path, site):
+@pytest.mark.parametrize("same_tab", [False, True])
+@pytest.mark.parametrize("direct", [False, True])
+def test_socket_port_is_used_for_login_and_exchange(tmp_path, site, same_tab, direct):
     origin = COSMIC_API_SITES[site]["origin"]
     setup = {}
+    payload = data(origin)
+    if direct:
+        payload["agi_url"] = f"https://cosmicagi.cn/connect/desktop?site={site}#{STATE}"
     def post(url, **options):
         assert options["follow_redirects"] is False
         body = options["json"]
         assert body["redirect_uri"] == CALLBACK
         if url == origin + "/api/desktop-auth/start":
             setup.update(body)
-            return httpx.Response(200, request=httpx.Request("POST", CN), json={"success": True, "data": data(origin)})
+            return httpx.Response(200, request=httpx.Request("POST", origin), json={"success": True, "data": payload})
         assert url == origin + "/api/desktop-auth/exchange"
         assert body["code"] == CODE and body["state"] == STATE
         digest = hashlib.sha256(body["code_verifier"].encode()).digest()
@@ -87,16 +93,32 @@ def test_socket_port_is_used_for_login_and_exchange(tmp_path, site):
     # The stored port stays at its default while the real server uses another port.
     api = create_app(data_dir=tmp_path)
     client = TestClient(api, base_url="http://127.0.0.1:19841", client=("127.0.0.1", 12300))
-    with patch("cosmicvllm.tunnel.httpx.post", side_effect=post), patch("cosmicvllm.tunnel.CosmicTunnelManager.start") as expose:
-        start = client.post("/api/account/oauth/start", json={"site": site}, headers={"Host": "localhost:1234"})
+    with patch("cosmicvllm.tunnel.account_transport.post_login", side_effect=post), patch("cosmicvllm.tunnel.CosmicTunnelManager.start") as expose:
+        start = client.post("/api/account/oauth/start", json={"site": site, "return_to_app": same_tab}, headers={"Host": "localhost:1234"})
         assert start.status_code == 200, start.json().get("detail")
         poll = lambda state: client.post("/api/account/oauth/status", json={"state": state}).json()["status"]
+        expected = payload.get("agi_url", payload["auth_url"])
+        assert start.json()["auth_url"] == expected
+        launch = lambda u, st=STATE: client.post("/api/account/oauth/status", json={"state": st, "launch_url": u}).json()
+        assert launch(expected) == {"status":"pending","launch_allowed":not same_tab}
+        assert launch(expected + "z") == {"status":"pending","launch_allowed":False}
+        assert launch(expected, "w" * 43) == {"status":"expired"}
+        if direct:
+            assert not launch(payload["auth_url"])["launch_allowed"]
         assert poll(STATE) == "pending"
         assert poll("unrelated") == "expired"
         assert client.get("/callback", params={"state": "unrelated", "code": CODE}).status_code == 400
-        callback = client.get("/callback", params={"state": STATE, "code": CODE})
-        assert callback.status_code == 200 and callback.headers["Cache-Control"] == "no-store"
+        callback = client.get("/callback", params={"state": STATE, "code": CODE},
+                              headers={"Accept-Language": "en-US,en;q=0.8", **NAVIGATION}, follow_redirects=False)
+        assert callback.headers["Cache-Control"] == "no-store"
+        assert callback.headers["Referrer-Policy"] == "no-referrer"
+        assert CODE not in callback.text and STATE not in callback.text
+        if same_tab:
+            assert callback.status_code == 303 and callback.headers["Location"] == "/"
+        else:
+            assert callback.status_code == 200 and "Signed in to Cosmic Factory" in callback.text
         assert poll(STATE) == "complete"
+        assert launch(expected) == {"status":"complete","launch_allowed":False}
         assert client.get("/callback", params={"state": STATE, "code": CODE}).status_code == 400
         account = client.get("/api/account/status?brief=true").json()["account"]
         assert account["site"] == site and account["account_id"] == "24"
@@ -114,7 +136,7 @@ def test_socket_port_is_used_for_login_and_exchange(tmp_path, site):
 ])
 def test_failed_exchange_cannot_open_workspace_or_replay(tmp_path, response):
     c = TestClient(create_app(data_dir=tmp_path), base_url="http://127.0.0.1:19841", client=("127.0.0.1", 12300))
-    with patch("cosmicvllm.tunnel.httpx.post", side_effect=[
+    with patch("cosmicvllm.tunnel.account_transport.post_login", side_effect=[
         httpx.Response(200, request=httpx.Request("POST", CN), json={"success": True, "data": data(CN)}), response,
     ]) as send:
         assert c.post("/api/account/oauth/start", json={"site": "cn"}).status_code == 200
@@ -141,3 +163,108 @@ def test_expiry_and_credential_free_entry(tmp_path):
         local = TestClient(app, client=("127.0.0.1", 8888))
         assert local.post("/api/account/" + ending, json={}).status_code == 400
     assert not json.loads((tmp_path / "config.json").read_text())["cosmic_account"]
+
+
+def local_login(tmp_path):
+    return TestClient(create_app(data_dir=tmp_path), base_url="http://127.0.0.1:19841", client=("127.0.0.1", 12300))
+
+
+def start_ok(origin=CN):
+    return httpx.Response(200, request=httpx.Request("POST", origin), json={"success": True, "data": data(origin)})
+
+
+@pytest.mark.parametrize("failure,expected,message", [
+    (httpx.Response(451, text="<html>fake PRIVATE</html>"), 451, "站点"),
+    (httpx.Response(403, text="PRIVATE"), 502, "授权未通过"),
+    (httpx.Response(500, text="PRIVATE"), 502, "有效"),
+    (httpx.ReadTimeout("PRIVATE"), 504, "超时"),
+    (httpx.ConnectError("PRIVATE"), 502, "网络"),
+])
+def test_retry_revokes_old_attempt_even_if_new_open_fails(tmp_path, failure, expected, message):
+    c = local_login(tmp_path)
+    with patch("cosmicvllm.tunnel.account_transport.post_login", side_effect=[start_ok(), failure]) as send:
+        assert c.post("/api/account/oauth/start", json={"site":"cn"}).status_code == 200
+        r = c.post("/api/account/oauth/start", json={"site":"global"})
+        assert r.status_code == expected and message in r.json()["detail"] and "PRIVATE" not in r.text
+        assert c.get("/callback", params={"state": STATE, "code": CODE}).status_code == 400
+        assert c.post("/api/account/oauth/status", json={"state":STATE}).json() == {"status":"expired"}
+        assert send.call_count == 2
+
+
+@pytest.mark.parametrize("error,reason", [
+    (httpx.Response(451, text="private"), "site_region"), (httpx.Response(403), "denied"),
+    (httpx.ConnectError("private"), "network"), (httpx.ReadTimeout("private"), "timeout"),
+])
+def test_exchange_preserves_error_class_without_replay(tmp_path, error, reason):
+    c = local_login(tmp_path)
+    with patch("cosmicvllm.tunnel.account_transport.post_login", side_effect=[start_ok(), error]) as send:
+        assert c.post("/api/account/oauth/start", json={"site":"cn"}).status_code == 200
+        for _ in range(2):
+            assert c.get("/callback", params={"state": STATE, "code": CODE}).status_code == 400
+        assert send.call_count == 2
+        assert c.post("/api/account/oauth/status", json={"state":STATE}).json() == {"status":"failed", "reason":reason}
+
+
+def test_cancel_is_local_and_exact(tmp_path):
+    c = local_login(tmp_path)
+    with patch("cosmicvllm.tunnel.account_transport.post_login", return_value=start_ok()) as send:
+        assert c.post("/api/account/oauth/start", json={"site":"cn"}).status_code == 200
+        lan = TestClient(c.app, client=("192.0.2.10",8888))
+        assert lan.post("/api/account/oauth/cancel",json={"state":STATE}).status_code == 403
+        assert c.post("/api/account/oauth/cancel",json={"state":CODE}).status_code == 200
+        assert c.post("/api/account/oauth/status",json={"state":STATE}).json() == {"status":"pending"}
+        for _ in range(2):
+            assert c.post("/api/account/oauth/cancel",json={"state":STATE}).status_code == 200
+        assert c.post("/api/account/oauth/status",json={"state":STATE}).json() == {"status":"expired"}
+        assert c.get("/callback",params={"state":STATE, "code":CODE}).status_code == 400
+        assert send.call_count == 1
+
+
+@pytest.mark.parametrize("lang,title", [("zh-CN", "返回奇点工厂"), ("en-GB", "Back to Cosmic Factory")])
+def test_in_tab_failure_returns_to_fixed_local_page(tmp_path, lang, title):
+    c = TestClient(create_app(data_dir=tmp_path), base_url="http://127.0.0.1:19841", client=("127.0.0.1", 5555))
+    with patch("cosmicvllm.api.start_cosmicapi_oauth", return_value={"state": STATE, "expires_at": time.time()+60}):
+        assert c.post("/api/account/oauth/start", json={"site":"cn", "return_to_app":True}).status_code == 200
+    with patch("cosmicvllm.api.exchange_cosmicapi_oauth", side_effect=ValueError("private_failure")):
+        res = c.get("/callback", params={"code":CODE,"state":STATE}, headers={"Accept-Language":lang})
+    assert res.status_code == 400 and title in res.text and 'href="/"' in res.text
+    assert "private_failure" not in res.text and CODE not in res.text and STATE not in res.text
+    assert not c.get("/api/account/status?brief=true").json()["logged_in"]
+
+
+@pytest.mark.parametrize("overrides", [
+    {"Sec-Fetch-Mode":"cors"}, {"Sec-Fetch-Dest":"iframe"}, {"Sec-Fetch-Dest":"image"},
+    {"Origin":"https://third-party.invalid"}, {"Origin":"null"}, {"Forwarded":"for=192.0.2.22"},
+    {"Sec-Fetch-Dest":""}, {"Sec-Fetch-Mode":""},
+])
+def test_external_callback_requires_local_top_level_navigation(tmp_path, overrides):
+    c = TestClient(create_app(data_dir=tmp_path), base_url="http://127.0.0.1:19841", client=("127.0.0.1", 5555))
+    r = c.get("/callback", params={"code":CODE,"state":STATE}, headers={**NAVIGATION, **overrides})
+    assert r.status_code == 403
+
+
+def test_browser_callback_is_local_single_use_and_scoped(tmp_path):
+    app = create_app(data_dir=tmp_path)
+    c = TestClient(app, base_url="http://127.0.0.1:19841", client=("127.0.0.1", 5555))
+    lan = TestClient(app, base_url="http://127.0.0.1:19841", client=("192.0.2.2", 5556))
+    path = "/callback?state=" + STATE + "&code=" + CODE
+    assert lan.get(path, headers=NAVIGATION).status_code == 403
+    assert c.post(path, headers=NAVIGATION).status_code == 403
+    assert c.get("/api/account/status", headers=NAVIGATION).status_code == 403
+    assert c.get("/api/account/gate-info", headers=NAVIGATION).status_code == 403
+    assert c.get(path, headers=NAVIGATION).status_code == 400  # correct transport but absent session
+    assert c.get(path, headers=[*NAVIGATION.items(),("Sec-Fetch-Dest","document")]).status_code == 403
+    assert c.get("/", headers=NAVIGATION).status_code != 403
+
+@pytest.mark.parametrize("site,origin", [("cn", CN), ("global", GL)])
+def test_direct_login_is_exact_even_if_legacy_link_is_valid(site, origin):
+    agi = f"https://cosmicagi.cn/connect/desktop?site={site}#{STATE}"
+    raw = data(origin)
+    assert _verified_login_url(site, dict(raw, agi_url=agi), CALLBACK) == agi
+    other = "cn" if site == "global" else "global"
+    for bad in (None, False, "", agi + " ", agi + "#", agi.replace("https:", "http:"),
+                agi.replace(".cn/", ".cn:443/"), agi.replace(".cn/", ".cn.example/"),
+                agi.replace(STATE, "w" * 43), agi.replace("=" + site, "=" + other),
+                agi.replace("#", "&site=" + site + "#"), agi.replace("/connect", "/x/../connect")):
+        with pytest.raises(ValueError):
+            _verified_login_url(site, dict(raw, agi_url=bad), CALLBACK)

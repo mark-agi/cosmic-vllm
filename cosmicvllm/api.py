@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 import base64
 import collections
 import hashlib
@@ -21,19 +22,24 @@ import zipfile
 import zlib
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import httpx
-from fastapi import FastAPI, HTTPException, Request, Response
+from .stream_usage import CompletionStats
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
-from . import __version__
+from . import __version__, remote_access as access
+from .hardware_diagnostics import HardwareDiagnostics
+from .dashboard import summary as dashboard_summary
+from .upstream import close_stream
 from .calculator import estimate_hardware_performance
-from .config import ConfigStore
-from .downloads import DownloadManager, open_url_resilient
+from .config import ConfigStore, resolve_relay_origins
+from .bot_import import ImportConflict, verified_remote
+from .downloads import AuxiliaryWeightError, DownloadManager, open_url_resilient
 from .engines.adapters import (
     GPU_REQUIRED_ERROR,
     detect_all_engines,
@@ -89,17 +95,17 @@ from .system_ops import (
 _DEFAULT_SCAN_LIBRARY = scan_library
 from .tunnel import (
     COSMIC_API_SITES,
+    DesktopLoginError,
     CosmicTunnelManager,
-    bind_cloud_compute_channel,
     detect_preferred_site,
     exchange_cosmicapi_oauth,
-    fetch_cloud_compute_channels,
     fetch_cosmic_profile,
     import_to_local_cosmic_bot,
     cancel_cosmicapi_oauth,
     start_cosmicapi_oauth,
     sync_local_vllm_usage_to_cloud,
     unbind_cloud_compute_channel,
+    revoke_cosmic_session,
     update_cosmic_display_name,
     upload_cosmic_avatar,
 )
@@ -119,6 +125,17 @@ class LoadRequest(BaseModel):
     allow_cpu_fallback: bool = False
 
 
+class DiagnosticRequest(BaseModel, extra="forbid"):
+    scope: Literal["all", "cpu", "memory", "disk", "board"] = "all"
+    volume: Literal["data", "models"] = "data"
+
+
+class GpuDiagnosticRequest(BaseModel, extra="forbid"):
+    scope: Literal["gpu_burn", "dcgm"]
+    gpu_uuid: str = Field(pattern=r"^GPU-[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$")
+    confirmation: Literal["run-single-gpu-load"]
+
+
 class MultiGpuTestRequest(BaseModel):
     gpu_ids: str | None = None
     engine: str = "standard"
@@ -134,11 +151,12 @@ class LibraryAddPathRequest(BaseModel):
 
 
 class ClearVramRequest(BaseModel):
+    slot_id: str | None = None
     pids: list[int] | None = None
 
 
 class UninstallRuntimeRequest(BaseModel):
-    target: str = "all"
+    target: str
     kill_processes: bool = True
 
 
@@ -150,6 +168,12 @@ class EnvActionRequest(BaseModel):
     driver_plan: str = ""
     sudo_password: str = ""
     edition: str | None = None
+
+
+class QuickLaunchRequest(BaseModel):
+    choice_id: str
+    model_id: str | None = None
+    confirm_cpu: bool = False
 
 
 class EjectRequest(BaseModel):
@@ -228,6 +252,7 @@ class AvatarUploadRequest(BaseModel):
 
 class AccountSwitchSiteRequest(BaseModel):
     site: str = "cn"
+    return_to_app: bool = False
 
 
 class AddonInstallRequest(BaseModel):
@@ -335,19 +360,31 @@ class CosmicBotImportRequest(BaseModel):
 
 class AccountOAuthStartRequest(BaseModel):
     site: str = "global"
+    return_to_app: bool = False
 
 
 class AccountOAuthStatusRequest(BaseModel):
     state: str
+    launch_url: str | None = None
 
 
 class RemoteUnlockRequest(BaseModel):
     method: str = "pin"
     pin: str = ""
+    password: str = ""
+
+
+class DashboardPasswordRequest(BaseModel):
+    password: str
 
 
 class DashboardPinUpdateRequest(BaseModel):
     pin: str = ""
+
+
+class CompanionChannelRequest(BaseModel):
+    enabled: bool
+    label: str = ""
 
 
 class CloudBindRequest(BaseModel):
@@ -396,6 +433,39 @@ def _check_update_url(url: str) -> None:
             or p.query or p.fragment or not re.fullmatch(r"/[a-zA-Z0-9._/-]+", p.path)
             or any(part in (".", "..", "") for part in p.path.split("/")[1:])):
         raise ValueError("更新地址不属于官方 HTTPS 下载目录")
+
+
+def _manual_update(manifest: dict[str, Any], edition: str) -> dict[str, Any] | None:
+    """Manual previews are browser links only. They never enter _offers."""
+    previews = manifest.get("manualDownloads")
+    key = {"windows": "win32-x64", "macos": "darwin-arm64"}.get(edition)
+    entry = previews.get(key) if key and isinstance(previews, dict) else None
+    if not isinstance(entry, dict) or entry.get("manualOnly") is not True or entry.get("automaticInstall") is not False:
+        return None
+    version = str(entry.get("version") or "")
+    if (not re.fullmatch(r"\d{1,5}\.\d{1,5}\.\d{1,5}", version)
+            or _parse_semver(version) <= _parse_semver(__version__)):
+        return None
+    if edition == "windows":
+        kind, filename = "nsis", f"CosmicVLLM-Windows-{version}-x64-Setup.exe"
+    else:
+        kind, filename = "dmg", f"CosmicVLLM-macOS-{version}-arm64.dmg"
+    digest = str(entry.get("sha256") or "").lower()
+    if (entry.get("filename") != filename or entry.get("kind") != kind
+            or not re.fullmatch(r"[a-f0-9]{64}", digest)):
+        return None
+    url = str(entry.get("url") or "")
+    try:
+        _check_update_url(url)
+        if urllib.parse.urlsplit(url).path != f"/downloads/updates/{filename}":
+            return None
+    except ValueError:
+        return None
+    return {
+        "version": version, "filename": filename, "url": url, "sha256": digest,
+        "publisher_signature": str(entry.get("publisherSignature") or "unknown"),
+        "notarized": entry.get("notarized") is True,
+    }
 
 
 class _NoUpdateRedirect(urllib.request.HTTPRedirectHandler):
@@ -621,10 +691,38 @@ def _empty_chat_completion(payload: dict[str, Any]) -> bool:
 
 
 def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None, gateway_host: str = "127.0.0.1") -> FastAPI:
-    app = FastAPI(title="Cosmic Factory", version=__version__)
+    from .remote_channel import DeviceChannel, identity
+    from .tunnel import refresh_cosmic_session
+
+    diagnostics = HardwareDiagnostics()
+
+    @asynccontextmanager
+    async def channel_lifespan(_):
+        channel.start()
+        try:
+            # Initialize the loop-local transport before the first prompt. This
+            # opens no sockets. Keep the lazy retry path for partial installations.
+            try:
+                _get_local_http()
+            except (OSError, RuntimeError, ValueError):
+                pass
+            yield
+        finally:
+            try:
+                diagnostics.close()
+                await channel.close()
+            finally:
+                client = _loop_http.pop(asyncio.get_running_loop(), None)
+                if client is not None:
+                    await client.aclose()
+
+    app = FastAPI(title="Cosmic Factory", version=__version__, lifespan=channel_lifespan)
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=["*"],
+        # Origin:null is used by the signed desktop shell. The gate below also
+        # requires the main process's forbidden browser header on actual requests.
+        allow_origins=["null"],
+        allow_origin_regex=r"http://(?:127\.0\.0\.1|localhost):[0-9]{1,5}",
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
@@ -637,28 +735,7 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
     _authorization_lock = threading.Lock()
     _authorization: dict[str, Any] = {}
 
-    _pin_lock = threading.Lock()
-    _pin_failures: dict[str, list[float]] = {}
-    _pin_locked_until: dict[str, float] = {}
-
-    def _should_auto_bind_cloud(acc: dict[str, Any]) -> bool:
-        if not acc.get("logged_in"):
-            return False
-        if acc.get("channel_bound"):
-            return True
-        return bool(acc.get("auto_bind_cloud", store.config.auto_bind_cloud))
-
-    def _auto_sync_cloud_channel(_event: Any = None) -> None:
-        acc = store.config.cosmic_account or {}
-        if not _should_auto_bind_cloud(acc):
-            return
-        t_st = tunnel.status()
-        if not t_st.get("connected"):
-            return
-        try:
-            _sync_cloud_channel(acc, t_st)
-        except Exception:
-            pass
+    access_control = access.RemoteAccess()
 
     def _on_download_complete() -> None:
         """Immediately refresh and persist var/library_index.json whenever any model finishes downloading."""
@@ -670,20 +747,19 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
                 downloads.list_tasks(),
                 index_path=default_library_index_path(store.data_dir),
             )
-            _auto_sync_cloud_channel()
         except Exception:
             pass
 
-    supervisor = RuntimeSupervisor(lambda: store.config, on_state_change=_auto_sync_cloud_channel,
+    supervisor = RuntimeSupervisor(lambda: store.config, on_state_change=None,
                                    timing_path=store.data_dir / "load-timings.json")
     downloads = DownloadManager(store.data_dir, on_complete=_on_download_complete)
-    tunnel = CosmicTunnelManager(lambda: store.config, store.update, on_registered=_auto_sync_cloud_channel, gateway_host=gateway_host)
+    tunnel = CosmicTunnelManager(lambda: store.config, store.update, on_registered=None, gateway_host=gateway_host)
     finetune = LlamaFactoryManager(store.data_dir, download_dir_getter=lambda: store.config.download_dir)
     apple_finetune = AppleMlxFinetuneManager(store.data_dir, download_dir_getter=lambda: store.config.download_dir)
     media_studio = MediaStudioManager(
         store.data_dir,
         on_eject_llm=lambda: supervisor.eject(),
-        on_models_change=_auto_sync_cloud_channel,
+        on_models_change=None,
         config_getter=lambda: store.config,
     )
     usage_ledger = UsageLedger(store.data_dir / "usage_ledger.json")
@@ -693,28 +769,40 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
     _tasks_lock = threading.Lock()
     active_tasks: dict[str, dict[str, Any]] = {}
 
+    def _require_same_login(account: dict[str, Any]) -> dict[str, Any]:
+        """Call under access_control.change when committing an asynchronous response."""
+        current = dict(store.config.cosmic_account or {})
+        fields = ("account_id", "site", "logged_in_at", "username")
+        if not current.get("logged_in") or any(account.get(k) != current.get(k) for k in fields):
+            raise HTTPException(status_code=409, detail="登录账号已切换，请刷新。")
+        return current
+
     def _persist_account_if_mutated(acc_copy: dict[str, Any]) -> None:
-        if acc_copy.pop("_token_refreshed", False) or acc_copy.get("cached_quota") is not None:
-            cur = dict(store.config.cosmic_account or {})
-            if not cur.get("logged_in") or any(
-                cur.get(k) != acc_copy.get(k) for k in ("account_id", "site", "logged_in_at")
-            ):
-                return
-            for k in (
-                "access_token",
-                "session_cookie",
-                "session_id",
-                "cached_quota",
-                "cached_used_quota",
-                "cached_request_count",
-                "cached_cloud_total_tokens",
-                "cached_cloud_local_vllm_tokens",
-                "cached_cloud_local_vllm_saved_cny",
-                "cached_combined_total_tokens",
-            ):
-                if acc_copy.get(k) is not None:
-                    cur[k] = acc_copy[k]
-            store.update({"cosmic_account": cur})
+        with access_control.change:
+            refreshed = acc_copy.pop("_token_refreshed", False)
+            if refreshed or acc_copy.get("cached_quota") is not None:
+                cur = dict(store.config.cosmic_account or {})
+                if not cur.get("logged_in") or any(
+                    cur.get(k) != acc_copy.get(k) for k in ("account_id", "site", "logged_in_at")
+                ):
+                    return
+                for k in (
+                    "access_token",
+                    "session_cookie",
+                    "session_id",
+                    "cached_quota",
+                    "cached_used_quota",
+                    "cached_request_count",
+                    "cached_cloud_total_tokens",
+                    "cached_cloud_local_vllm_tokens",
+                    "cached_cloud_local_vllm_saved_cny",
+                    "cached_combined_total_tokens",
+                ):
+                    if k in {"access_token", "session_cookie", "session_id"} and not refreshed:
+                        continue
+                    if acc_copy.get(k) is not None:
+                        cur[k] = acc_copy[k]
+                store.update({"cosmic_account": cur})
 
     def _push_local_usage_to_cloud(force: bool = False) -> dict[str, Any] | None:
         nonlocal _last_usage_sync_ts
@@ -749,15 +837,15 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
         threading.Thread(target=_push_local_usage_to_cloud, args=(force,), daemon=True).start()
 
     # Pooled loopback httpx client (avoids per-request Windows SSL cert store allocation & C-heap RSS creep)
-    _loop_http: dict[int, httpx.AsyncClient] = {}
+    _loop_http: dict[asyncio.AbstractEventLoop, httpx.AsyncClient] = {}
 
     def _get_local_http() -> httpx.AsyncClient:
-        lid = id(asyncio.get_running_loop())
+        lid = asyncio.get_running_loop()
         cli = _loop_http.get(lid)
         if cli is None or cli.is_closed:
             cli = httpx.AsyncClient(
                 timeout=httpx.Timeout(connect=15.0, read=600.0, write=60.0, pool=30.0),
-                verify=False,
+                trust_env=False,
                 follow_redirects=False,
                 limits=httpx.Limits(max_connections=64, max_keepalive_connections=16),
             )
@@ -828,7 +916,9 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
             final_tokens = tokens or int(t.get("tokens") or 0)
             final_prompt = max(0, int(prompt_tokens or 0))
             final_ttft = ttft_ms if ttft_ms is not None else t.get("ttft_ms")
-            if not tps and final_tokens > 0 and latency_ms > 50:
+            if final_tokens < 4 or status_code >= 400:
+                tps = 0.0
+            elif not tps and latency_ms > 50 and t.get("path") != "/v1/chat/completions":
                 gen_ms = max(50.0, latency_ms - float(final_ttft or 0.0))
                 tps = round(final_tokens / (gen_ms / 1000.0), 1)
             gateway_logs.appendleft({
@@ -871,50 +961,28 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
     def _is_account_logged_in() -> bool:
         return bool((store.config.cosmic_account or {}).get("logged_in"))
 
-    def _is_remote_request(request: Request) -> bool:
-        if (request.headers.get("x-cosmic-tunnel-prefix") or "").strip():
-            return True
-        # Direct LAN connections must not inherit the host's signed-in session.
-        return not request.client or request.client.host not in ("127.0.0.1", "::1", "localhost")
-
-    def _remote_cookie_name() -> str:
-        return "cvllm_remote_session"
-
-    def _expected_remote_token() -> str:
-        cfg = store.config
-        acc = cfg.cosmic_account or {}
-        acc_id = str(acc.get("account_id") or acc.get("username") or "")
-        msg = f"{cfg.tunnel_id}:{acc_id}:{cfg.dashboard_pin_version}".encode("utf-8")
-        key = (cfg.tunnel_secret or "cosmic-secret").encode("utf-8")
-        return hmac.new(key, msg, hashlib.sha256).hexdigest()
+    _is_remote_request = access.is_remote
 
     def _is_remote_unlocked(request: Request) -> bool:
         if not _is_remote_request(request):
             return True
-        if not _is_account_logged_in():
-            return False
-        cookie_val = request.cookies.get(_remote_cookie_name()) or ""
-        if not cookie_val:
-            return False
-        return hmac.compare_digest(cookie_val, _expected_remote_token())
-
-    def _set_remote_cookie(response: Response, request: Request) -> None:
-        prefix = (request.headers.get("x-cosmic-tunnel-prefix") or "").rstrip("/")
-        cookie_path = f"{prefix}/" if prefix else "/"
-        response.set_cookie(
-            key=_remote_cookie_name(),
-            value=_expected_remote_token(),
-            max_age=7 * 86400,
-            path=cookie_path,
-            httponly=True,
-            samesite="lax",
-            secure=bool(prefix),
+        return _is_account_logged_in() and access_control.check(
+            request.cookies.get(access.REMOTE_COOKIE, ""), access.audience(store.config, request),
+            touch=request.method not in {"GET", "HEAD"} or request.headers.get("x-cosmic-activity") == "user",
         )
 
+    def _cookie_options(request: Request) -> dict[str, Any]:
+        prefix = access._prefix(request)
+        return {"path": prefix + "/", "httponly": True, "samesite": "strict",
+                "secure": bool(prefix) or request.url.scheme == "https"}
+
+    def _set_remote_cookie(response: Response, request: Request) -> None:
+        token = access_control.issue(access.audience(store.config, request), request.cookies.get(access.REMOTE_COOKIE, ""))
+        response.set_cookie(access.REMOTE_COOKIE, token, max_age=access.SESSION_MAX_AGE, **_cookie_options(request))
+
     def _clear_remote_cookie(response: Response, request: Request) -> None:
-        prefix = (request.headers.get("x-cosmic-tunnel-prefix") or "").rstrip("/")
-        cookie_path = f"{prefix}/" if prefix else "/"
-        response.delete_cookie(key=_remote_cookie_name(), path=cookie_path)
+        access_control.revoke(request.cookies.get(access.REMOTE_COOKIE, ""))
+        response.delete_cookie(access.REMOTE_COOKIE, **_cookie_options(request))
 
     def _mask_identifier(val: str) -> str:
         v = (val or "").strip()
@@ -941,20 +1009,25 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
             "site_label": "牛来 API" if site == "cn" else "CosmicAPI",
         }
 
-    def _all_valid_api_keys() -> set[str]:
+    def _all_valid_api_keys(request: Request) -> set[str]:
         keys: set[str] = set()
         primary = (store.config.api_key or "").strip()
         if primary:
             keys.add(primary)
         for item in (store.config.api_keys or []):
             if isinstance(item, dict):
+                if item.get("scope") == "bot_chat":
+                    if ((request.method, request.url.path) not in {("GET", "/v1/models"),
+                            ("POST", "/v1/chat/completions"), ("POST", "/v1/messages")}
+                            or not item.get("owner") or item["owner"] != identity(store.config)):
+                        continue
                 k = str(item.get("key") or "").strip()
                 if k:
                     keys.add(k)
         return keys
 
     def _has_valid_api_key(request: Request) -> bool:
-        valid_keys = _all_valid_api_keys()
+        valid_keys = _all_valid_api_keys(request)
         if not valid_keys:
             return False
         auth = request.headers.get("authorization") or ""
@@ -965,50 +1038,64 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
     def _is_api_key_controllable_path(path: str, method: str) -> bool:
         """Allow trusted programmatic Cosmic Bot / API callers holding this node's secret API key
         to inspect hardware/library and remotely mount/switch/eject models without browser PIN cookies."""
-        if path.startswith("/api/runtime/") or path.startswith("/api/models/") or path.startswith("/api/media/"):
-            return True
-        if path.startswith("/api/gateway/"):
-            return method == "GET"
-        if path in ("/api/library", "/api/hardware", "/api/engines", "/api/plugins"):
-            return method == "GET"
-        if path.startswith("/api/hardware/"):
-            return method == "GET"
-        return False
+        if method == "GET":
+            return path in {
+                "/api/library", "/api/hardware", "/api/engines", "/api/plugins",
+                "/api/runtime/status", "/api/runtime/presets", "/api/gateway/live",
+                "/api/dashboard/summary",
+            }
+        return method == "POST" and path in {
+            "/api/runtime/plan", "/api/runtime/start", "/api/runtime/load", "/api/runtime/eject",
+            "/api/runtime/set-primary", "/api/models/load",
+        }
+
+    def _diagnostic_identity():
+        a = store.config.cosmic_account or {}
+        uid = a.get("account_id") or a.get("username")
+        if not a.get("logged_in") or not uid:
+            return None
+        return (a.get("site"), uid, a.get("session_id"), a.get("logged_in_at"))
 
     @app.middleware("http")
     async def cosmic_account_login_gate(request: Request, call_next):
+        if not access.valid_transport(request, store.config):
+            return JSONResponse(status_code=403, content={"detail": "UNTRUSTED_ORIGIN"})
         if request.method == "OPTIONS":
             return await call_next(request)
-        path = request.url.path or "/"
-        is_api = path.startswith("/api/")
-        is_v1 = path.startswith("/v1/") or path == "/props"
-        is_ft_ui = path == "/finetune-ui" or path.startswith("/finetune-ui/")
-        if is_api or is_v1 or is_ft_ui:
-            is_auth_exempt = (
-                path == "/api/health"
-                or path == "/api/tunnel/status"
-                or path.startswith("/api/account/")
-                or (not _is_remote_request(request) and path.startswith("/api/app/update-"))
-            )
-            if not is_auth_exempt:
+        path = (request.url.path or "/").rstrip("/") or "/"
+        remote = _is_remote_request(request)
+        if path.startswith(("/api/", "/v1/", "/finetune-ui")) or path == "/props":
+            public = path in {
+                "/api/health", "/api/tunnel/status", "/api/account/status", "/api/account/gate-info",
+                "/api/account/preferred-site", "/api/account/remote-lock", "/api/account/remote-unlock",
+                "/api/account/login-password", "/api/account/login-token",
+            }
+            if not remote and path.startswith(("/api/account/", "/api/app/update-")):
+                public = True
+            if remote and not access._prefix(request) and path in ("/api/account/oauth/start", "/api/account/oauth/status", "/api/account/oauth/cancel"):
+                return JSONResponse(status_code=403, content={"detail": "请在主机端登录。"})
+            if not public:
                 if not _is_account_logged_in():
-                    return JSONResponse(
-                        status_code=401,
-                        content={
-                            "detail": "COSMIC_AUTH_REQUIRED",
-                            "message": "请先在主机端登录并绑定 Cosmic 账号后再进入奇点工厂工作台。",
-                        },
-                    )
-                if (is_api or is_ft_ui) and _is_remote_request(request) and not _is_remote_unlocked(request):
-                    if not (is_api and _is_api_key_controllable_path(path, request.method.upper()) and _has_valid_api_key(request)):
-                        return JSONResponse(
-                            status_code=401,
-                            content={
-                                "detail": "REMOTE_UNLOCK_REQUIRED",
-                                "message": "远程控制台已锁定，请使用主机的控制台 PIN 解锁。",
-                            },
-                        )
-        return await call_next(request)
+                    return JSONResponse(status_code=401, content={
+                        "detail": "COSMIC_AUTH_REQUIRED", "message": "请先在主机端登录并绑定 Cosmic 账号后再进入奇点工厂工作台。"})
+                if remote:
+                    inference = path.startswith("/v1/") or path == "/props"
+                    by_key = (inference or _is_api_key_controllable_path(path, request.method)) and _has_valid_api_key(request)
+                    if not by_key and not _is_remote_unlocked(request):
+                        return JSONResponse(status_code=401, content={
+                            "detail": "REMOTE_UNLOCK_REQUIRED", "message": "远程控制台已锁定，请重新解锁。"})
+                    if not inference and access.local_only(path, request.method):
+                        return JSONResponse(status_code=403, content={"detail": "请在主机端操作。"})
+        if path.startswith("/api/system/diagnostics"):
+            request.state.diagnostic_owner = _diagnostic_identity()
+        response = await call_next(request)
+        if path == "/" or path.startswith(("/api/", "/v1/")):
+            response.headers["Cache-Control"] = "no-store"
+            response.headers["X-Content-Type-Options"] = "nosniff"
+            response.headers["Referrer-Policy"] = "no-referrer"
+            if path == "/":
+                response.headers["Content-Security-Policy"] = "frame-ancestors 'none'; base-uri 'self'; object-src 'none'"
+        return response
 
     def _hw(force: bool = False) -> dict[str, Any]:
         return get_hardware_snapshot(extra_paths=store.config.model_dirs + [store.config.download_dir], force=force)
@@ -1039,7 +1126,9 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
 
     @app.api_route("/api/health", methods=["GET", "HEAD"])
     def api_health():
+        launch_id = os.environ.get("COSMICVLLM_DESKTOP_LAUNCH_ID", "")
         return {
+            **({"desktop_launch_id": launch_id} if re.fullmatch(r"[0-9a-f]{32}", launch_id) else {}),
             "ok": True,
             "product": "CosmicVLLM",
             "version": __version__,
@@ -1051,29 +1140,38 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
 
     @app.get("/api/hardware")
     def api_hardware(force: bool = False):
-        return _hw(force=force)
+        hw = _hw(force=force)
+        # Keep physical telemetry intact. A process may only launch on a subset,
+        # possibly in a different order from the driver's display order.
+        if hw.get("is_apple_silicon") or "CUDA_VISIBLE_DEVICES" not in os.environ:
+            return hw
+        allowed = selected_hardware(hw, None)
+        return {**hw, "launch_gpu_indices": [g["index"] for g in launch_cards(allowed)]}
 
     @app.get("/api/doctor")
     def api_doctor(edition: str | None = None):
         return get_doctor_report(store.config, _hw(force=True), edition=edition)
 
+    def _public_config(request: Request):
+        data = asdict(store.config)
+        data["edition"] = resolve_edition()
+        for key in tuple(data):
+            if (key in access.DASHBOARD_CONFIG or key in {"cosmic_account", "tunnel_secret", "vllm_python", "strata_data_dir"}
+                or key.endswith("_bin") or (_is_remote_request(request) and key in {"api_key", "api_keys", "device_id"})):
+                del data[key]
+        return data
+
     @app.get("/api/config")
-    def api_get_config():
-        d = asdict(store.config)
-        d["edition"] = resolve_edition()
-        for k in ("cosmic_account", "tunnel_secret", "freetoken_bin", "strata_bin", "strata_data_dir", "kt_bin", "llamacpp_bin", "vllm_python"):
-            d.pop(k, None)
-        return d
+    def api_get_config(request: Request):
+        return _public_config(request)
 
     @app.patch("/api/config")
-    def api_patch_config(patch: dict[str, Any]):
-        for k in ("cosmic_account", "tunnel_secret", "freetoken_bin", "strata_bin", "strata_data_dir", "kt_bin"):
-            patch.pop(k, None)
-        cfg = store.update(patch)
-        d = asdict(cfg)
-        for k in ("cosmic_account", "tunnel_secret", "freetoken_bin", "strata_bin", "strata_data_dir", "kt_bin", "llamacpp_bin", "vllm_python"):
-            d.pop(k, None)
-        return d
+    def api_patch_config(patch: dict[str, Any], request: Request):
+        for key in tuple(patch):
+            if key in access.DASHBOARD_CONFIG or key in {"cosmic_account", "tunnel_secret", "strata_data_dir", "api_keys"} or key.endswith("_bin"):
+                patch.pop(key, None)
+        store.update(patch)
+        return _public_config(request)
 
     # ---------------- In-App Auto-Update & Chat Document Extraction ----------------
 
@@ -1121,6 +1219,7 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
                     headers={
                         "User-Agent": f"CosmicVLLM/{__version__} ({ed})",
                         "Accept": "application/json",
+                        "Cache-Control": "no-cache",
                     },
                 )
                 with _open_update(req_obj, timeout=4.5) as resp:
@@ -1190,6 +1289,24 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
             dl_filename = os.path.basename(urllib.parse.urlparse(dl_url).path) if dl_url else ""
             dl_sha256 = str(manifest.get("sha256") or "")
 
+        # A manual-only release must not become executable just because an
+        # operator also included it under platforms/assets in the manifest.
+        preview = _manual_update(manifest, ed)
+        duplicate_preview = preview and (
+            not dl_url or dl_sha256.lower() == preview["sha256"] or dl_url == preview["url"]
+        )
+        restricted = duplicate_preview or (isinstance(asset, dict) and (
+            asset.get("manualOnly") is True or asset.get("automaticInstall") is False
+            or asset.get("publisherSignature") in ("unsigned", "ad-hoc")
+            or (ed == "macos" and asset.get("notarized") is False)
+        ))
+        if restricted:
+            has_update = False
+            latest_version = __version__
+            dl_url, dl_filename, dl_sha256, dl_kind, dl_mirrors = "", "", "", "", []
+        manual = preview
+        if has_update and manual and _parse_semver(manual["version"]) <= _parse_semver(latest_version):
+            manual = None
         if has_update:
             dl_sha256 = dl_sha256.lower()
             allowed_ext = {"windows": (".exe",), "macos": (".dmg",), "linux": (".appimage", ".deb")}[ed]
@@ -1207,13 +1324,29 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
             with _update_lock:
                 _offers[ed] = (dl_url, tuple(dl_mirrors), latest_version, dl_filename, dl_sha256)
 
+        if has_update:
+            message = f"发现新版本 v{latest_version}"
+        elif manual:
+            # Never return the obsolete installer as the download for a newer preview.
+            latest_version = manual["version"]
+            dl_url, dl_filename, dl_sha256, dl_kind, dl_mirrors = "", "", "", "", []
+            message = f"发现手动下载版 v{manual['version']}，当前版本 v{__version__}"
+        elif restricted or not dl_url:
+            message = f"当前 v{__version__}，暂无适用于本机的自动更新包"
+        else:
+            message = f"当前已是最新版本 v{__version__}"
         return {
             "ok": True,
             "current_version": __version__,
             "latest_version": latest_version,
+            "manual_update": manual,
             "has_update": has_update,
             "edition": ed,
-            "release_notes": str(manifest.get("release_notes") or manifest.get("releaseNotes") or manifest.get("notes") or ""),
+            "release_notes": "" if not has_update else str(
+                (asset.get("releaseNotes") if isinstance(asset, dict) else "")
+                or ((manifest.get("release_notes") or manifest.get("releaseNotes") or manifest.get("notes"))
+                    if latest_version == str(manifest.get("version")).strip().lstrip("vV") else "") or ""
+            ),
             "published_at": str(manifest.get("published_at") or manifest.get("releasedAt") or manifest.get("date") or ""),
             "download_url": dl_url,
             "mirrors": dl_mirrors,
@@ -1223,7 +1356,7 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
             "source_url": source_url,
             "checked_at": checked_at,
             "offline": False,
-            "message": f"发现新版本 v{latest_version}" if has_update else f"当前已是最新版本 v{__version__}",
+            "message": message,
         }
 
     @app.get("/api/app/update-status")
@@ -1412,7 +1545,13 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
 
     @app.post("/api/engines/install")
     def api_engines_install(req: EngineInstallRequest):
-        group = {"cosmic_compress", "cosmic_universe"} if req.engine_id in ("cosmic_compress", "cosmic_universe") else {req.engine_id}
+        key = req.engine_id.strip().lower()
+        shared = {"cosmic_compress", "cosmic_universe"}
+        group = shared if key in shared else {key}
+        if key == "cosmic_suite":
+            group = shared | {"cosmic_turbo"}
+        if resolve_edition() == "macos" and group & (shared | {"cosmic_turbo", "vllm"}):
+            group = shared | {"cosmic_turbo", "vllm"}
         if any(s["engine_id"] in group and s["status"] in ("ready", "loading")
                for s in supervisor.status()["slots"]):
             return {"ok": False, "message": "推理引擎正在使用，请卸载此引擎的模型后再更新。"}
@@ -1488,6 +1627,57 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
     def api_verify_hyper_core():
         return probe_cosmic_hyper_status(store.config, _hw(force=True), force=True)
 
+    # /api/system/ is host-only, including reads. Never accept a path from the client.
+    def _diagnostic_owner(request: Request):
+        owner = request.state.diagnostic_owner
+        if not owner or owner != _diagnostic_identity():
+            raise HTTPException(401, detail="COSMIC_AUTH_REQUIRED")
+        return owner
+
+    @app.get("/api/system/diagnostics")
+    def api_diagnostic_status(request: Request):
+        return diagnostics.snapshot(_diagnostic_owner(request))
+
+    @app.post("/api/system/diagnostics")
+    def api_diagnostic_start(req: DiagnosticRequest, request: Request):
+        directory = store.data_dir if req.volume == "data" else Path(store.config.download_dir or "")
+        try:
+            job = diagnostics.start(_diagnostic_owner(request), req.scope, req.volume, directory)
+        except NotImplementedError:
+            raise HTTPException(400, detail="硬件自检支持 Windows 和 Linux。") from None
+        except RuntimeError:
+            raise HTTPException(503, detail="未能启动硬件自检，请稍后重试。") from None
+        if job is None:
+            raise HTTPException(409, detail="已有检测正在进行，请等待结束。")
+        return job
+
+    @app.post("/api/system/diagnostics/gpu")
+    def api_gpu_diagnostic_start(req: GpuDiagnosticRequest, request: Request):
+        owner = _diagnostic_owner(request)
+        # Resolve from the same local inventory as the plugin, never a client-supplied index.
+        cards = selected_hardware(_hw(force=True), None).get("gpus") or []
+        matches = [g for g in cards if g.get("gpu_uuid") == req.gpu_uuid
+                   and not g.get("unified_memory") and g.get("compute_available") is not False]
+        if len(matches) != 1:
+            raise HTTPException(409, detail="显卡清单已变化，请刷新并重新选择目标卡。")
+        try:
+            job = diagnostics.start(owner, req.scope, "data", store.data_dir, gpu_uuid=req.gpu_uuid,
+                                    gpu_index=matches[0].get("index"))
+        except NotImplementedError:
+            raise HTTPException(400, detail="这两项显卡测试仅支持 Linux。") from None
+        except RuntimeError:
+            raise HTTPException(503, detail="未能启动显卡检测。") from None
+        if job is None:
+            raise HTTPException(409, detail="已有检测正在进行，请等待结束。")
+        return job
+
+    @app.post("/api/system/diagnostics/{job_id}/stop")
+    def api_diagnostic_stop(job_id: str, request: Request):
+        job = diagnostics.stop(_diagnostic_owner(request), job_id)
+        if job is None:
+            raise HTTPException(404, detail="本次自检已结束或已被替换。")
+        return job
+
     @app.post("/api/hardware/test-multi-gpu")
     def api_test_multi_gpu(req: MultiGpuTestRequest | None = None):
         hw = _hw(force=True)
@@ -1499,21 +1689,23 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
 
     @app.get("/api/system/processes")
     def api_system_processes():
-        data = list_gpu_and_ai_processes()
+        data = list_gpu_and_ai_processes(supervisor)
         data["runtimes"] = list_installed_runtimes(store.config)
         return data
 
     @app.post("/api/system/clear-vram")
-    def api_system_clear_vram(req: ClearVramRequest | None = None):
-        return clear_vram_processes(
-            pids=req.pids if req else None,
-            supervisor=supervisor,
-        )
+    def api_system_clear_vram(req: ClearVramRequest):
+        try:
+            return clear_vram_processes(
+                pids=req.pids, slot_id=req.slot_id, supervisor=supervisor,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/system/uninstall-runtime")
-    def api_system_uninstall_runtime(req: UninstallRuntimeRequest | None = None):
-        target = req.target if req else "all"
-        kill_procs = req.kill_processes if req else True
+    def api_system_uninstall_runtime(req: UninstallRuntimeRequest):
+        target = req.target
+        kill_procs = req.kill_processes
         try:
             return uninstall_runtime(
                 target=target,
@@ -1711,21 +1903,15 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
     @app.get("/api/tunnel/status")
     def api_tunnel_status(request: Request):
         st = tunnel.status()
-        if not _is_account_logged_in() or (_is_remote_request(request) and not _is_remote_unlocked(request)):
+        if not _is_account_logged_in() or _is_remote_request(request):
             st["api_key"] = ""
+        if _is_remote_request(request) and not _is_remote_unlocked(request):
+            return {"connected": bool(st.get("connected")), "api_key": ""}
         return st
 
     @app.post("/api/tunnel/start")
     def api_tunnel_start():
-        st = tunnel.start()
-        # Auto-refresh or retry initial cloud binding when account is logged in and tunnel is connected
-        acc = store.config.cosmic_account or {}
-        if _should_auto_bind_cloud(acc) and st.get("connected"):
-            try:
-                _sync_cloud_channel(acc, st)
-            except Exception:
-                pass
-        return st
+        return tunnel.start()
 
     @app.post("/api/tunnel/stop")
     def api_tunnel_stop():
@@ -1740,66 +1926,98 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
 
     @app.post("/api/integrations/cosmic-bot/import")
     def api_import_cosmic_bot(req: CosmicBotImportRequest):
-        t_st = tunnel.status()
-        hw = _hw()
+        current = identity(store.config)
+        if not current:
+            raise HTTPException(status_code=409, detail="请先确认当前工厂账号，再导入奇点。")
+        hw = selected_hardware(_hw(), None)
         items = scan_library(store.config.model_dirs, hw)
         st = supervisor.status()
-        active_id = st.get("served_model_id") or (st.get("model") or {}).get("name")
-        model_names = [m["name"] for m in items]
-        key = tunnel.ensure_api_key()
-        local_url = f"http://127.0.0.1:{store.config.gateway_port}/v1"
-        remote_url = t_st.get("api_url") or ""
-        target_url = remote_url if (req.use_tunnel and remote_url) else local_url
-        return import_to_local_cosmic_bot(
-            base_url=target_url,
-            api_key=key,
-            models=model_names,
-            active_model=active_id,
-            tunnel_url=remote_url,
-            account=store.config.cosmic_account,
-        )
+        active = st.get("served_model_id") or (st.get("model") or {}).get("name")
+        models = [m["name"] for m in items if m.get("name")]
+        if not active and not models:
+            raise HTTPException(status_code=409, detail="请先选择或下载至少一个对话模型。")
+        with store.locked():
+            cfg = store.config
+            if identity(cfg) != current:
+                raise HTTPException(status_code=409, detail="登录状态变化，请刷新后重试。")
+            remote = ""
+            if req.use_tunnel:
+                status = tunnel.status()
+                origins = resolve_relay_origins(cfg.cosmic_account.get("site"), cfg.tunnel_public_origin)
+                remote = verified_remote(status, origins)
+                if not remote or status.get("tunnel_id") != cfg.tunnel_id:
+                    raise HTTPException(status_code=409, detail="公网穿透未连接或地址已变更，未导入。")
+            target = remote or f"http://127.0.0.1:{cfg.gateway_port}/v1"
+            # The picker's credential can chat, but cannot control the host or switch models.
+            before = list(cfg.api_keys or [])
+            cur = [k for k in before if not (isinstance(k, dict) and k.get("scope") == "bot_chat")]
+            existing = next((k for k in before if isinstance(k, dict) and k.get("scope") == "bot_chat"
+                             and k.get("owner") == current and k.get("key")), None)
+            if existing is None:
+                if len(cur) >= 32:
+                    raise HTTPException(status_code=409, detail="设备密钥已达上限，请先移除一个未用密钥。")
+                entry = {"id": uuid.uuid4().hex[:12], "name": "奇点 · 仅对话", "scope": "bot_chat",
+                         "owner": current, "key": "sk-cvllm-" + secrets.token_hex(24), "created_at": time.time()}
+                store.update({"api_keys": [entry, *cur]})
+            else:
+                entry = existing
+            try:
+                return import_to_local_cosmic_bot(
+                    base_url=target, api_key=entry["key"], models=models, active_model=active,
+                    tunnel_url=remote, account=cfg.cosmic_account,
+                )
+            except Exception as exc:
+                if existing is None:
+                    store.update({"api_keys": before})
+                if isinstance(exc, ImportConflict):
+                    raise HTTPException(status_code=409, detail=str(exc)) from exc
+                raise HTTPException(status_code=500, detail="奇点配置未能完成写入，请检查磁盘空间和目录权限。") from exc
 
     # ---------------- CosmicAPI Account Login & Cloud Compute Channel Binding ----------------
 
-    def _sync_cloud_channel(acc: dict[str, Any], t_st: dict[str, Any], custom_name: str = "") -> dict[str, Any]:
-        hw = _hw()
-        items = scan_library(store.config.model_dirs, hw)
-        st = supervisor.status()
-        active_id = st.get("served_model_id") or (st.get("model") or {}).get("name") or ""
-        model_names = [m["name"] for m in items]
-        if active_id and active_id not in model_names:
-            model_names.insert(0, active_id)
-        for mm in media_studio.get_ready_model_entries():
-            mid = mm.get("id")
-            if mid and mid not in model_names:
-                model_names.append(mid)
-        key = tunnel.ensure_api_key()
-        gpus = hw.get("gpus") or []
-        gpu_summary = f"{len(gpus)}× {gpus[0]['name']} ({round(hw.get('total_vram_gib', 0))}G VRAM)" if gpus else f"CPU ({round((hw.get('ram') or {}).get('total_gib', 0))}G RAM)"
-        os_info = f"{hw.get('os') or ''} {hw.get('arch') or ''}".strip()
-        res = bind_cloud_compute_channel(
-            relay_origin=store.config.tunnel_public_origin,
-            account=acc,
-            device_id=store.config.device_id,
-            machine_name=custom_name or hw.get("hostname") or "CosmicVLLM",
-            dashboard_url=t_st.get("dashboard_url") or t_st.get("lan_dashboard_url") or "",
-            base_url=t_st.get("api_url") or t_st.get("lan_api_url") or "",
-            api_key=key,
-            models=model_names,
-            active_model=active_id,
-            tunnel_id=t_st.get("tunnel_id") or "",
-            gpu_summary=gpu_summary,
-            tunnel_secret=store.config.tunnel_secret,
-            os_info=os_info,
-            vram_gb=float(hw.get("total_vram_gib") or 0.0),
-        )
-        updated_acc = dict(acc)
-        updated_acc["channel_bound"] = True
-        updated_acc["auto_bind_cloud"] = True
-        updated_acc["channel"] = res.get("channel")
-        updated_acc["channel_synced_at"] = time.time()
-        store.update({"cosmic_account": updated_acc})
-        return res
+    def _renew_channel_account(acc: dict[str, Any]) -> bool:
+        if not refresh_cosmic_session(acc):
+            return False
+        _persist_account_if_mutated(acc)
+        return True
+
+    channel = DeviceChannel(store, access_control, app, _renew_channel_account)
+    app.state.owner_channel = channel
+
+    @app.get("/api/companion/remote")
+    def api_companion_status(request: Request):
+        if _is_remote_request(request):
+            raise HTTPException(403)
+        return {**channel.status(), "label": store.config.channel_label}
+
+    @app.post("/api/companion/remote")
+    async def api_companion_set(req: CompanionChannelRequest, request: Request):
+        if _is_remote_request(request):
+            raise HTTPException(403)
+        import unicodedata
+        label = req.label.strip() or store.config.channel_label or "Cosmic Factory"
+        if len(label.encode()) > 128 or any(unicodedata.category(c) in {"Cc", "Cf"} for c in label):
+            raise HTTPException(400, detail="请使用简短的设备名。")
+        with access_control.change:
+            cfg = store.config
+            owner = identity(cfg) if req.enabled else ""
+            if req.enabled and not owner:
+                raise HTTPException(401, detail="请先在本机登录。")
+            if req.enabled and not cfg.dashboard_password_hash:
+                raise HTTPException(409, detail="请先设置远程管理密码。")
+            store.update({"channel_owner": owner, "channel_label": label, "channel_epoch": cfg.channel_epoch+1})
+            channel.revoke()
+        # Do not wait for the next long poll to retire the previous registration.
+        await channel.close(grace=0.12)
+        if req.enabled:
+            channel.start()
+        return api_companion_status(request)
+
+    def _legacy_channel_possible(account: dict[str, Any]) -> bool:
+        # Old clients might not have recorded whether they enrolled. New OAuth
+        # sessions explicitly disable enrollment and never send legacy secrets.
+        return bool(account.get("account_id") and
+                    (account.get("channel_bound") or account.get("channel") or account.get("auto_bind_cloud") is not False))
 
     def _unbind_previous_account_if_changed(prev_acc: dict[str, Any], new_acc: dict[str, Any]) -> bool:
         """Unbind previous site's cloud compute channel before binding a new site or account.
@@ -1811,7 +2029,7 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
         new_aid = str(new_acc.get("account_id") or "")
         new_site = str(new_acc.get("site") or "").strip().lower()
         site_changed = bool(prev_site and new_site and prev_site != new_site)
-        if prev_aid and (site_changed or prev_aid != new_aid):
+        if prev_aid and _legacy_channel_possible(prev_acc) and (site_changed or prev_aid != new_aid):
             try:
                 unbind_cloud_compute_channel(
                     store.config.tunnel_public_origin,
@@ -1834,16 +2052,21 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
         }
 
     @app.get("/api/account/gate-info")
-    def api_account_gate_info(request: Request, edition: str | None = None):
-        hw = _hw()
-        gpus = hw.get("gpus") or []
-        t_st = tunnel.status()
+    def api_account_gate_info(request: Request, edition: str | None = None, brief: bool = False):
         is_remote = _is_remote_request(request)
+        unlocked = _is_remote_unlocked(request)
+        # Rendering the first sign-in button must not wait for a driver probe
+        # or the filesystem containing a previously configured model library.
+        show_host = (not is_remote or unlocked) and not brief
+        hw = _hw() if show_host else {}
+        gpus = hw.get("gpus") or []
+        t_st = tunnel.status() if show_host else {}
         return {
             "logged_in": _is_account_logged_in(),
             "is_remote": is_remote,
-            "remote_unlocked": _is_remote_unlocked(request),
-            "bound_account": _public_bound_account(),
+            "remote_unlocked": unlocked,
+            "bound_account": _public_bound_account() if not is_remote and not brief else None,
+            "dashboard_auth": "password" if store.config.dashboard_password_hash else "pin",
             "version": __version__,
             "edition": resolve_edition(edition),
             "hostname": hw.get("hostname") or "CosmicVLLM",
@@ -1861,40 +2084,28 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
         is_remote = _is_remote_request(request)
         remote_unlocked = _is_remote_unlocked(request)
         acc = dict(store.config.cosmic_account or {})
-        can_view_details = bool(acc.get("logged_in")) and (not is_remote or remote_unlocked)
+        can_view_details = bool(acc.get("logged_in")) and not is_remote
         channels: list[dict[str, Any]] = []
-        if not brief and can_view_details and acc.get("account_id"):
-            try:
-                channels = fetch_cloud_compute_channels(
-                    store.config.tunnel_public_origin,
-                    str(acc["account_id"]),
-                    site=str(acc.get("site") or "") or None,
-                )
-            except Exception:
-                if acc.get("channel"):
-                    channels = [acc["channel"]]
-        if channels:
-            cur_dev = str(store.config.device_id or "").strip()
-            cur_site = str(acc.get("site") or "").strip().lower()
-            channels = sorted(
-                channels,
-                key=lambda ch: (
-                    0 if str(ch.get("device_id") or "").strip() == cur_dev else 1,
-                    0 if (not cur_site or str(ch.get("site") or "").strip().lower() == cur_site) else 1,
-                    0 if ch.get("online") else 1,
-                ),
-            )
+        # Retired account-ID discovery. Never put an old channel/API credential
+        # from the configuration file back into a browser response.
+        fields = {"account_id", "site", "logged_in", "username", "display_name", "avatar_url"}
+        full = can_view_details and not brief
+        if full:
+            fields.update(("origin", "auth_method", "local_avatar_url", "email", "token_verified",
+                           "channel_bound", "channel_synced_at", "logged_in_at"))
+            acc["channel_bound"] = channel.status()["online"]
         return {
             "logged_in": bool(acc.get("logged_in")),
             "is_remote": is_remote,
             "remote_unlocked": remote_unlocked,
             "account": {
                 key: value for key, value in acc.items()
-                if key not in {"access_token", "session_cookie", "session_id", "refresh_token"}
-            } if can_view_details else (_public_bound_account() or {}),
-            "dashboard_pin": store.config.dashboard_pin if can_view_details else "",
+                if key in fields and isinstance(value, (str, int, float, bool))
+            } if can_view_details else {},
+            "dashboard_pin": store.config.dashboard_pin if full and not store.config.dashboard_password_hash else "",
+            "dashboard_auth": "password" if store.config.dashboard_password_hash else "pin",
             "channels": channels,
-            "device_id": store.config.device_id,
+            "device_id": store.config.device_id if full else "",
         }
 
     @app.post("/api/account/login-password", include_in_schema=False)
@@ -1903,15 +2114,6 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
         # Old clients get a migration message. Never accept desktop credentials here.
         raise HTTPException(status_code=403 if _is_remote_request(request) else 400,
                             detail="请在主机端使用浏览器授权登录。")
-
-    def _caller_ip(request: Request) -> str:
-        xff = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
-        if xff:
-            return xff
-        xri = (request.headers.get("x-real-ip") or "").strip()
-        if xri:
-            return xri
-        return (request.client.host if request.client else "unknown") or "unknown"
 
     def _require_remote_unlocked_if_remote(request: Request) -> None:
         if _is_remote_request(request) and not _is_remote_unlocked(request):
@@ -1922,43 +2124,43 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
 
     @app.post("/api/account/remote-unlock")
     def api_account_remote_unlock(req: RemoteUnlockRequest, request: Request, response: Response):
-        acc = dict(store.config.cosmic_account or {})
-        if not acc.get("logged_in"):
+        if not _is_account_logged_in():
             raise HTTPException(status_code=400, detail="主机尚未绑定 Cosmic 账号，请先完成首次账号绑定。")
-        method = (req.method or "pin").strip().lower()
-        if method == "pin":
-            ip = _caller_ip(request)
-            now = time.time()
-            with _pin_lock:
-                locked_until = _pin_locked_until.get(ip, 0.0)
-                if locked_until > now:
-                    remain = max(1, int(locked_until - now))
-                    raise HTTPException(
-                        status_code=429,
-                        detail=f"远程密码连续输错次数过多，请 {remain} 秒后重试，或使用已绑定 Cosmic 账号密码解锁。",
-                    )
-            pin = (req.pin or "").strip()
-            expected = (store.config.dashboard_pin or "").strip()
-            if not pin or not expected or not hmac.compare_digest(pin, expected):
-                with _pin_lock:
-                    window = [ts for ts in _pin_failures.get(ip, []) if (now - ts) < 600.0]
-                    window.append(now)
-                    _pin_failures[ip] = window
-                    if len(window) >= 5:
-                        _pin_locked_until[ip] = now + 600.0
-                        _pin_failures[ip] = []
-                        raise HTTPException(
-                            status_code=429,
-                            detail="远程密码连续输错 5 次，已临时锁定 10 分钟；请稍后重试或使用已绑定 Cosmic 账号密码解锁。",
-                        )
-                raise HTTPException(status_code=400, detail="远程控制台数字密码（PIN）错误，请核对主机端设置的 4–6 位密码。")
-            with _pin_lock:
-                _pin_failures.pop(ip, None)
-                _pin_locked_until.pop(ip, None)
+        if not _is_remote_request(request):
+            raise HTTPException(status_code=400, detail="请通过远程控制台地址解锁。")
+        if not access._prefix(request) and request.url.scheme != "https":
+            raise HTTPException(status_code=403, detail="请使用主机生成的 HTTPS 控制台地址。")
+        method = (req.method or "").strip().lower()
+        client = request.client.host if request.client else "unknown"
+        with access_control.change:
+            cfg = store.config
+            has_password = bool(cfg.dashboard_password_hash)
+            def verify() -> bool:
+                if has_password:
+                    return method == "password" and access.check_password(req.password, cfg.dashboard_password_hash)
+                return method == "pin" and access.valid_pin(req.pin.strip(), cfg.dashboard_pin)
+            code = access_control.attempt(client, verify)
+            if code == 429:
+                raise HTTPException(status_code=429, detail="连续输入错误，请 10 分钟后重试。")
+            if code != 200:
+                raise HTTPException(status_code=400, detail="管理员密码错误。" if has_password else "控制台 PIN 错误。")
             _set_remote_cookie(response, request)
-            return {"ok": True, "remote_unlocked": True, "method": "pin"}
+        return {"ok": True, "remote_unlocked": True, "method": method}
 
-        raise HTTPException(status_code=400, detail="不支持的远程解锁方式")
+    @app.post("/api/account/dashboard-password")
+    def api_set_dashboard_password(req: DashboardPasswordRequest, request: Request):
+        if not _is_account_logged_in() or _is_remote_request(request):
+            raise HTTPException(status_code=403, detail="请在已登录的主机上设置管理员密码。")
+        try:
+            digest = access.hash_password(req.password)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        with access_control.change:
+            version = int(store.config.dashboard_pin_version or 1) + 1
+            store.update({"dashboard_pin_version": version, "dashboard_password_hash": digest})
+            access_control.reset()
+            channel.revoke()
+        return {"ok": True, "dashboard_auth": "password", "version": version}
 
     @app.post("/api/account/remote-lock")
     def api_account_remote_lock(request: Request, response: Response):
@@ -1971,7 +2173,9 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
             raise HTTPException(status_code=401, detail="COSMIC_AUTH_REQUIRED")
         if _is_remote_request(request) and not _is_remote_unlocked(request):
             raise HTTPException(status_code=401, detail="UNAUTHORIZED")
-        return {"pin": store.config.dashboard_pin, "version": store.config.dashboard_pin_version}
+        if store.config.dashboard_password_hash:
+            return {"pin": "", "version": store.config.dashboard_pin_version, "dashboard_auth": "password"}
+        return {"pin": store.config.dashboard_pin, "version": store.config.dashboard_pin_version, "dashboard_auth": "pin"}
 
     @app.post("/api/account/dashboard-pin")
     def api_set_dashboard_pin(req: DashboardPinUpdateRequest, request: Request, response: Response):
@@ -1979,18 +2183,19 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
             raise HTTPException(status_code=401, detail="COSMIC_AUTH_REQUIRED")
         if _is_remote_request(request) and not _is_remote_unlocked(request):
             raise HTTPException(status_code=401, detail="UNAUTHORIZED")
+        if store.config.dashboard_password_hash:
+            raise HTTPException(status_code=409, detail="已启用管理员密码，旧 PIN 已停用。")
         raw = (req.pin or "").strip()
         if raw.lower() == "random" or not raw:
             new_pin = f"{secrets.randbelow(900000) + 100000}"
         else:
-            if not raw.isdigit() or not (4 <= len(raw) <= 6):
+            if not re.fullmatch(r"[0-9]{4,6}", raw):
                 raise HTTPException(status_code=400, detail="远程控制台数字密码必须为 4 至 6 位纯数字。")
             new_pin = raw
-        next_ver = int(store.config.dashboard_pin_version or 1) + 1
-        store.update({"dashboard_pin": new_pin, "dashboard_pin_version": next_ver})
-        # Refresh current caller's remote cookie if caller is already unlocked remotely
-        if _is_remote_request(request):
-            _set_remote_cookie(response, request)
+        with access_control.change:
+            next_ver = int(store.config.dashboard_pin_version or 1) + 1
+            store.update({"dashboard_pin": new_pin, "dashboard_pin_version": next_ver})
+            access_control.reset()
         return {"ok": True, "pin": new_pin, "version": next_ver}
 
     def _require_local_login(request: Request) -> None:
@@ -1999,7 +2204,7 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
         if _is_remote_request(request) or not request.client or request.client.host not in {"127.0.0.1", "::1"}:
             raise HTTPException(status_code=403, detail="请在主机端登录。")
 
-    def _begin_login(site: str, request: Request):
+    def _begin_login(site: str, request: Request, *, return_to_app: bool):
         _require_local_login(request)
         # The configured default can belong to another model server. Use the socket
         # accepted by Uvicorn, not the untrusted Host header or a stale saved port.
@@ -2007,33 +2212,77 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
         port = int(server[1]) if server and server[1] else store.config.gateway_port
         try:
             with _authorization_lock:
-                result = start_cosmicapi_oauth(site, port)
+                # Once a new attempt starts, a tab from a previous attempt must
+                # not be able to change the account, even if this attempt fails.
                 _authorization.clear()
-                _authorization.update(state=result["state"], expires_at=result["expires_at"], status="pending")
+                cancel_cosmicapi_oauth()
+                result = start_cosmicapi_oauth(site, port)
+                _authorization.update(state=result["state"], expires_at=result["expires_at"],
+                                      status="pending", return_to_app=return_to_app,
+                                      launch_url=result.get("auth_url"))
                 return result
-        except (RuntimeError, ValueError) as exc:
-            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        except DesktopLoginError as exc:
+            return JSONResponse(status_code=exc.status, content={"detail": str(exc), "reason": exc.reason})
+        except (RuntimeError, ValueError, TypeError, OverflowError) as exc:
+            raise HTTPException(status_code=502, detail="登录服务未返回有效的授权信息，请重试。") from exc
 
     @app.post("/api/account/oauth/start")
     def api_account_oauth_start(req: AccountOAuthStartRequest, request: Request):
-        return _begin_login(req.site, request)
+        return _begin_login(req.site, request, return_to_app=req.return_to_app)
 
     @app.post("/api/account/oauth/status")
     def api_account_oauth_status(req: AccountOAuthStatusRequest, request: Request):
         _require_local_login(request)
         # Poll only the flow started by this client. Do not fetch cloud channels,
         # credentials or dashboard PINs while waiting for a browser handoff.
-        if req.state != _authorization.get("state"):
-            return {"status": "expired"}
-        if _authorization.get("status") == "pending" and time.time() >= _authorization["expires_at"]:
-            return {"status": "expired"}
-        return {"status": _authorization.get("status", "expired")}
+        with _authorization_lock:
+            if req.state != _authorization.get("state"):
+                return {"status": "expired"}
+            if _authorization.get("status") == "pending" and time.time() >= _authorization["expires_at"]:
+                return {"status": "expired"}
+            result = {"status": _authorization.get("status", "expired")}
+            if result["status"] == "failed" and _authorization.get("reason"):
+                result["reason"] = _authorization["reason"]
+            if req.launch_url is not None:
+                # Only the locally initiated, still-pending desktop flow may
+                # open an external tab. Never echo the URL or PKCE state.
+                result["launch_allowed"] = bool(
+                    result["status"] == "pending" and not _authorization.get("return_to_app")
+                    and req.launch_url and req.launch_url == _authorization.get("launch_url")
+                )
+            return result
 
-    def _login_page(ok: bool) -> HTMLResponse:
-        title = "已登录奇点工厂" if ok else "登录未完成"
-        caption = "可以关闭此页面，返回应用。" if ok else "请返回奇点工厂重新登录。"
+    @app.post("/api/account/oauth/cancel")
+    def api_account_oauth_cancel(req: AccountOAuthStatusRequest, request: Request):
+        _require_local_login(request)
+        # A delayed cancel for attempt A must never invalidate attempt B.
+        with _authorization_lock:
+            if _authorization.get("state") == req.state and _authorization.get("status") == "pending":
+                _authorization.clear()
+                cancel_cosmicapi_oauth()
+        return {"ok": True}
+
+    def _login_page(request: Request, ok: bool, *, browser: bool = False):
+        # A loopback browser returns to this server. Never accept a free-form
+        # redirect, and never put a code, state, or account ID in the Location.
+        if ok and browser:
+            return RedirectResponse("/", status_code=303, headers={
+                "Cache-Control": "no-store", "Referrer-Policy": "no-referrer",
+            })
+        lang = request.headers.get("accept-language", "zh").split(",", 1)[0].lower()
+        chinese = lang.startswith("zh")
+        if chinese:
+            title = "已登录奇点工厂" if ok else "登录未完成"
+            caption = "可以关闭此页面，返回应用。" if ok else "请返回奇点工厂重新登录。"
+        else:
+            title = "Signed in to Cosmic Factory" if ok else "Sign-in incomplete"
+            caption = "You can close this tab and return to the app." if ok else "Return to Cosmic Factory and sign in again."
+        if not ok and browser:
+            label = "返回奇点工厂" if chinese else "Back to Cosmic Factory"
+            caption = f'<a href="/" rel="noreferrer">{label}</a>'
+        locale = "zh-CN" if chinese else "en"
         return HTMLResponse(
-            f"""<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+            f"""<!doctype html><html lang="{locale}"><meta charset="utf-8">
             <meta name="viewport" content="width=device-width,initial-scale=1"><title>{title}</title>
             <body style="margin:0;display:grid;place-items:center;min-height:100dvh;text-align:center;color:#161921;background:white;font:16px/1.5 system-ui,sans-serif">
             <main><h1 style="font-size:26px">{title}</h1><p style="color:#5a6070">{caption}</p></main></body></html>""",
@@ -2046,31 +2295,36 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
     def api_oauth_callback(request: Request, code: str = "", state: str = ""):
         _require_local_login(request)
         if not code or not state or len(request.query_params.getlist("code")) != 1 or len(request.query_params.getlist("state")) != 1:
-            return _login_page(False)
+            return _login_page(request, False)
         with _authorization_lock:
             if _authorization.get("state") != state or _authorization.get("status") != "pending":
-                return _login_page(False)
+                return _login_page(request, False)
+            browser = bool(_authorization.get("return_to_app"))
             try:
                 prev_acc = dict(store.config.cosmic_account or {})
                 acc = exchange_cosmicapi_oauth(code, state)
-                acc["auto_bind_cloud"] = bool(store.config.auto_bind_cloud)
-                should_sync = bool(store.config.tunnel_enabled or prev_acc.get("channel_bound"))
+                acc["auto_bind_cloud"] = False
+                should_sync = bool(store.config.tunnel_enabled)
                 site_changed = _unbind_previous_account_if_changed(prev_acc, acc)
-                store.update({"cosmic_account": acc})
+                with access_control.change:
+                    channel.revoke()
+                    access_control.reset()
+                    store.update({"cosmic_account": acc, "channel_owner": ""})
+            except DesktopLoginError as exc:
+                _authorization.update(status="failed", reason=exc.reason)
+                return _login_page(request, False, browser=browser)
             except Exception:
                 _authorization["status"] = "failed"
-                return _login_page(False)
+                return _login_page(request, False, browser=browser)
             _authorization["status"] = "complete"
         # A cloud relay failure must not turn a valid browser login into an error.
         # First login does not opt the user into exposing a local service.
         if should_sync:
             try:
                 t_st = tunnel.restart() if (site_changed and tunnel.status().get("enabled")) else tunnel.start()
-                if acc["auto_bind_cloud"]:
-                    _sync_cloud_channel(acc, t_st)
             except Exception:
                 pass
-        return _login_page(True)
+        return _login_page(request, True, browser=browser)
 
     @app.post("/api/account/bind-channel")
     def api_account_bind_channel(req: CloudBindRequest, request: Request):
@@ -2078,11 +2332,7 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
         acc = dict(store.config.cosmic_account or {})
         if not acc.get("logged_in"):
             raise HTTPException(status_code=401, detail="请先登录 CosmicAPI 账号")
-        t_st = tunnel.status()
-        if not t_st.get("connected"):
-            t_st = tunnel.start()
-        res = _sync_cloud_channel(acc, t_st, custom_name=req.channel_name.strip())
-        return {"ok": True, "channel": res.get("channel"), "tunnel": t_st}
+        raise HTTPException(410, detail="旧设备同步已关闭，请使用同账号远程管理。")
 
     @app.post("/api/account/unbind-channel")
     def api_account_unbind_channel(request: Request):
@@ -2099,36 +2349,54 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
                 )
             except Exception:
                 pass
-        acc["channel_bound"] = False
-        acc["auto_bind_cloud"] = False
-        acc.pop("channel", None)
-        store.update({"cosmic_account": acc})
+        with access_control.change:
+            cur = _require_same_login(acc)
+            cur["channel_bound"] = False
+            cur["auto_bind_cloud"] = False
+            cur.pop("channel", None)
+            store.update({"cosmic_account": cur, "channel_owner": ""})
+            channel.revoke()
         return {"ok": True}
 
-    @app.post("/api/account/logout")
-    def api_account_logout(request: Request, response: Response):
-        _require_remote_unlocked_if_remote(request)
-        acc = dict(store.config.cosmic_account or {})
-        if acc.get("account_id"):
+    def _end_cloud_session(acc: dict[str, Any], relay: str, device_id: str, secret: str) -> None:
+        # Called after the response. Work only on this session snapshot, never
+        # credentials belonging to a later sign-in.
+        if not revoke_cosmic_session(acc):
+            import logging
+            logging.getLogger(__name__).warning("本地已退出，未能确认云端会话撤销。")
+        if _legacy_channel_possible(acc):
             try:
-                unbind_cloud_compute_channel(
-                    store.config.tunnel_public_origin,
-                    str(acc["account_id"]),
-                    store.config.device_id,
-                    tunnel_secret=store.config.tunnel_secret,
-                    site=str(acc.get("site") or "") or None,
-                )
+                unbind_cloud_compute_channel(relay, str(acc["account_id"]), device_id,
+                                             tunnel_secret=secret, site=str(acc.get("site") or "") or None)
             except Exception:
                 pass
-        with _authorization_lock:
+
+    @app.post("/api/account/logout")
+    def api_account_logout(request: Request, response: Response, background: BackgroundTasks):
+        _require_remote_unlocked_if_remote(request)
+        with _authorization_lock, access_control.change:
+            cfg = store.config
+            acc = dict(cfg.cosmic_account or {})
             _authorization.clear()
             cancel_cosmicapi_oauth()
-            store.update({"cosmic_account": {}})
+            store.update({"cosmic_account": {}, "channel_owner": ""})
+            channel.revoke()
+            access_control.reset()
         _clear_remote_cookie(response, request)
+        if acc.get("logged_in"):
+            background.add_task(_end_cloud_session, acc, cfg.tunnel_public_origin, cfg.device_id, cfg.tunnel_secret)
         return {"ok": True}
 
-    def _local_avatar_paths() -> tuple[Path, Path]:
-        return store.data_dir / "avatar.bin", store.data_dir / "avatar.meta.json"
+    def _local_avatar_paths(account: dict[str, Any]) -> tuple[Path, Path]:
+        # IDs are only unique inside a site. Never assign a shared, unowned
+        # avatar.bin from older installations to the next person who signs in.
+        ident = str(account.get("account_id") or account.get("username") or "")
+        if not ident or not account.get("logged_in"):
+            raise HTTPException(status_code=404, detail="No local account")
+        scope = json.dumps([account.get("site"), ident], ensure_ascii=False).encode("utf-8")
+        key = hashlib.sha256(scope).hexdigest()
+        directory = store.data_dir / "avatars"
+        return directory / (key + ".bin"), directory / (key + ".json")
 
     @app.get("/api/account/profile")
     def api_account_profile(request: Request):
@@ -2141,10 +2409,11 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
         # Push local vLLM token ledger first so /api/user/self reflects latest combined totals
         cloud_vllm_sync = _push_local_usage_to_cloud(force=True)
         # Re-read acc in case _push_local_usage_to_cloud refreshed tokens
-        acc = dict(store.config.cosmic_account or {})
+        with access_control.change:
+            acc = _require_same_login(acc)
         prof = fetch_cosmic_profile(acc)
         _persist_account_if_mutated(acc)
-        av_bin, _ = _local_avatar_paths()
+        av_bin, _ = _local_avatar_paths(acc)
         if av_bin.is_file():
             ts = int(acc.get("local_avatar_ts") or av_bin.stat().st_mtime)
             prof["local_avatar_url"] = f"/api/account/avatar/local?v={ts}"
@@ -2152,20 +2421,19 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
                 prof["avatar_url"] = prof["local_avatar_url"]
         else:
             prof["local_avatar_url"] = ""
-        # Persist refreshed profile metadata cleanly
-        changed = False
-        cur_acc = dict(store.config.cosmic_account or {})
-        if any(cur_acc.get(k) != acc.get(k) for k in ("account_id", "site", "logged_in_at")):
-            raise HTTPException(status_code=409, detail="登录账号已切换，请刷新。")
-        for k in ("display_name", "email", "phone", "group"):
-            if prof.get(k) and prof[k] != cur_acc.get(k):
-                cur_acc[k] = prof[k]
-                changed = True
-        if changed:
-            store.update({"cosmic_account": cur_acc})
+        with access_control.change:
+            cur_acc = _require_same_login(acc)
+            changed = False
+            for k in ("display_name", "email", "phone", "group"):
+                if prof.get(k) and prof[k] != cur_acc.get(k):
+                    cur_acc[k] = prof[k]
+                    changed = True
+            if changed:
+                store.update({"cosmic_account": cur_acc})
         t_st = tunnel.status()
-        prof["channel_bound"] = bool(cur_acc.get("channel_bound"))
-        prof["channel"] = cur_acc.get("channel")
+        prof["channel_bound"] = channel.status()["online"]
+        prof.pop("channel", None)
+        prof["channel_label"] = store.config.channel_label
         prof["tunnel_connected"] = bool(t_st.get("connected"))
         prof["tunnel_dashboard_url"] = t_st.get("dashboard_url") or ""
         prof["device_id"] = store.config.device_id
@@ -2205,9 +2473,11 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
             res = update_cosmic_display_name(acc, req.display_name)
         except Exception as e:
             raise HTTPException(status_code=400, detail=str(e))
-        acc.pop("_token_refreshed", None)
-        acc["display_name"] = res["display_name"]
-        store.update({"cosmic_account": acc})
+        with access_control.change:
+            _persist_account_if_mutated(acc)
+            cur = _require_same_login(acc)
+            cur["display_name"] = res["display_name"]
+            store.update({"cosmic_account": cur})
         return res
 
     @app.post("/api/account/avatar")
@@ -2229,17 +2499,25 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
             raise HTTPException(status_code=400, detail="图片数据解析失败，请重新选择图片")
         if not img_bytes or len(img_bytes) > 4 * 1024 * 1024:
             raise HTTPException(status_code=400, detail="头像图片大小不能超过 4 MB")
-        av_bin, av_meta = _local_avatar_paths()
-        av_bin.parent.mkdir(parents=True, exist_ok=True)
-        av_bin.write_bytes(img_bytes)
-        ts = int(time.time())
-        av_meta.write_text(json.dumps({"content_type": ct, "updated_at": ts}), encoding="utf-8")
         up_res = upload_cosmic_avatar(acc, img_bytes, content_type=ct, filename=req.filename or "avatar.png")
-        acc.pop("_token_refreshed", None)
-        acc["local_avatar_ts"] = ts
-        if up_res.get("avatar_url"):
-            acc["avatar_url"] = up_res["avatar_url"]
-        store.update({"cosmic_account": acc})
+        with access_control.change:
+            _persist_account_if_mutated(acc)
+            cur = _require_same_login(acc)
+            av_bin, av_meta = _local_avatar_paths(cur)
+            av_bin.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            ts = int(time.time())
+            for path, payload in ((av_bin, img_bytes), (av_meta, json.dumps({"content_type": ct, "updated_at": ts}).encode())):
+                tmp = path.with_name(path.name + "." + secrets.token_hex(12) + ".tmp")
+                try:
+                    with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_EXCL | os.O_CREAT | getattr(os,"O_BINARY",0), 0o600), "wb") as handle:
+                        handle.write(payload)
+                    os.replace(tmp, path)
+                finally:
+                    tmp.unlink(missing_ok=True)
+            cur["local_avatar_ts"] = ts
+            if up_res.get("avatar_url"):
+                cur["avatar_url"] = up_res["avatar_url"]
+            store.update({"cosmic_account": cur})
         return {
             "ok": True,
             "local_avatar_url": f"/api/account/avatar/local?v={ts}",
@@ -2252,27 +2530,28 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
     def api_get_local_avatar():
         if not _is_account_logged_in():
             raise HTTPException(status_code=404, detail="No avatar")
-        av_bin, av_meta = _local_avatar_paths()
-        if not av_bin.is_file():
-            raise HTTPException(status_code=404, detail="No local avatar")
-        ct = "image/png"
-        if av_meta.is_file():
-            try:
-                ct = json.loads(av_meta.read_text(encoding="utf-8")).get("content_type") or "image/png"
-            except Exception:
-                pass
-        return Response(
-            content=av_bin.read_bytes(),
-            media_type=ct,
-            headers={"Cache-Control": "no-cache"},
-        )
+        with access_control.change:
+            av_bin, av_meta = _local_avatar_paths(store.config.cosmic_account or {})
+            if not av_bin.is_file() or av_bin.is_symlink() or av_bin.stat().st_size > 4 * 1024 * 1024:
+                raise HTTPException(status_code=404, detail="No local avatar")
+            ct = "image/png"
+            if av_meta.is_file() and not av_meta.is_symlink():
+                try:
+                    stored = json.loads(av_meta.read_text(encoding="utf-8")).get("content_type")
+                    if stored in {"image/png","image/jpg","image/jpeg","image/gif","image/webp"}:
+                        ct = stored
+                except (OSError, ValueError, AttributeError):
+                    pass
+            return Response(content=av_bin.read_bytes(), media_type=ct,
+                            headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"})
 
     @app.post("/api/account/switch-site")
     def api_account_switch_site(req: AccountSwitchSiteRequest, request: Request):
         _require_remote_unlocked_if_remote(request)
         if not _is_account_logged_in():
             raise HTTPException(status_code=401, detail="COSMIC_AUTH_REQUIRED")
-        return {"ok": True, **_begin_login(req.site, request)}
+        started = _begin_login(req.site, request, return_to_app=req.return_to_app)
+        return started if isinstance(started, JSONResponse) else {"ok": True, **started}
 
     # ---------------- Hardware Tokens Calculator ----------------
 
@@ -2389,6 +2668,12 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
 
     # ---------------- Runtime Load / Plan / Eject / Logs ----------------
 
+    @app.get("/api/dashboard/summary")
+    def api_dashboard_summary():
+        with _tasks_lock:
+            count = len(active_tasks)
+        return dashboard_summary(_hw(), supervisor.status(), version=__version__, requests_active=count)
+
     @app.get("/api/runtime/status")
     def api_runtime_status():
         return supervisor.status()
@@ -2415,15 +2700,24 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    def _check_remote_plan(request: Request, req: LoadRequest | PlanPreviewRequest) -> None:
+        if not _is_remote_request(request):
+            return
+        if req.engine_config or (req.context_length is not None and not 1 <= req.context_length <= 1048576):
+            raise HTTPException(status_code=400, detail="自定义启动参数仅可在主机上设置。")
+        if any(v and not re.fullmatch(r"[a-zA-Z0-9_.-]{1,64}", v) for v in (req.engine, req.kv_cache, req.mode)):
+            raise HTTPException(status_code=400, detail="请使用主机支持的启动配置。")
+
     @app.post("/api/runtime/plan")
-    def api_runtime_plan(req: PlanPreviewRequest):
+    def api_runtime_plan(req: PlanPreviewRequest, request: Request):
+        _check_remote_plan(request, req)
         hw = _selected_hw(_hw(), req.gpu_ids)
         items, _ = _scan_models(hw)
         target = _match_library_model(items, req.model_id)
         if not target:
             raise HTTPException(status_code=404, detail=f"Model {req.model_id} not found in library")
         return preview_load_plan(
-            model=target,
+            model={**target, "explicit_gpu_ids": bool(req.gpu_ids)},
             cfg=store.config,
             hw=hw,
             mode=req.mode,
@@ -2433,11 +2727,24 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
             engine_config=req.engine_config,
         )
 
+    # Bind the same hardware inventory and model scan that were verified by
+    # the picker. Re-reading indices after a hotplug can select another GPU.
+    launch_lock = threading.Lock()
+
     @app.post("/api/runtime/load")
-    def api_runtime_load(req: LoadRequest):
+    def api_runtime_load(req: LoadRequest, request: Request):
+        _check_remote_plan(request, req)
+        if not launch_lock.acquire(blocking=False):
+            raise HTTPException(status_code=409, detail="已有启动请求正在执行。")
+        try:
+            return _load_from_snapshot(req, _hw(force=True))
+        finally:
+            launch_lock.release()
+
+    def _load_from_snapshot(req: LoadRequest, inventory: dict, items: list[dict] | None = None):
         from .parallel import gpu_bindings
 
-        hw = _selected_hw(_hw(force=True), req.gpu_ids)
+        hw = _selected_hw(inventory, req.gpu_ids)
         gpus = hw.get("gpus") or []
         is_apple = bool(hw.get("is_apple_silicon")) or resolve_edition() == "macos"
         has_gpu = bool(is_apple or len(gpus) > 0 or float(hw.get("total_vram_gib") or 0.0) > 0.5)
@@ -2445,10 +2752,13 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
         if not has_gpu and not allow_cpu:
             raise HTTPException(status_code=400, detail=GPU_REQUIRED_ERROR)
 
-        items, _ = _scan_models(hw)
+        if items is None:
+            items, _ = _scan_models(hw)
         target = _match_library_model(items, req.model_id)
         if not target:
             raise HTTPException(status_code=404, detail=f"Model {req.model_id} not found in library")
+        if target.get("complete_shards") is False:
+            raise HTTPException(status_code=409, detail="模型分片不完整，请在「模型库」点「修复分片」。")
         target = dict(target)
         ram = hw.get("ram") or {}
         target["host_cards"] = launch_cards(hw)
@@ -2492,20 +2802,83 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
                     "saved_at": time.time(),
                 }
             })
-            acc = store.config.cosmic_account or {}
-            t_cur = tunnel.status()
-            if _should_auto_bind_cloud(acc) and t_cur.get("connected"):
-                try:
-                    _sync_cloud_channel(acc, t_cur)
-                except Exception:
-                    pass
             return res
         except Exception as e:
             raise HTTPException(status_code=400, detail=str(e))
 
+    @app.get("/api/runtime/presets")
+    def api_runtime_presets(model_id: str | None = None):
+        from .quickstart import recommendations
+
+        hw = _hw()
+        models, _ = _scan_models(hw)
+        targets: dict[str, float] = {}
+        choices = [p.public for p in recommendations(models, hw, store.config, model_id, memory_targets=targets)]
+        response = {"choices": choices}
+        if not choices and models:
+            if all(m.get("complete_shards") is False for m in models):
+                response["hint"] = "模型分片不完整，请在「模型库」点「修复分片」。"
+            elif targets:
+                import math
+                available = float(hw["ram"]["available_gib"])
+                needed = min(targets.values())
+                missing = max(.1, math.ceil((needed - available) * 10 - 1e-9) / 10)
+                response["retry_memory"] = True
+                response["memory"] = {"available_gib": available, "target_gib": needed, "shortfall_gib": missing}
+                response["hint"] = (f"可用统一内存 {available:.1f} GiB，2K 上下文预计需要 {needed:.1f} GiB。"
+                                    f"请再释放约 {missing:.1f} GiB，或选择更小的模型。")
+            elif hw.get("is_apple_silicon"):
+                response["hint"] = "暂时没有匹配的启动方案。请检查推理引擎，或选择更小的对话模型。"
+            else:
+                response["hint"] = "已发现本地模型，暂未匹配可用的推理方案。请检查硬件与引擎。"
+        return response
+
+    @app.post("/api/runtime/start")
+    def api_runtime_start(req: QuickLaunchRequest):
+        # Never accept raw options from a recommendation. A card could have
+        # been unplugged or become busy since its recommendation was rendered.
+        if not launch_lock.acquire(blocking=False):
+            raise HTTPException(status_code=409, detail="已有启动请求正在执行。")
+        try:
+            if supervisor.status().get("active_count"):
+                raise HTTPException(status_code=409, detail="已有加载中的模型或服务，请在管理面板切换。")
+            from .quickstart import recommendations
+
+            hw = _hw(force=True)
+            models, _ = _scan_models(hw)
+            match = next(iter(recommendations(models, hw, store.config, req.model_id,
+                                              revalidate=req.choice_id)), None)
+            if not match:
+                reason = "资源或模型已变化，请刷新推荐后再启动。"
+                if hw.get("is_apple_silicon"):
+                    available = float((hw.get("ram") or {}).get("available_gib") or 0)
+                    reason = f"可用统一内存 {available:.1f} GiB，原方案已不适用。请刷新推荐后再启动。"
+                raise HTTPException(status_code=409, detail=reason)
+            if match.public["cpu"] and not req.confirm_cpu:
+                raise HTTPException(status_code=409, detail="请先确认使用 CPU 和系统内存。")
+            return _load_from_snapshot(LoadRequest(**match.options), hw, models)
+        finally:
+            launch_lock.release()
+
+    @app.post("/api/companion/eject")
+    def api_channel_eject(request: Request, req: EjectRequest):
+        if _is_remote_request(request):
+            raise HTTPException(403)
+        return _eject_checked(req.slot_id, True)
+
     @app.post("/api/runtime/eject")
-    def api_runtime_eject(req: EjectRequest | None = None):
-        slot_id = req.slot_id if req else None
+    def api_runtime_eject(request: Request, req: EjectRequest | None = None):
+        return _eject_checked(req.slot_id if req else None, _is_remote_request(request))
+
+    def _eject_checked(slot_id: str | None, remote: bool):
+        if remote:
+            if not slot_id:
+                raise HTTPException(status_code=400, detail="请选择一个具体的运行实例。")
+            if not any(s["slot_id"] == slot_id for s in supervisor.status().get("slots", [])):
+                raise HTTPException(status_code=409, detail="该运行实例已不在主机上，请刷新。")
+            with _tasks_lock:
+                if active_tasks:
+                    raise HTTPException(status_code=409, detail="主机正在处理请求，请等任务结束后再卸载。")
         res = supervisor.eject(slot_id=slot_id)
         if not res.get("active_count"):
             last = dict(store.config.last_loaded_model or {})
@@ -2524,7 +2897,7 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
     @app.get("/api/hardware/speed-matrix")
     def api_hardware_speed_matrix(model_id: str = "", context_length: int = 32768):
         """Hardware-aware speed estimation table tailored to THIS machine's detected GPU & RAM."""
-        hw = _hw()
+        hw = _selected_hw(_hw(), None)
         items = scan_library(store.config.model_dirs, hw, downloads.list_tasks())
         st = supervisor.status()
         target = None
@@ -2549,7 +2922,7 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
                 "max_context": 262144,
             }
         gpus = hw.get("gpus") or []
-        gpu_name = str(gpus[0].get("name") or "CPU") if gpus else "CPU"
+        gpu_name = " + ".join(str(card.get("name") or "GPU") for card in gpus) or "CPU"
         modes = estimate_mode_speeds(target, hw, context_length=context_length)
         return {
             "gpu_name": gpu_name,
@@ -2564,13 +2937,18 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
 
     @app.post("/api/runtime/benchmark")
     async def api_runtime_benchmark():
-        """Run a fast real 48-token streaming benchmark against the currently loaded model on THIS GPU."""
+        """Measure the active slot. Only the engine may report decoder throughput."""
         st = supervisor.status()
         if st["status"] != "ready" or not st.get("backend_url"):
             raise HTTPException(status_code=400, detail="当前尚未加载模型，请先加载一个模型再运行本机实测测速。")
-        hw = _hw(force=True)
-        gpus = hw.get("gpus") or []
-        gpu_name = str(gpus[0].get("name") or "CPU") if gpus else "CPU"
+        # Labels describe the slot's selected device pool, not measured per-card load.
+        # Prefer the launch snapshot. A fresh inventory may have different card indices.
+        cards = (st.get("model") or {}).get("host_cards")
+        if cards is None:
+            cards = _selected_hw(_hw(force=True), st.get("gpu_ids")).get("gpus") or []
+        elif not cards and (st.get("model") or {}).get("is_apple_silicon"):
+            cards = [{"name": st["model"].get("host_gpu_name") or "Apple Silicon"}]
+        gpu_name = " + ".join(str(card.get("name") or "GPU") for card in cards) or "CPU"
         url = f"{st['backend_url']}/v1/chat/completions"
         payload = {
             "model": st["served_model_id"],
@@ -2578,57 +2956,43 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
             "max_tokens": 64,
             "temperature": 0.2,
             "stream": True,
+            "stream_options": {"include_usage": True},
         }
         client = _get_local_http()
         t0 = time.perf_counter()
         first_t: float | None = None
-        toks = 0
-        reported_tps = 0.0
-        buf = b""
+        stats = CompletionStats(0)
+        done = False
         try:
             async with client.stream("POST", url, json=payload) as r:
                 if r.status_code >= 400:
-                    err_body = (await r.aread()).decode("utf-8", errors="replace")[:300]
-                    raise HTTPException(status_code=502, detail=f"实测测速失败 (HTTP {r.status_code}): {err_body}")
-                async for chunk in r.aiter_bytes():
-                    if not chunk:
+                    raise HTTPException(status_code=502, detail=f"测速请求失败 (HTTP {r.status_code})。")
+                async for line in r.aiter_lines():
+                    if not line.startswith("data:"):
                         continue
-                    buf += chunk
-                    while b"\n" in buf:
-                        line, buf = buf.split(b"\n", 1)
-                        line = line.strip()
-                        if not line.startswith(b"data:"):
-                            continue
-                        raw = line[5:].strip()
-                        if not raw or raw == b"[DONE]":
-                            continue
-                        try:
-                            ev = json.loads(raw.decode("utf-8", errors="replace"))
-                        except Exception:
-                            continue
-                        tim = ev.get("timings")
-                        if isinstance(tim, dict) and tim.get("predicted_per_second"):
-                            reported_tps = float(tim["predicted_per_second"])
-                        usage = ev.get("usage")
-                        if isinstance(usage, dict) and usage.get("completion_tokens"):
-                            toks = max(toks, int(usage["completion_tokens"]))
-                        choices = ev.get("choices") or []
-                        if choices and isinstance(choices[0], dict):
-                            delta = choices[0].get("delta") or {}
-                            if delta.get("content") or delta.get("reasoning_content"):
-                                if first_t is None:
-                                    first_t = time.perf_counter()
-                                toks += 1
+                    raw = line[5:].strip()
+                    if raw == "[DONE]":
+                        done = True
+                        break
+                    if not raw:
+                        continue
+                    try:
+                        event = json.loads(raw)
+                    except ValueError:
+                        raise HTTPException(status_code=502, detail="测速响应不完整，请重试。")
+                    if stats.observe(event):
+                        first_t = time.perf_counter()
         except HTTPException:
             raise
-        except Exception as e:
-            raise HTTPException(status_code=502, detail=f"实测测速连接异常: {e}")
-
-        t_end = time.perf_counter()
-        elapsed_s = max(0.05, t_end - t0)
-        gen_s = max(0.05, (t_end - first_t) if first_t else elapsed_s)
-        tps = round(reported_tps if reported_tps > 0 else (toks / gen_s), 1)
-        ttft_ms = round(((first_t - t0) * 1000.0) if first_t else (elapsed_s * 1000.0), 1)
+        except httpx.HTTPError as e:
+            raise HTTPException(status_code=502, detail="无法连接当前推理服务，请重试。") from e
+        if stats.error or first_t is None or not stats.output or not (done or stats.finished):
+            raise HTTPException(status_code=502, detail="模型没有完成有效输出，无法测速。")
+        if stats.tokens < 4:
+            raise HTTPException(status_code=502, detail="后端未提供足够的输出 token 计数，无法计算速度。")
+        elapsed_s = max(1e-6, time.perf_counter() - t0)
+        tokens_per_second = stats.tps or stats.tokens / elapsed_s
+        ttft_ms = round((first_t - t0) * 1000, 1)
         return {
             "ok": True,
             "gpu_name": gpu_name,
@@ -2636,9 +3000,11 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
             "engine_id": st["engine_id"],
             "engine_label": st.get("engine_label") or engine_display_name(st["engine_id"]),
             "context_length": st.get("context_length") or 32768,
-            "tps": tps,
+            "tps": round(tokens_per_second, 1),
+            "tps_source": "engine" if stats.tps else "end_to_end",
+            "gpu_indices": [card["index"] for card in cards if card.get("index") is not None],
             "ttft_ms": ttft_ms,
-            "completion_tokens": toks,
+            "completion_tokens": stats.tokens,
             "elapsed_s": round(elapsed_s, 2),
             "measured_at": time.time(),
         }
@@ -2741,6 +3107,8 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
         format_filter: str = "all",
         vendor: str = "all",
     ):
+        if source not in {"modelscope", "github", "huggingface"}:
+            raise HTTPException(status_code=400, detail="请选择可用的模型来源。")
         try:
             hw = _hw()
             if source == "modelscope":
@@ -2767,8 +3135,9 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
                 format_filter=format_filter,
                 vendor=vendor,
             )
-        except Exception as e:
-            raise HTTPException(status_code=502, detail=f"Hub search error ({source}): {e}")
+        except Exception:
+            # Upstream exceptions may contain mirror URLs, queries or tokens.
+            raise HTTPException(status_code=502, detail="暂时无法查询模型库，请稍后重试。") from None
 
     @app.post("/api/hub/quick-download")
     def api_hub_quick_download(req: QuickDownloadRequest):
@@ -2836,6 +3205,8 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
             }
         except HTTPException:
             raise
+        except AuxiliaryWeightError as e:
+            raise HTTPException(409, detail=str(e)) from None
         except Exception as e:
             raise HTTPException(status_code=502, detail=f"Quick download failed ({src}/{repo}): {e}")
 
@@ -2862,16 +3233,19 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
     @app.post("/api/downloads")
     def api_start_download(req: DownloadStartRequest):
         dest = req.dest_dir or store.config.download_dir
-        return downloads.start(
-            source=req.source,
-            repo_id=req.repo_id,
-            filename=req.filename,
-            url=req.url,
-            dest_dir=dest,
-            total_bytes=req.total_bytes,
-            expected_sha256=req.expected_sha256,
-            avatar_url=req.avatar_url,
-        )
+        try:
+            return downloads.start(
+                source=req.source,
+                repo_id=req.repo_id,
+                filename=req.filename,
+                url=req.url,
+                dest_dir=dest,
+                total_bytes=req.total_bytes,
+                expected_sha256=req.expected_sha256,
+                avatar_url=req.avatar_url,
+            )
+        except AuxiliaryWeightError as e:
+            raise HTTPException(409, detail=str(e)) from None
 
     @app.post("/api/downloads/{task_id}/cancel")
     def api_cancel_download(task_id: str):
@@ -2882,7 +3256,10 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
 
     @app.post("/api/downloads/{task_id}/retry")
     def api_retry_download(task_id: str):
-        res = downloads.retry(task_id)
+        try:
+            res = downloads.retry(task_id)
+        except AuxiliaryWeightError as e:
+            raise HTTPException(409, detail=str(e)) from None
         if not res:
             raise HTTPException(status_code=404, detail="Download task not found")
         return res
@@ -2939,26 +3316,30 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
 
     @app.post("/api/gateway/keys")
     def api_gateway_create_key(req: ApiKeyCreateRequest):
-        name = (req.name or "").strip()[:40] or f"API 密钥 #{len(store.config.api_keys or []) + 1}"
-        entry = {
-            "id": uuid.uuid4().hex[:10],
-            "name": name,
-            "key": "sk-cvllm-" + secrets.token_hex(12),
-            "created_at": time.time(),
-        }
-        cur = [k for k in (store.config.api_keys or []) if isinstance(k, dict)]
-        cur.insert(0, entry)
-        store.update({"api_keys": cur[:32]})
-        return {"ok": True, "key": entry, "keys": cur[:32]}
+        with store.locked():
+            name = (req.name or "").strip()[:40] or f"API 密钥 #{len(store.config.api_keys or []) + 1}"
+            entry = {
+                "id": uuid.uuid4().hex[:10],
+                "name": name,
+                "key": "sk-cvllm-" + secrets.token_hex(12),
+                "created_at": time.time(),
+            }
+            cur = [k for k in (store.config.api_keys or []) if isinstance(k, dict)]
+            if len(cur) >= 32:
+                raise HTTPException(status_code=409, detail="最多可保存 32 个设备密钥，请先移除一个未用密钥。")
+            cur.insert(0, entry)
+            store.update({"api_keys": cur})
+            return {"ok": True, "key": entry, "keys": cur}
 
     @app.delete("/api/gateway/keys/{key_id}")
     def api_gateway_delete_key(key_id: str):
-        before = [k for k in (store.config.api_keys or []) if isinstance(k, dict)]
-        cur = [k for k in before if str(k.get("id")) != key_id]
-        if len(cur) == len(before):
-            raise HTTPException(status_code=404, detail="API key not found")
-        store.update({"api_keys": cur})
-        return {"ok": True, "keys": cur}
+        with store.locked():
+            before = [k for k in (store.config.api_keys or []) if isinstance(k, dict)]
+            cur = [k for k in before if str(k.get("id")) != key_id]
+            if len(cur) == len(before):
+                raise HTTPException(status_code=404, detail="API key not found")
+            store.update({"api_keys": cur})
+            return {"ok": True, "keys": cur}
 
     # ---------------- Unified OpenAI & Anthropic Gateway ----------------
 
@@ -2984,6 +3365,20 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
             st = supervisor.status()
             if st.get("status") == "ready" and st.get("served_model_id"):
                 ready_list = [st]
+        # A catalog ID can route to several active instances. Only advertise
+        # no-thinking template support if every destination was validated.
+        # Requested presets alone are unreliable after automatic fallback.
+        direct_answer: dict[str, bool] = {}
+        for item in ready_list:
+            model_id = item.get("served_model_id")
+            if not isinstance(model_id, str) or not model_id:
+                continue
+            direct_answer[model_id] = (
+                direct_answer.get(model_id, True)
+                and item.get("engine_id") == "standard"
+                and item.get("backend_name") == "llama.cpp"
+                and bool(re.search(r"(?:^|[/-])qwen3[.]6-35b-a3b(?:[-_.]|$)", model_id, re.I))
+            )
         for slot in ready_list:
             sid = slot.get("served_model_id")
             if not sid or sid in seen_ids:
@@ -2994,6 +3389,7 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
                 "object": "model",
                 "created": int(slot.get("ready_at") or time.time()),
                 "owned_by": f"cosmicvllm:{slot.get('engine_id') or 'cosmic'}",
+                "cosmic_direct_answer": direct_answer.get(sid, False),
                 "capability": "chat",
                 "context_length": ctx,
                 "max_model_len": ctx,
@@ -3007,6 +3403,12 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
                 data.append(mm)
                 seen_ids.add(mm["id"])
         return {"object": "list", "data": data}
+
+    async def _until_response(request: Request, task_id: str, started: float, query):
+        from .upstream import while_connected
+        def disconnected() -> None:
+            _task_finish(task_id, 499, (time.perf_counter() - started) * 1000, error="client_disconnected")
+        return await while_connected(request, query, disconnected)
 
     def _ready_route(request: Request, requested_model: str) -> dict[str, Any]:
         slot_id = request.headers.get("x-cosmic-slot", "").strip()
@@ -3059,7 +3461,7 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
         if not stream:
             try:
                 client = _get_local_http()
-                r = await client.post(url, json=body)
+                r = await _until_response(request, task_id, t0, client.post(url, json=body))
             except httpx.HTTPError as e:
                 dt_ms = round((time.perf_counter() - t0) * 1000, 1)
                 _task_finish(task_id, 502, dt_ms, error=str(e))
@@ -3108,7 +3510,7 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
         client = _get_local_http()
         try:
             req_out = client.build_request("POST", url, json=body)
-            upstream_resp = await client.send(req_out, stream=True)
+            upstream_resp = await _until_response(request, task_id, t0, client.send(req_out, stream=True))
         except httpx.HTTPError as e:
             dt_ms = round((time.perf_counter() - t0) * 1000, 1)
             _task_finish(task_id, 502, dt_ms, error=str(e))
@@ -3133,13 +3535,16 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
             return JSONResponse(status_code=upstream_resp.status_code, content=err_json)
 
         async def event_stream():
+            from .stream_usage import CompletionStream
+
+            def stream_error(message: str) -> bytes:
+                payload = json.dumps({"error": {"message": message, "type": "stream_error"}}, ensure_ascii=False)
+                return f"data: {payload}\n\n".encode("utf-8")
+
             first_t = None
             status_code = upstream_resp.status_code
-            tok_count = 0
-            prompt_tok_count = est_prompt_tokens
-            reported_tps = 0.0
+            metrics = CompletionStream(est_prompt_tokens)
             err_text = ""
-            sse_buf = b""
             sent_prefill_hint = False
             is_cosmic_bot_caller = "Cosmic Bot" in source_label
             aiter = upstream_resp.aiter_bytes().__aiter__()
@@ -3198,72 +3603,41 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
                     try:
                         chunk = next_task.result()
                     except StopAsyncIteration:
+                        chunk = b""
                         next_task = None
+                    wire = metrics.feed(chunk, eof=next_task is None)
+                    if metrics.first and first_t is None:
+                        first_t = time.perf_counter()
+                        _task_tick(task_id, first_token=True)
+                    if metrics.error:
+                        status_code, err_text = 502, "推理流返回错误"
+                    elif metrics.failure:
+                        status_code, err_text = 502, metrics.failure
+                        # The HTTP headers are committed. Report failure in-band before [DONE].
+                        failure = stream_error(err_text)
+                        if metrics.done:
+                            wire = failure + wire
+                        else:
+                            if wire and not wire.endswith((b"\n\n", b"\r\n\r\n")):
+                                wire += b"\n\n"
+                            wire += failure + b"data: [DONE]\n\n"
+                    if next_task is not None and not (metrics.done or metrics.failure):
+                        next_task = asyncio.ensure_future(aiter.__anext__())
+                    if wire:
+                        yield wire
+                    if metrics.done or metrics.failure:
                         break
-                    next_task = asyncio.ensure_future(aiter.__anext__())
-                    if not chunk:
-                        continue
-                    # Accurately track TTFT, prompt/completion tokens, and llama.cpp timings without altering wire bytes
-                    sse_buf += chunk
-                    while b"\n" in sse_buf:
-                        line, sse_buf = sse_buf.split(b"\n", 1)
-                        sline = line.strip()
-                        if not sline.startswith(b"data:"):
-                            continue
-                        raw = sline[5:].strip()
-                        if not raw or raw == b"[DONE]":
-                            continue
-                        try:
-                            ev = json.loads(raw.decode("utf-8", errors="replace"))
-                        except Exception:
-                            continue
-                        tim = ev.get("timings")
-                        if isinstance(tim, dict):
-                            if tim.get("predicted_per_second"):
-                                reported_tps = float(tim["predicted_per_second"])
-                            if tim.get("prompt_n"):
-                                prompt_tok_count = int(tim["prompt_n"])
-                            if tim.get("predicted_n"):
-                                tok_count = max(tok_count, int(tim["predicted_n"]))
-                        usage = ev.get("usage")
-                        if isinstance(usage, dict):
-                            if usage.get("prompt_tokens"):
-                                prompt_tok_count = int(usage["prompt_tokens"])
-                            if usage.get("completion_tokens"):
-                                tok_count = max(tok_count, int(usage["completion_tokens"]))
-                        choices = ev.get("choices") or []
-                        if choices and isinstance(choices[0], dict):
-                            delta = choices[0].get("delta") or {}
-                            if delta.get("content") or delta.get("reasoning_content") or delta.get("tool_calls"):
-                                if first_t is None:
-                                    first_t = time.perf_counter()
-                                    _task_tick(task_id, tokens_delta=0, first_token=True)
-                                tok_count += 1
-                                _task_tick(task_id, tokens_delta=1)
-                    yield chunk
             except asyncio.CancelledError:
                 status_code = 499
                 err_text = "客户端主动取消生成"
                 raise
-            except (httpx.HTTPError, Exception) as e:
+            except Exception:
                 status_code = 502
-                err_text = str(e) or type(e).__name__
-                err_payload = json.dumps(
-                    {"error": {"message": f"推理流中断: {err_text}", "type": "stream_error"}},
-                    ensure_ascii=False,
-                )
-                yield f"data: {err_payload}\n\ndata: [DONE]\n\n".encode("utf-8")
+                err_text = "推理流中断，请检查引擎状态后重试。"
+                if not metrics.error:
+                    yield stream_error(err_text) + b"data: [DONE]\n\n"
             finally:
-                if next_task is not None and not next_task.done():
-                    next_task.cancel()
-                    try:
-                        await next_task
-                    except (asyncio.CancelledError, StopAsyncIteration, Exception):
-                        pass
-                try:
-                    await upstream_resp.aclose()
-                except Exception:
-                    pass
+                await close_stream(upstream_resp, next_task)
                 dt_ms = round((time.perf_counter() - t0) * 1000, 1)
                 ttft_ms = round((first_t - t0) * 1000, 1) if first_t else None
                 _task_finish(
@@ -3271,9 +3645,9 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
                     status_code,
                     dt_ms,
                     ttft_ms=ttft_ms,
-                    tokens=tok_count,
-                    prompt_tokens=prompt_tok_count,
-                    tps=reported_tps,
+                    tokens=metrics.tokens,
+                    prompt_tokens=metrics.prompt_tokens,
+                    tps=metrics.tps,
                     error=err_text,
                 )
 
@@ -3315,7 +3689,7 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
             if want_stream:
                 try:
                     req_out = client.build_request("POST", url, json=body)
-                    upstream_resp = await client.send(req_out, stream=True)
+                    upstream_resp = await _until_response(request, task_id, t0, client.send(req_out, stream=True))
                 except httpx.HTTPError as e:
                     _task_finish(task_id, 502, (time.perf_counter() - t0) * 1000, error=str(e))
                     return JSONResponse(status_code=502, content={"error": {"type": "backend_error", "message": str(e)}})
@@ -3342,14 +3716,15 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
                                     toks += n_ev
                                     _task_tick(task_id, tokens_delta=n_ev)
                                 yield chunk
-                    except (httpx.HTTPError, Exception) as e:
+                    except asyncio.CancelledError:
+                        st_code = 499
+                        err_t = "客户端主动取消生成"
+                        raise
+                    except Exception as e:
                         st_code = 502
                         err_t = str(e)
                     finally:
-                        try:
-                            await upstream_resp.aclose()
-                        except Exception:
-                            pass
+                        await close_stream(upstream_resp)
                         _task_finish(
                             task_id,
                             st_code,
@@ -3362,7 +3737,7 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
 
                 return StreamingResponse(passthrough(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
             try:
-                r = await client.post(url, json=body)
+                r = await _until_response(request, task_id, t0, client.post(url, json=body))
             except httpx.HTTPError as e:
                 _task_finish(task_id, 502, (time.perf_counter() - t0) * 1000, error=str(e))
                 return JSONResponse(status_code=502, content={"error": {"type": "backend_error", "message": str(e)}})
@@ -3464,7 +3839,7 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
 
         client = _get_local_http()
         try:
-            r = await client.post(f"{st['backend_url']}/v1/chat/completions", json=oai_payload)
+            r = await _until_response(request, task_id, t0, client.post(f"{st['backend_url']}/v1/chat/completions", json=oai_payload))
         except httpx.HTTPError as e:
             _task_finish(task_id, 502, (time.perf_counter() - t0) * 1000, error=str(e))
             raise HTTPException(status_code=502, detail=f"推理核心连接中断: {e}")

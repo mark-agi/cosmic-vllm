@@ -48,9 +48,9 @@ PUBLIC_ENGINE_ALIAS: dict[str, str] = {
 }
 
 PUBLIC_ENGINE_LABELS: dict[str, str] = {
-    "cosmic_turbo": "超极速模式",
-    "cosmic_compress": "适中模式",
-    "cosmic_universe": "超级压缩模式",
+    "cosmic_turbo": "极速模式",
+    "cosmic_compress": "中档模式",
+    "cosmic_universe": "极致模式",
     "standard": "llama.cpp 官方推理",
     "vllm": "vLLM 官方推理",
     "cosmic_hyper": "单卡极限工具",
@@ -82,7 +82,7 @@ def get_performance_modes(edition: str | None = None) -> list[dict[str, Any]]:
     return [
         {
             "id": "max_speed",
-            "name": "超极速模式",
+            "name": "极速模式",
             "en_name": "Ultra Speed",
             "target_tps": "持续生成优先",
             "tagline": "针对持续生成优化，请实测首字等待时间",
@@ -91,19 +91,19 @@ def get_performance_modes(edition: str | None = None) -> list[dict[str, Any]]:
         },
         {
             "id": "balanced",
-            "name": "适中模式",
+            "name": "中档模式",
             "en_name": "Balanced + Compress",
-            "target_tps": "有点压缩 · 速度依然很快",
-            "tagline": "兼顾高出字速度与智能显存压缩，适合长上下文与大模型",
+            "target_tps": "交互与模型规模并重",
+            "tagline": "优先兼顾模型规模和交互速度",
             "preferred_engines": ["cosmic_compress", "cosmic_turbo", "standard", "vllm"],
             "defaults": {"context_length": 65536, "kv_cache": "q4_0", "speculative": True},
         },
         {
             "id": "memory_tier",
-            "name": "超级压缩模式",
+            "name": "极致模式",
             "en_name": "Super Compression",
             "target_tps": "优先降低显存占用",
-            "tagline": "按模型选择缓存和预填充参数，实际占用取决于后端、量化和上下文",
+            "tagline": "优先选择能容纳的更大模型，可使用系统内存",
             "preferred_engines": (
                 ["cosmic_universe", "cosmic_compress", "standard"]
                 if ed != "macos"
@@ -165,7 +165,7 @@ def detect_all_engines(cfg: CosmicConfig, edition: str | None = None) -> list[di
             {
                 "id": "cosmic_turbo",
                 "group": "tier",
-                "name": "超极速模式",
+                "name": "极速模式",
                 "role": "统一内存推理",
                 "description": "通过 Apple Silicon 本地推理核心生成，速度取决于模型和内存。",
                 "available": mac_turbo_ok,
@@ -187,8 +187,8 @@ def detect_all_engines(cfg: CosmicConfig, edition: str | None = None) -> list[di
             {
                 "id": "cosmic_compress",
                 "group": "tier",
-                "name": "适中模式",
-                "role": "有点压缩 · 速度依然很快",
+                "name": "中档模式",
+                "role": "交互与模型规模并重",
                 "description": "兼顾高速度与 4-bit KV 省内存压缩，适合长上下文与大模型。",
                 "available": mac_turbo_ok,
                 "bundled": has_mac_mlx,
@@ -209,9 +209,9 @@ def detect_all_engines(cfg: CosmicConfig, edition: str | None = None) -> list[di
             {
                 "id": "cosmic_universe",
                 "group": "tier",
-                "name": "超级压缩模式",
+                "name": "极致模式",
                 "role": "统一内存压缩",
-                "description": "与适中模式共用 Apple 核心，磁盘分层取决于核心版本、模型和内存。",
+                "description": "与中档模式共用 Apple 核心，磁盘分层取决于核心版本、模型和内存。",
                 "available": mac_turbo_ok,
                 "bundled": has_mac_mlx,
                 "runtime_tier": mac_turbo_tier,
@@ -298,7 +298,7 @@ def detect_all_engines(cfg: CosmicConfig, edition: str | None = None) -> list[di
         {
             "id": "cosmic_turbo",
             "group": "tier",
-            "name": "超极速模式",
+            "name": "极速模式",
             "role": "优先持续生成速度",
             "description": "优先提高持续生成吞吐，首字用时可能较长。",
             "available": turbo_ok,
@@ -320,8 +320,8 @@ def detect_all_engines(cfg: CosmicConfig, edition: str | None = None) -> list[di
         {
             "id": "cosmic_compress",
             "group": "tier",
-            "name": "适中模式",
-            "role": "有点压缩 · 速度依然很快",
+            "name": "中档模式",
+            "role": "交互与模型规模并重",
             "description": "兼顾高出字速度与 Q4/Q8 智能显存压缩，轻松装下更大模型与长上下文。",
             "available": comp_ok,
             "bundled": comp_ok,
@@ -342,8 +342,8 @@ def detect_all_engines(cfg: CosmicConfig, edition: str | None = None) -> list[di
         {
             "id": "cosmic_universe",
             "group": "tier",
-            "name": "超级压缩模式",
-            "role": "按权重选择巨模或压缩专核" if has_kt else "与适中模式共用压缩引擎，限制预填充批量以节省显存",
+            "name": "极致模式",
+            "role": "按权重选择巨模或压缩专核" if has_kt else "与中档模式共用压缩引擎，限制预填充批量以节省显存",
             "description": "仅支持匹配的模型和量化。共用压缩引擎时限制预填充批量，缓存精度取决于模型。",
             "available": uni_ok,
             "available_on_edition": True,
@@ -539,11 +539,20 @@ def pick_engine_for_model(model: dict[str, Any], mode: str, requested_engine: st
             if avail[tier] and _compression_issue(tier, model, bins):
                 avail[tier] = False
         if has_volta:
-            if avail["cosmic_compress"] and (model.get("is_moe") or float(model.get("size_gib") or 0) >= 12):
+            vf = bins.get("volta_vf")
+            if not (resolve_edition() == "linux" and cfg.volta_revive_enabled and vf and os.path.isfile(vf)):
+                avail["cosmic_turbo"] = False
+            if mode == "memory_tier" and avail["cosmic_universe"]:
+                return "cosmic_universe"
+            if avail["cosmic_compress"] and (mode != "max_speed" or not avail["cosmic_turbo"]):
                 return "cosmic_compress"
-            if avail["standard"]:
-                return "standard"
-            avail["cosmic_turbo"] = False
+            if not any(avail[t] for t in ("cosmic_compress", "cosmic_universe", "cosmic_turbo")):
+                raise RuntimeError("V100 未匹配可用专核。请在「引擎与硬件」检查 Volta 兼容组件和模型支持范围。")
+        # A compatibility runtime is a separate, manual choice on CUDA hosts.
+        if not is_mac and (model.get("host_cards") or model.get("host_gpu_available")):
+            avail["standard"] = False
+        elif not model.get("host_cards") and not model.get("is_moe") and avail["standard"]:
+            return "standard"
 
     low = (model.get("name", "") + " " + model.get("path", "")).lower()
     is_moe = bool(model.get("is_moe"))
@@ -558,6 +567,8 @@ def pick_engine_for_model(model: dict[str, Any], mode: str, requested_engine: st
         raise RuntimeError("请先在「引擎与硬件」页一键部署「Cosmic 苹果极速引擎」，即可直接运行该苹果生态模型权重！")
 
     if fmt == "safetensors":
+        if avail["cosmic_turbo"] and not _uses_volta(model):
+            return "cosmic_turbo"
         if avail["vllm"]:
             return "vllm"
         if avail["cosmic_turbo"]:
@@ -567,11 +578,8 @@ def pick_engine_for_model(model: dict[str, Any], mode: str, requested_engine: st
         raise RuntimeError("未安装支持 Safetensors 目录格式的运行核心（请先在「引擎与硬件」页一键部署「原装 vLLM」，或下载 GGUF 模型直接运行）")
 
     is_compress_flagship = bool(re.search(r"flash[-_ ]next", low)) or "deepseek-v4.1" in low or "deepseekv4.1" in low
-    is_qwen36_moe = "qwen3.6-35b" in low or "35b-a3b" in low
-    is_gemma_e = "gemma-4-e2b" in low or "gemma-4-e4b" in low
-
-    if is_gemma_e and avail["standard"]:
-        return "standard"
+    if mode == "memory_tier" and avail["cosmic_universe"]:
+        return "cosmic_universe"
 
     if size_gib >= 200 and avail.get("cosmic_universe"):
         return "cosmic_universe"
@@ -579,30 +587,38 @@ def pick_engine_for_model(model: dict[str, Any], mode: str, requested_engine: st
     if is_compress_flagship and avail["cosmic_compress"]:
         return "cosmic_compress"
 
-    if mode == "max_speed":
-        if is_moe and avail["cosmic_turbo"]:
-            return "cosmic_turbo"
-        if avail["standard"]:
-            return "standard"
-    elif mode == "memory_tier":
-        if avail.get("cosmic_universe"):
-            return "cosmic_universe"
-        if avail["cosmic_compress"]:
+    # Align Auto with the measured single-card Qwen 3.6 offload route.
+    # Explicit choices and Volta were resolved above. A missing memory
+    # reading is not evidence that a model will spill into host RAM.
+    cards = model.get("host_cards") or []
+    if (fmt == "gguf" and mode in ("max_speed", "balanced") and is_moe
+            and resolve_edition() == "linux" and len(cards) == 1 and avail["cosmic_compress"]
+            and _match_strata_model(model) == ("qwen36", "ud-q4_k_xl", False)
+            and 0 < size_gib < math.inf and cards[0].get("vram_free_mib") is not None):
+        from ..quickstart import _placement
+
+        free_ram = model.get("host_free_ram_gib")
+        ctx = model.get("planning_context") or 4096
+        if free_ram is not None and cards[0].get("index") is not None:
+            fit = _placement(cards, {"ram": {"available_gib": free_ram}}, model, mode, ctx)
+            if fit is None:
+                raise ValueError("可用显存或系统内存不足，请缩短上下文或释放资源后重试。")
+            if not fit["resident"]:
+                return "cosmic_compress"
+        elif 0 < float(cards[0]["vram_free_mib"]) < size_gib * 1024:
             return "cosmic_compress"
-        if avail["standard"]:
-            return "standard"
-    else:
-        if is_qwen36_moe and avail["cosmic_turbo"]:
-            return "cosmic_turbo"
-        if is_moe and avail["cosmic_turbo"]:
-            return "cosmic_turbo"
-        if avail["standard"]:
-            return "standard"
+
+    if mode == "max_speed" and avail["cosmic_turbo"]:
+        return "cosmic_turbo"
+    if mode in ("balanced", "memory_tier") and avail["cosmic_compress"]:
+        return "cosmic_compress"
+    if mode == "memory_tier" and not model.get("host_cards") and avail["standard"]:
+        return "standard"
 
     for eid in ENGINE_ORDER:
         if avail.get(eid):
             return eid
-    raise RuntimeError("本机未检测到可用推理运行核心，请前往「硬件」页一键部署标准核心。")
+    raise RuntimeError("尚无适配该模型的专核，请到「引擎与硬件」检查安装及模型兼容性。")
 
 
 def _configure_turbo_cuda_linker(cuda: Path, env: dict[str, str]) -> None:
@@ -645,6 +661,46 @@ def _uses_volta(model: dict[str, Any]) -> bool:
     return bool(model.get("host_has_volta_gpu")) or detect_volta_gpu(str(model.get("host_gpu_name") or ""))
 
 
+def _strata_command(st_bin: str, env: dict[str, str]) -> tuple[list[str], dict[str, str]]:
+    """Use the same controller and Python interpreter for capability checks and launch."""
+    st_path = Path(st_bin)
+    st_prefix: list[str]
+    st_env = dict(env)
+    # Prevent 44s GitHub update-check timeout in China / offline environments
+    st_env.setdefault("STRATA_UPDATE_CHECK", "0")
+    if st_path.name.lower() == "strata.py":
+        # A retained local controller can require an earlier engine
+        # generation. Let that controller resolve its own manifest.
+        components = st_path.parent.parent / "components"
+        if any(p.is_file() for p in (components / "engine").glob("*/engine-component.json")):
+            st_env["STRATA_COMPONENTS_DIR"] = str(components)
+        bundled_py = st_path.parent / "python" / ("python.exe" if os.name == "nt" else "python3")
+        venv_py = st_path.parent / "python" / ("Scripts" if os.name == "nt" else "bin") / ("python.exe" if os.name == "nt" else "python3")
+        chosen_py = bundled_py if bundled_py.is_file() else (venv_py if venv_py.is_file() else None)
+        if chosen_py:
+            st_prefix = [str(chosen_py), str(st_path)]
+            st_env["PYTHONNOUSERSITE"] = "1"
+            st_env.pop("PYTHONHOME", None)
+            st_env.pop("PYTHONPATH", None)
+        else:
+            st_prefix = [sys.executable, str(st_path)]
+    elif st_path.name.lower() == "strata.cmd" and (st_path.parent.parent / "strata.py").is_file():
+        ctrl_dir = st_path.parent.parent
+        bundled_py = ctrl_dir / "python" / "python.exe"
+        venv_py = ctrl_dir / "python" / "Scripts" / "python.exe"
+        chosen_py = bundled_py if bundled_py.is_file() else (venv_py if venv_py.is_file() else None)
+        if chosen_py:
+            st_prefix = [str(chosen_py), str(ctrl_dir / "strata.py")]
+            st_env["PYTHONNOUSERSITE"] = "1"
+            st_env.pop("PYTHONHOME", None)
+            st_env.pop("PYTHONPATH", None)
+        else:
+            st_prefix = [st_bin]
+    else:
+        st_prefix = [st_bin]
+    return st_prefix, st_env
+
+
 def _compression_issue(engine: str, model: dict[str, Any], bins: dict[str, str | None]) -> str:
     """Check per-model requirements after the platform and installation checks."""
     if engine == "cosmic_universe" and resolve_edition() == "linux" and kt_server_ready(bins.get("kt")):
@@ -652,18 +708,24 @@ def _compression_issue(engine: str, model: dict[str, Any], bins: dict[str, str |
         if not issue or not dedicated_ready(bins.get("strata")):
             return issue
     if not bins.get("strata"):
-        return "适中模式专核尚未安装。"
+        return "中档模式专核尚未安装。"
     matched = _match_strata_model(model)
     if model.get("format", "gguf") != "gguf" or not matched:
         return f"{engine_display_name(engine)}不支持该模型或量化格式。"
     if matched[0] == "qwen36" and len(model.get("host_cards") or []) > 2:
         return "当前压缩专核运行 Qwen3.6-35B-A3B 只支持一张主卡和一张专家卡。"
+    if model.get("explicit_gpu_ids") and model.get("host_cards"):
+        prefix, _ = _strata_command(bins["strata"], {})
+        if not supports_parallel_switch([*prefix, "launch"], "--gpu"):
+            return "当前压缩专核不支持选卡，请升级专核后重试。"
     return ""
 
 
 def _launch_engine(model: dict[str, Any], cfg: CosmicConfig, mode: str, requested: str | None,
                    bins: dict[str, str | None],
                    installed: dict[str, dict[str, Any]] | None = None) -> tuple[str, str]:
+    if model.get("complete_shards") is False:
+        raise ValueError("模型分片不完整，请在「模型库」点「修复分片」，无需删除已有文件。")
     engine = pick_engine_for_model(model, mode, requested, cfg, bins, installed)
     explicit = to_public_engine_id(requested) if requested and requested != "auto" else None
     if explicit and engine != explicit:
@@ -683,16 +745,16 @@ def _launch_engine(model: dict[str, Any], cfg: CosmicConfig, mode: str, requeste
             vf = bins.get("volta_vf")
             if not (resolve_edition() == "linux" and cfg.volta_revive_enabled and vf and os.path.isfile(vf)):
                 reason = "当前超极速专核缺少 V100 兼容支持。"
+        if not reason and model.get("explicit_gpu_ids") and len(model.get("host_cards") or []) > 1:
+            if not supports_parallel_switch([bins["freetoken"], "serve"], "--tensor-parallel-size"):
+                reason = "当前极速专核未提供张量并行参数，请选择单卡或更新专核。"
     elif engine in ("cosmic_compress", "cosmic_universe"):
         reason = _compression_issue(engine, model, bins)
     elif engine == "standard" and not explicit and fmt == "gguf" and mode == "memory_tier":
         return engine, "当前权重或硬件未启用专用压缩后端，自动选择原生 GGUF 核心。"
     if not reason:
         return engine, ""
-    if not explicit and fmt == "gguf" and gguf_core_ready(bins.get("llamacpp")):
-        return "standard", reason + "自动选择原生 GGUF 核心。"
-    hint = "请选择兼容的原装 llama.cpp 引擎。" if fmt == "gguf" else "请检查引擎和模型格式。"
-    raise ValueError(reason + hint)
+    raise ValueError(reason)
 
 
 def _estimate_kv_gib(
@@ -720,6 +782,15 @@ def _strata_kv(family: str, engine: str, kv: str) -> str:
     if engine == "cosmic_universe" or kv in ("iso3", "q4_0", "turbo2", "turboquant_iso3", "auto"):
         return "q4_0"
     return "int8" if kv in ("iso4", "q8_0", "int8", "turboquant_iso4") else "fp16"
+
+
+def _qwen2_cache_guard(model: dict[str, Any], metadata: dict[str, Any] | None = None) -> bool:
+    """Qwen2 K outliers can collapse to empty completions under Q4_0."""
+    arch = str((metadata or {}).get("architecture") or model.get("architecture") or "").strip().lower()
+    if arch:
+        return arch == "qwen2"
+    name = str(model.get("name") or Path(str(model.get("path") or "")).name)
+    return bool(re.search(r"(?<![a-z0-9])qwen[-_. ]?2(?:[._-]5)?(?![a-z0-9])", name, re.I))
 
 
 def plan_auto_offload(
@@ -786,6 +857,12 @@ def plan_auto_offload(
     else:
         # Auto KV selection: use q4_0 when model approaches/exceeds VRAM or long context >= 32K
         kv_type = "q4_0" if (size_gib > max(usable_vram - 2.2, 0.0) or ctx >= 32768) else "q8_0"
+
+    # Apply before allocating KV memory so estimates and the native command agree.
+    protect_qwen2 = (engine_id == "standard" and kv_type in ("q4_0", "q4", "q4_1")
+                     and _qwen2_cache_guard(model, gmeta))
+    if protect_qwen2:
+        kv_type = "q8_0"
 
     # Compact compute scratch buffer avoids burning 2+ GiB on 12–16GB GPUs
     if cfg_ov.get("batch_size") is not None:
@@ -939,6 +1016,8 @@ def plan_auto_offload(
             "已按空闲显存规划分层，请留意运行中的显存占用。"
         )
 
+    if protect_qwen2 and (kv_req_low not in ("", "auto") or cfg_ov.get("kv_cache_type")):
+        warning = "为避免 Qwen2 出现乱码或空回复，已改用 Q8 缓存，模型权重不变。" + warning
     if manual_split and size_gib <= vram_for_weights:
         warning = "GPU 层数受手动限制，部分计算将交给 CPU。按当前估算模型可以完整放入显存，建议恢复自动分层。" + warning
 
@@ -1282,6 +1361,10 @@ def preview_load_plan(
              "host_free_vram_gib": sum(float(g.get("vram_free_mib") or 0.0) for g in cards) / 1024.0,
              "host_gpu_name": (cards[0].get("name") or "") if cards else ""}
     model["host_has_volta_gpu"] = _uses_volta(model)
+    model["host_free_ram_gib"] = (hw.get("ram") or {}).get("available_gib")
+    req_ctx = context_length if context_length is not None else (engine_config or {}).get("ctx_size")
+    ctx, is_max_ctx = _resolve_effective_ctx(model, req_ctx, cfg.context_length or 32768)
+    model["planning_context"] = ctx
     bins = cfg.resolved_binaries()
     installed = {x["id"]: x for x in detect_all_engines(cfg)}
     error = ""
@@ -1290,8 +1373,6 @@ def preview_load_plan(
     except (ValueError, RuntimeError) as exc:
         error = str(exc)
         engine_id = to_public_engine_id(engine_override) or "auto"
-    req_ctx = context_length if context_length is not None else (engine_config or {}).get("ctx_size")
-    ctx, is_max_ctx = _resolve_effective_ctx(model, req_ctx, cfg.context_length or 32768)
     gpus = hw.get("gpus") or []
     gpu_name = str(gpus[0].get("name") or "") if gpus else ""
     gpu_count = len(gpus)
@@ -1332,7 +1413,7 @@ def preview_load_plan(
     # Offer the same automatic choice as the service when opening a new model.
     # A manual choice in the client always wins.
     try:
-        plan["recommended_engine"], _ = _launch_engine(model, cfg, "balanced", "auto", bins, installed)
+        plan["recommended_engine"], _ = _launch_engine(model, cfg, mode, "auto", bins, installed)
     except (ValueError, RuntimeError):
         plan["recommended_engine"] = None
     match = _match_strata_model(model) if plan["backend_driver"] == "compress_core" else None
@@ -1513,9 +1594,18 @@ def _build_native_llama_cmd(
     extra_raw = str(cfg_ov.get("extra_args") or "").strip()
     if extra_raw:
         try:
-            cmd += shlex.split(extra_raw, posix=(os.name != "nt"))
-        except Exception:
-            cmd += extra_raw.split()
+            extra = shlex.split(extra_raw, posix=(os.name != "nt"))
+        except ValueError:
+            extra = extra_raw.split()
+        if _qwen2_cache_guard(model):
+            for i, arg in enumerate(extra):
+                flag, sep, value = arg.strip("\\\"'").partition("=")
+                if flag not in ("--cache-type-k", "-ctk"):
+                    continue
+                value = value if sep else extra[i + 1] if i + 1 < len(extra) else ""
+                if value.strip("\\\"'").lower() in ("q4_0", "q4_1", "q4"):
+                    raise ValueError("Qwen2 使用 Q4 键缓存会导致乱码或空回复，请删除额外的 -ctk 参数或改用 Q8。")
+        cmd += extra
 
     profile_name = {
         "cosmic_turbo": "turbo_moe_auto",
@@ -1899,8 +1989,10 @@ def resolve_launch_spec(
     allow_cpu_fallback: bool = False,
 ) -> EngineLaunchSpec:
     bins = cfg.resolved_binaries()
-    engine_id, fallback_reason = _launch_engine(model, cfg, mode, engine_override, bins)
     cfg_ov = engine_config or {}
+    req_ctx = context_length if context_length is not None else cfg_ov.get("ctx_size")
+    ctx, _is_max = _resolve_effective_ctx(model, req_ctx, cfg.context_length or 32768)
+    engine_id, fallback_reason = _launch_engine({**model, "planning_context": ctx}, cfg, mode, engine_override, bins)
     allow_cpu = bool(allow_cpu_fallback or cfg_ov.get("allow_cpu_fallback"))
     is_mac_ed = resolve_edition() == "macos" or bool(model.get("is_apple_silicon"))
 
@@ -1914,8 +2006,6 @@ def resolve_launch_spec(
 
     if model.get("explicit_gpu_ids") and len(model.get("host_cards") or []) > 1 and engine_id not in ("vllm", "standard", "cosmic_turbo", "cosmic_compress", "cosmic_universe"):
         raise ValueError("单卡极限工具仅支持单卡运行，多卡请选择极速档/均衡档/巨模档或原装对照引擎。")
-    req_ctx = context_length if context_length is not None else cfg_ov.get("ctx_size")
-    ctx, _is_max = _resolve_effective_ctx(model, req_ctx, cfg.context_length or 32768)
     kv = (kv_cache or ("auto" if engine_id == "cosmic_turbo" else (cfg.turboquant_preset or "q4_0"))).lower()
     use_spec = cfg.speculative_enabled if speculative is None else bool(speculative)
 
@@ -2037,8 +2127,6 @@ def resolve_launch_spec(
         ]
         ft_tp = len(cards) if pinned and len(cards) > 1 else 1
         if ft_tp > 1:
-            if not supports_parallel_switch([ft_bin, "serve"], "--tensor-parallel-size"):
-                raise ValueError("当前极速专核未提供张量并行参数，请选择单卡或原装 llama.cpp。")
             cmd += ["--tensor-parallel-size", str(ft_tp)]
         # Opt-in, measured 4K dense GGUF profile only. Keep old CLI defaults.
         single_user = False
@@ -2054,8 +2142,17 @@ def resolve_launch_spec(
                 for flag, value in profile.items():
                     cmd.extend([flag, value])
                 single_user = True
+        # Host-only experiment. The engine may decline the request at runtime
+        # if the installed CUDA copy support or expert cache is insufficient.
+        prefill_d2d = False
         if model.get("is_moe"):
             cmd += ["--moe-strategy", "auto", "--moe-cache-auto", "--kv-reserve-tokens", str(min(ctx, 32768))]
+            if (cfg_ov.get("moe_prefill_hit_d2d") is True and mode == "max_speed"
+                    and model.get("architecture") == "qwen35moe" and fmt == "gguf"
+                    and len(cards) == 1 and not _uses_volta(model) and resolve_edition() == "linux"
+                    and supports_parallel_switch([ft_bin, "serve"], "--moe-prefill-hit-d2d")):
+                cmd.append("--moe-prefill-hit-d2d")
+                prefill_d2d = True
             if mode == "memory_tier":
                 cmd += ["--embed-weights", "host"]
         if use_spec and model.get("has_mtp"):
@@ -2077,6 +2174,7 @@ def resolve_launch_spec(
                     "heterogeneous_gpus": bool(split_info and split_info["heterogeneous"]),
                     "max_memory": split_info["max_memory"] if split_info else {},
                     **({"single_user": True, "kv_capacity_tokens": 8192} if single_user else {}),
+                    **({"moe_prefill_hit_d2d_requested": True} if prefill_d2d else {}),
                     "plan_summary": ("单用户 · " if single_user else "") + f"TP {ft_tp} · {ctx // 1024}K 上下文" +
                                     (" · MTP 已请求" if use_spec and model.get("has_mtp") else ""),
                 },
@@ -2091,41 +2189,7 @@ def resolve_launch_spec(
         matched = _match_strata_model(model)
         if matched is not None:
             family, m_arg, _is_custom = matched
-            st_path = Path(st_bin)
-            st_prefix: list[str]
-            st_env = env.copy()
-            # Prevent 44s GitHub update-check timeout in China / offline environments
-            st_env.setdefault("STRATA_UPDATE_CHECK", "0")
-            if st_path.name.lower() == "strata.py":
-                # A retained local controller can require an earlier engine
-                # generation. Let that controller resolve its own manifest.
-                components = st_path.parent.parent / "components"
-                if any(p.is_file() for p in (components / "engine").glob("*/engine-component.json")):
-                    st_env["STRATA_COMPONENTS_DIR"] = str(components)
-                bundled_py = st_path.parent / "python" / ("python.exe" if os.name == "nt" else "python3")
-                venv_py = st_path.parent / "python" / ("Scripts" if os.name == "nt" else "bin") / ("python.exe" if os.name == "nt" else "python3")
-                chosen_py = bundled_py if bundled_py.is_file() else (venv_py if venv_py.is_file() else None)
-                if chosen_py:
-                    st_prefix = [str(chosen_py), str(st_path)]
-                    st_env["PYTHONNOUSERSITE"] = "1"
-                    st_env.pop("PYTHONHOME", None)
-                    st_env.pop("PYTHONPATH", None)
-                else:
-                    st_prefix = [sys.executable, str(st_path)]
-            elif st_path.name.lower() == "strata.cmd" and (st_path.parent.parent / "strata.py").is_file():
-                ctrl_dir = st_path.parent.parent
-                bundled_py = ctrl_dir / "python" / "python.exe"
-                venv_py = ctrl_dir / "python" / "Scripts" / "python.exe"
-                chosen_py = bundled_py if bundled_py.is_file() else (venv_py if venv_py.is_file() else None)
-                if chosen_py:
-                    st_prefix = [str(chosen_py), str(ctrl_dir / "strata.py")]
-                    st_env["PYTHONNOUSERSITE"] = "1"
-                    st_env.pop("PYTHONHOME", None)
-                    st_env.pop("PYTHONPATH", None)
-                else:
-                    st_prefix = [st_bin]
-            else:
-                st_prefix = [st_bin]
+            st_prefix, st_env = _strata_command(st_bin, env)
 
             target_path = os.path.dirname(model_path) if int(model.get("shards") or 1) > 1 else model_path
             ctx_k = f"{ctx // 1024}k" if ctx % 1024 == 0 else str(ctx)
@@ -2152,13 +2216,13 @@ def resolve_launch_spec(
                 cmd += ["--set", "prefill=512"]
             if cards and (pinned or (len(cards) > 1 and "CUDA_VISIBLE_DEVICES" not in st_env)):
                 if not supports_parallel_switch([*st_prefix, "launch"], "--gpu"):
-                    raise ValueError("当前压缩专核不支持选卡，请升级专核或使用原装 llama.cpp。")
+                    raise ValueError("当前压缩专核不支持选卡，请升级专核后重试。")
                 cmd += ["--gpu", ",".join(str(g["index"]) for g in cards)]
             if use_spec:
                 cmd += ["--drafting", "auto"]
             else:
                 cmd += ["--drafting", "off"]
-            tier_label = "超级压缩模式" if engine_id == "cosmic_universe" else "适中模式"
+            tier_label = "极致模式" if engine_id == "cosmic_universe" else "中档模式"
             return _maybe_wrap_volta_vf(
                 EngineLaunchSpec(
                     engine_id=engine_id,

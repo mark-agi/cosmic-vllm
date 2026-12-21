@@ -11,6 +11,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import venv
@@ -210,14 +211,27 @@ def _parse_xlsx_rows(raw: bytes) -> list[dict[str, str]]:
         if not sheet_name:
             raise ValueError("Excel 文件中未找到有效工作表")
         root = ET.fromstring(zf.read(sheet_name))
-        matrix: list[list[str]] = []
+        matrix: list[dict[int, str]] = []
         for row_el in root.iter():
             if not (row_el.tag.endswith("}row") or row_el.tag == "row"):
                 continue
-            row_vals: list[str] = []
+            row_vals: dict[int, str] = {}
+            col = -1
             for cell in row_el:
                 if not (cell.tag.endswith("}c") or cell.tag == "c"):
                     continue
+                # OOXML omits empty cells. Never shift an answer into a missing column.
+                ref = cell.get("r")
+                if ref:
+                    match = re.fullmatch(r"([A-Za-z]{1,3})[1-9][0-9]*", ref)
+                    if not match:
+                        raise ValueError(f"Excel 单元格坐标无效：{ref}")
+                    col = 0
+                    for letter in match[1].upper():
+                        col = col * 26 + ord(letter) - ord("A") + 1
+                    col -= 1
+                else:
+                    col += 1
                 ctype = cell.attrib.get("t", "")
                 val = ""
                 if ctype == "s":
@@ -230,22 +244,21 @@ def _parse_xlsx_rows(raw: bytes) -> list[dict[str, str]]:
                 else:
                     v_el = next((c for c in cell if c.tag.endswith("}v") or c.tag == "v"), None)
                     val = (v_el.text or "") if v_el is not None else ""
-                row_vals.append(val.strip())
-            if any(row_vals):
+                row_vals[col] = val.strip()
+            if any(row_vals.values()):
                 matrix.append(row_vals)
     if len(matrix) < 2:
         return []
-    headers = [h.strip() or f"col_{i}" for i, h in enumerate(matrix[0])]
+    headers = {i: h or f"col_{i}" for i, h in matrix[0].items()}
     out: list[dict[str, str]] = []
     for row in matrix[1:]:
-        rec = {headers[i]: (row[i] if i < len(row) else "") for i in range(len(headers))}
+        rec = {name: row.get(i, "") for i, name in headers.items()}
         if any(v.strip() for v in rec.values()):
             out.append(rec)
     return out
 
 
-def _pick_field(rec: dict[str, Any], names: tuple[str, ...]) -> str:
-    low_map = {str(k).strip().lower(): v for k, v in rec.items()}
+def _pick_field(low_map: dict[str, Any], names: tuple[str, ...]) -> str:
     for name in names:
         v = low_map.get(name)
         if v is not None and str(v).strip():
@@ -266,11 +279,17 @@ def _normalize_dataset_rows(raw_rows: list[dict[str, Any]], paradigm: str) -> li
             if not msgs:
                 pr = str(rec.get("prompt") or "")
                 msgs = [{"role": "user", "content": pr}]
-            sol = str(rec.get("solution") if rec.get("solution") is not None else rec.get("answer") or "")
+            solution = rec.get("solution") if rec.get("solution") is not None else rec.get("answer")
+            sol = str(solution) if solution is not None else ""
             out.append({"messages": msgs, "prompt": msgs[-1]["content"] if msgs else "", "solution": sol})
             continue
-        if p in OFFLINE_RL_IDS and ("chosen" in rec or "rejected_response" in rec) and ("rejected" in rec or "rejected_response" in rec):
-            out.append(rec)
+        if p in OFFLINE_RL_IDS and p != "kto" and rec.get("messages") and "rejected_response" in rec:
+            if str(rec.get("rejected_response") or "").strip():
+                out.append(rec)
+            continue
+        if p in OFFLINE_RL_IDS and p != "kto" and "chosen" in rec and "rejected" in rec and rec.get("prompt"):
+            if all(str(rec.get(key) if rec.get(key) is not None else "").strip() for key in ("chosen", "rejected")):
+                out.append(rec)
             continue
         if p == "sft" and isinstance(rec.get("messages"), list) and len(rec["messages"]) >= 2:
             out.append(rec)
@@ -279,21 +298,34 @@ def _normalize_dataset_rows(raw_rows: list[dict[str, Any]], paradigm: str) -> li
             out.append({"text": str(rec.get("text") or rec.get("content"))})
             continue
 
-        # Flexible column mapping (Chinese & English CSV / Excel / JSON)
-        prompt = _pick_field(rec, ("prompt", "instruction", "question", "input", "query", "user", "问题", "提问", "输入", "指令"))
-        sys_msg = _pick_field(rec, ("system", "system_prompt", "系统提示词", "角色"))
-        chosen = _pick_field(rec, ("chosen", "output", "response", "answer", "assistant", "completion", "回答", "标准回答", "好回答", "输出"))
-        rejected = _pick_field(rec, ("rejected", "rejected_response", "bad", "差回答", "负样本"))
-        solution = _pick_field(rec, ("solution", "gold", "label", "ground_truth", "标准答案", "答案", "answer"))
-        image = _pick_field(rec, ("image", "image_path", "images", "图片", "图像路径"))
+        # Normalize flexible headers only once per row, irrespective of the number of fields.
+        fields = {str(k).strip().lower(): v for k, v in rec.items()}
+        prompt = _pick_field(fields, ("prompt", "instruction", "question", "input", "query", "user", "问题", "提问", "输入", "指令"))
+        sys_msg = _pick_field(fields, ("system", "system_prompt", "系统提示词", "角色"))
+        chosen = _pick_field(fields, ("chosen", "output", "response", "answer", "assistant", "completion", "回答", "标准回答", "好回答", "输出"))
 
         if p == "pt":
-            txt = _pick_field(rec, ("text", "content", "document", "正文", "文本")) or "\n".join(str(v) for v in rec.values() if str(v).strip())
+            txt = _pick_field(fields, ("text", "content", "document", "正文", "文本")) or "\n".join(str(v) for v in rec.values() if str(v).strip())
             if txt:
                 out.append({"text": txt})
+        elif p == "kto":
+            # Single-response feedback must retain negative labels, including False and 0.
+            label = _pick_field(fields, ("label", "feedback", "反馈", "标签")).lower()
+            if label in {"1", "true", "赞", "点赞"}:
+                positive = True
+            elif label in {"0", "false", "踩", "点踩"}:
+                positive = False
+            else:
+                continue
+            if isinstance(rec.get("messages"), list) and len(rec["messages"]) >= 2:
+                out.append({**rec, "label": positive})
+            elif prompt and chosen:
+                messages = [{"role": "system", "content": sys_msg}] if sys_msg else []
+                messages += [{"role": "user", "content": prompt}, {"role": "assistant", "content": chosen}]
+                out.append({"messages": messages, "label": positive})
         elif p in OFFLINE_RL_IDS:
-            if prompt and chosen:
-                rej = rejected or "我不太确定，请自行查询。"
+            rej = _pick_field(fields, ("rejected", "rejected_response", "bad", "差回答", "负样本"))
+            if prompt and chosen and rej:
                 msgs: list[dict[str, str]] = []
                 if sys_msg:
                     msgs.append({"role": "system", "content": sys_msg})
@@ -308,7 +340,7 @@ def _normalize_dataset_rows(raw_rows: list[dict[str, Any]], paradigm: str) -> li
                 })
         elif p in ONLINE_RL_IDS:
             if prompt:
-                sol = solution or chosen
+                sol = _pick_field(fields, ("solution", "gold", "label", "ground_truth", "标准答案", "答案", "answer")) or chosen
                 msgs = []
                 if sys_msg:
                     msgs.append({"role": "system", "content": sys_msg})
@@ -323,6 +355,7 @@ def _normalize_dataset_rows(raw_rows: list[dict[str, Any]], paradigm: str) -> li
                 msgs.append({"role": "user", "content": u_txt})
                 msgs.append({"role": "assistant", "content": chosen})
                 entry: dict[str, Any] = {"messages": msgs}
+                image = _pick_field(fields, ("image", "image_path", "images", "图片", "图像路径"))
                 if image:
                     entry["images"] = [image]
                 out.append(entry)
@@ -344,6 +377,9 @@ def convert_and_save_dataset(
     paradigm: str = "sft",
 ) -> dict[str, Any]:
     """Convert uploaded CSV / TSV / XLSX / JSON / JSONL / TXT into ready-to-train train.jsonl + valid.jsonl."""
+    paradigm = (paradigm or "sft").strip().lower()
+    if paradigm not in ONLINE_RL_IDS | OFFLINE_RL_IDS | {"pt", "sft", "vlm"}:
+        raise ValueError("未知训练方式，请从微调面板选择。")
     b64 = (content_base64 or "").strip()
     if "," in b64 and b64.lower().startswith("data:"):
         b64 = b64.split(",", 1)[1]
@@ -367,7 +403,11 @@ def convert_and_save_dataset(
                 continue
         delim = "\t" if ext == ".tsv" else ","
         reader = csv.DictReader(io.StringIO(text or ""), delimiter=delim)
-        raw_rows = [dict(r) for r in reader if any((v or "").strip() for v in r.values())]
+        for row in reader:
+            if None in row:
+                raise ValueError(f"第 {reader.line_num} 行超过表头列数，请检查分隔符或用双引号包住含分隔符的内容。")
+            if any((v or "").strip() for v in row.values()):
+                raw_rows.append(row)
     elif ext == ".json":
         parsed = json.loads(raw.decode("utf-8-sig", errors="replace"))
         if isinstance(parsed, list):
@@ -391,12 +431,17 @@ def convert_and_save_dataset(
 
     normalized = _normalize_dataset_rows(raw_rows, paradigm)
     if not normalized:
+        if paradigm == "kto":
+            raise ValueError("KTO 需要问题、回答和反馈三列。反馈可填赞或踩，也可用 label 标注 true 或 false。")
+        if paradigm in OFFLINE_RL_IDS:
+            raise ValueError("偏好训练需要同时提供问题、好回答和差回答，或 messages 和 rejected_response。")
         raise ValueError(
             "未能从文件中识别有效训练样本。请确保表格包含「问题/回答」（或 prompt/chosen/rejected、prompt/solution）列，或标准 JSONL 格式。"
         )
 
-    out_dir = datasets_dir / f"{safe_stem}-{paradigm}-{time.strftime('%m%d-%H%M%S')}"
-    out_dir.mkdir(parents=True, exist_ok=True)
+    datasets_dir.mkdir(parents=True, exist_ok=True)
+    prefix = f"{safe_stem[:100]}-{paradigm}-{time.strftime('%m%d-%H%M%S')}-"
+    out_dir = Path(tempfile.mkdtemp(prefix=prefix, dir=datasets_dir))
     if len(normalized) >= 5:
         val_n = max(1, min(200, len(normalized) // 10))
         train_rows = normalized[:-val_n]
@@ -413,15 +458,22 @@ def convert_and_save_dataset(
         "\n".join(json.dumps(r, ensure_ascii=False) for r in valid_rows) + "\n",
         encoding="utf-8",
     )
+    skipped = len(raw_rows) - len(normalized)
+    message = f"已转换 {len(train_rows)} 条训练样本 + {len(valid_rows)} 条验证样本（{paradigm.upper()}）"
+    if skipped:
+        message += f"，已跳过 {skipped} 条字段不完整的记录"
+    if len(normalized) < 5:
+        message += "。样本少于 5 条，验证集复用训练样本，仅供检查训练流程。"
     return {
         "ok": True,
+        "skipped_samples": skipped,
         "data_dir": str(out_dir),
         "train_file": str(out_dir / "train.jsonl"),
         "paradigm": paradigm,
         "train_samples": len(train_rows),
         "valid_samples": len(valid_rows),
         "preview": train_rows[:3],
-        "message": f"已自动转换并验证 {len(train_rows)} 条训练样本 + {len(valid_rows)} 条验证样本（{paradigm.upper()}）",
+        "message": message,
     }
 
 
@@ -462,6 +514,15 @@ def create_paradigm_sample_dataset(datasets_dir: Path, paradigm: str = "sft") ->
             for q, good, bad in pairs
         ]
         label = "DPO / 偏好对齐"
+        if p == "kto":
+            sample_dir = datasets_dir / "cosmic-cn-kto-sample"
+            label = "KTO / 单条反馈"
+            rows = [
+                {"messages": [{"role": "user", "content": question}, {"role": "assistant", "content": answer}],
+                 "label": positive}
+                for question, good, bad in pairs
+                for answer, positive in ((good, True), (bad, False))
+            ]
     elif p == "pt":
         sample_dir = datasets_dir / "cosmic-cn-pt-sample"
         rows = [
@@ -504,7 +565,7 @@ def create_paradigm_sample_dataset(datasets_dir: Path, paradigm: str = "sft") ->
         "paradigm": p,
         "train_samples": len(rows),
         "valid_samples": len(valid_rows),
-        "message": f"已生成 {label} 示例数据集（{len(rows)} 条训练 / {len(valid_rows)} 条验证）",
+        "message": f"已生成 {label} 示例数据集（{len(rows)} 条训练 / {len(valid_rows)} 条验证）。验证集复用训练样本，仅供检查流程。",
     }
 
 
