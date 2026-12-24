@@ -13,12 +13,13 @@ from dataclasses import dataclass
 from typing import Any
 
 from .engines import adapters
+from .load_timing import DRIVER_DISPLAY_NAMES, ENGINE_DISPLAY_NAMES, scrub_customer_text
 from .parallel import launch_cards, selected_hardware
 
 MODES = {
-    "max_speed": ("极速", 4096, "优先把权重放进单卡，适合连续生成"),
-    "balanced": ("中档", 8192, "优先兼顾模型规模和交互速度"),
-    "memory_tier": ("极致", 16384, "优先容纳更大模型，必要时借用内存"),
+    "max_speed": ("速度模式", 4096, "优先把权重放进单卡，适合连续生成"),
+    "balanced": ("适中模式", 8192, "优先兼顾模型规模和交互速度"),
+    "memory_tier": ("压缩模式", 16384, "优先容纳更大模型，必要时借用内存"),
 }
 _NON_CHAT = re.compile(r"(?i)(?:^|[-_. /\s])(?:mmproj|embed(?:ding)?s?|rerank(?:er)?|whisper|clip|vision-tower|vae|diffusion|tts|lora|projector)(?:[-_. /\s]|$)")
 _BILLIONS = re.compile(r"(?<![a-z0-9])(?:(\d+)\s*x\s*)?(\d+(?:\.\d+)?)\s*b(?![a-z])", re.I)
@@ -285,19 +286,15 @@ def recommendations(models: list[dict], hw: dict, cfg: Any, model_id: str | None
                         key = hashlib.sha256(json.dumps([opts, binding, str(raw.get("path") or ""), raw.get("mtime"), raw.get("size_bytes"), raw.get("size_gib")],
                                                         sort_keys=True).encode()).hexdigest()[:24]
                         visible = dict(choice_id=key, mode=mode, label=label,
-                                       note="可用统一内存较少，已缩短至 2K 上下文" if placement["compact"] else note,
+                                       note=scrub_customer_text("可用统一内存较少，已缩短至 2K 上下文" if placement["compact"] else note),
                                        model_id=model_id_, name=raw["name"], params=raw.get("params") or "",
                                        size_gib=raw["size_gib"], context_length=ctx, device=placement["name"],
                                        placement=placement["policy"], cpu=placement["cpu"],
                                        gpu_ids=placement["ids"], single_user=single)
-                        visible["runtime_label"] = {
-                            "standard": "llama.cpp", "vllm": "vLLM", "cosmic_turbo": "FreeToken",
-                            "cosmic_compress": "Strata", "cosmic_universe": "Strata",
-                        }.get(engine_id, "本地引擎")
                         if placement["apple"] and engine_id != "standard":
-                            visible["runtime_label"] = "MLX"
-                        elif engine_id == "cosmic_universe" and adapters.kt_server_ready(bins.get("kt")) and not adapters._kt_issue(model, bins):
-                            visible["runtime_label"] = "KTransformers"
+                            visible["runtime_label"] = DRIVER_DISPLAY_NAMES["cosmic_apple_mlx"]
+                        else:
+                            visible["runtime_label"] = ENGINE_DISPLAY_NAMES.get(engine_id, "Cosmic 推理引擎")
                         score = _rank(mode, model, placement, ctx) + (-priority,)
                         candidate = Selection(visible, opts, score, placement["resident"] and len(cards) == 1)
                         # An exact option can still fit when another option now ranks higher.

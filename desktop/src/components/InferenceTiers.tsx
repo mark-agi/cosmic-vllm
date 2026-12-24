@@ -5,9 +5,9 @@ import { IconBolt, IconCheck, IconDownload, IconRefresh, IconSliders, IconSparkl
 import "./InferenceTiers.css";
 
 const modes = [
-  { id: "cosmic_turbo", name: "极速模式", Icon: IconBolt, hint: "优先提升连续生成速度" },
-  { id: "cosmic_compress", name: "中档模式", Icon: IconSliders, hint: "兼顾响应速度和模型规模" },
-  { id: "cosmic_universe", name: "极致模式", Icon: IconSparkle, hint: "节省显存，容纳更大的模型" },
+  { id: "cosmic_turbo", name: "速度模式", Icon: IconBolt, hint: "Cosmic 极速引擎 · 优先提升连续生成速度" },
+  { id: "cosmic_compress", name: "适中模式", Icon: IconSliders, hint: "Cosmic 均衡引擎 · 兼顾响应速度和模型规模" },
+  { id: "cosmic_universe", name: "压缩模式", Icon: IconSparkle, hint: "Cosmic 压缩引擎 · 节省显存，容纳更大的模型" },
 ];
 
 type State = EngineInstallState & { started_at?: number };
@@ -156,7 +156,7 @@ export function InferenceTiers({ edition, engines, onRefresh }: Props) {
   const recommended = edition === "windows" ? "cosmic_compress" : "cosmic_turbo";
   const independent = engines.some(e => e.id === "cosmic_universe" && e.available && e.status_label?.includes("巨模专核"));
   const note = edition === "macos" ? "三档共用 Apple 引擎，安装一次即可" :
-    independent ? "" : "中档与极致共用组件，安装一次即可";
+    independent ? "" : "适中与压缩模式共用基础组件，按需自动补齐";
   if (!engines.some(e => modes.some(mode => mode.id === e.id))) return null;
   return (
     <section className="tier-install" aria-label="推理模式">
@@ -182,7 +182,7 @@ export function InferenceTiers({ edition, engines, onRefresh }: Props) {
           const primary = id === recommended;
           const sinceChange = state?.updated_at || job?.since || 0;
           const stalled = installing && !delayed && now / 1000 - sinceChange >= 45;
-          const explanation = unavailable ? "Windows 暂无原生极速安装包，请选中档。" :
+          const explanation = unavailable ? "Windows 暂无原生速度模式安装包，请选中适中模式。" :
             engine.status_label?.includes("nvcc") ? engine.status_label :
             update && engine.update?.target_version ? "可更新至 " + engine.update.target_version : hint;
           const label = failed ? "重试" : update ? "更新" : "安装";

@@ -1,4 +1,6 @@
 """Observe OpenAI-compatible SSE metering without counting chunks as tokens."""
+from __future__ import annotations
+
 import json
 import math
 import re

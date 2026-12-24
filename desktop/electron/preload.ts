@@ -20,8 +20,11 @@ export interface TrayStatusPayload {
 contextBridge.exposeInMainWorld("cosmic", {
   apiBase: readApiBase(),
   platform: process.platform,
+  softwareUi: process.argv.includes("--cosmic-software-ui=1"),
   systemLanguage: process.argv.find((arg) => arg.startsWith("--cosmic-language="))?.slice("--cosmic-language=".length),
-  openLogin: (url: string): Promise<void> => ipcRenderer.invoke("cosmic:open-login", url),
+  openLogin: (url: string, mode?: "window" | "external"): Promise<void> => ipcRenderer.invoke("cosmic:open-login", url, mode),
+  closeLoginWindow: (): Promise<void> => ipcRenderer.invoke("cosmic:close-login-window"),
+  openExternal: (url: string): Promise<void> => ipcRenderer.invoke("cosmic:open-external", url),
   setTheme: (theme: "dark" | "light") => {
     ipcRenderer.send("cosmic:set-theme", theme);
   },
@@ -63,8 +66,11 @@ contextBridge.exposeInMainWorld("cosmic", {
 export interface CosmicBridge {
   apiBase: string;
   platform: string;
+  softwareUi?: boolean;
   systemLanguage?: string;
-  openLogin: (url: string) => Promise<void>;
+  openLogin: (url: string, mode?: "window" | "external") => Promise<void>;
+  closeLoginWindow: () => Promise<void>;
+  openExternal: (url: string) => Promise<void>;
   setTheme: (theme: "dark" | "light") => void;
   getDesktopPrefs: () => Promise<DesktopPrefs>;
   setDesktopPrefs: (patch: Partial<Pick<DesktopPrefs, "closeToTray" | "autoStart">>) => Promise<DesktopPrefs>;

@@ -204,7 +204,7 @@ def compute_heterogeneous_split(cards: list[dict], *, reserve_mib: int = 768) ->
         if has_volta:
             warnings.append("混搭中包含 V100，加载时需使用 FP16，并避开仅支持新架构的算子。")
         if has_volta and has_blackwell:
-            warnings.append("Volta (sm_70) 与 Blackwell (sm_100/sm_120) 架构跨度极大，建议使用 GGUF 比例分层而非 vLLM TP。")
+            warnings.append("Volta (sm_70) 与 Blackwell (sm_100/sm_120) 架构跨度极大，建议使用 GGUF 比例分层而非并发张量并行 (TP)。")
 
     return {
         "gpu_count": len(cards),
@@ -380,6 +380,10 @@ def test_multi_gpu_configuration(
         strat = f"异构多卡比例分层（GGUF --tensor-split {split['tensor_split_arg']} + max_memory）"
     elif engine == "vllm":
         strat = f"对称多卡张量并行（TP={len(cards)} · CUDA_VISIBLE_DEVICES={split['cuda_visible_devices']}）"
+    elif engine == "cosmic_turbo":
+        strat = f"极速多卡张量并行（TP={len(cards)} · CUDA_VISIBLE_DEVICES={split['cuda_visible_devices']}）"
+    elif engine == "cosmic_compress":
+        strat = f"均衡多卡协作（{len(cards)} 卡 · --gpu {','.join(str(c['index']) for c in cards)}）"
     else:
         strat = f"多卡显存比例分层（{len(cards)} 卡 · --tensor-split {split['tensor_split_arg']}）"
 
@@ -446,7 +450,112 @@ def auto_gpu_order(model: dict, options: dict) -> list[dict] | None:
     return sorted(cards, key=priority, reverse=True)
 
 
-def layer_args(cards: list[dict], caps: set[str], extra: str, explicit: bool) -> list[str]:
+def compute_hybrid_memory_budget(
+    cards: list[dict[str, Any]],
+    model: dict[str, Any] | None = None,
+    *,
+    total_ram_gib: float = 0.0,
+    free_ram_gib: float = 0.0,
+    ctx: int = 8192,
+    reserve_vram_mib: int = 768,
+) -> dict[str, Any]:
+    """Compute unified multi-GPU VRAM pool + safe host RAM ceiling to prevent OOM and guide parallel splitting."""
+    mdl = model or {}
+    split = compute_heterogeneous_split(cards, reserve_mib=reserve_vram_mib) if cards else {
+        "gpu_count": 0, "heterogeneous": False, "tensor_split_mib": [], "tensor_split_arg": "",
+        "max_memory": {}, "total_vram_gib": 0.0, "free_vram_gib": 0.0, "warnings": [],
+    }
+    usable_per_gpu_gib = [round(m / 1024.0, 2) for m in (split.get("tensor_split_mib") or [])]
+    total_usable_vram_gib = round(sum(usable_per_gpu_gib), 2)
+    max_single_gpu_usable_gib = round(max(usable_per_gpu_gib, default=0.0), 2)
+
+    tot_ram = float(total_ram_gib or mdl.get("host_total_ram_gib") or 0.0)
+    avail_ram = float(free_ram_gib or mdl.get("host_free_ram_gib") or 0.0)
+    if avail_ram > 0:
+        os_reserve = max(4.0, tot_ram * 0.12) if tot_ram > 0 else 4.0
+        safe_ram_gib = round(max(0.0, avail_ram - os_reserve), 2)
+    elif tot_ram > 0:
+        safe_ram_gib = round(max(0.0, tot_ram * 0.65 - 4.0), 2)
+    else:
+        safe_ram_gib = 0.0
+
+    size_gib = float(mdl.get("size_gib") or 0.0)
+    is_moe = bool(mdl.get("is_moe") or mdl.get("expert_count"))
+    # Conservative runtime workspace + KV overhead estimate
+    kv_est_gib = round(max(0.8, (max(2048, int(ctx or 8192)) / 8192.0) * (1.2 if is_moe else 1.6)), 2)
+    workspace_gib = 1.6 if is_moe else 1.2
+    estimated_need_gib = round(size_gib + kv_est_gib + workspace_gib, 2) if size_gib > 0 else 0.0
+
+    gpu_count = len(cards)
+    hetero = bool(split.get("heterogeneous"))
+    fits_multi_gpu_vram = bool(gpu_count >= 2 and estimated_need_gib > 0 and estimated_need_gib <= total_usable_vram_gib)
+    fits_single_gpu_vram = bool(gpu_count >= 1 and estimated_need_gib > 0 and estimated_need_gib <= max_single_gpu_usable_gib)
+    single_gpu_overflow_gib = round(max(0.0, estimated_need_gib - max_single_gpu_usable_gib), 2) if estimated_need_gib > 0 else 0.0
+    multi_gpu_overflow_gib = round(max(0.0, estimated_need_gib - total_usable_vram_gib), 2) if estimated_need_gib > 0 else 0.0
+
+    # Detect the exact trap where single-GPU fallback spills MoE experts into a tight host RAM (e.g. 31 GiB) and OOM-kills.
+    host_ram_tight = bool(tot_ram > 0 and safe_ram_gib < max(24.0, size_gib * 0.80))
+    single_gpu_oom_risk = bool(
+        gpu_count >= 1
+        and size_gib > 0
+        and tot_ram > 0
+        and (
+            (not fits_single_gpu_vram and single_gpu_overflow_gib > max(0.0, safe_ram_gib * 0.85))
+            or (is_moe and size_gib >= max_single_gpu_usable_gib * 0.80 and safe_ram_gib < max(24.0, size_gib * 0.80))
+        )
+    )
+
+    if gpu_count >= 2 and (fits_multi_gpu_vram or estimated_need_gib == 0):
+        placement = "multi_gpu_full_vram"
+    elif gpu_count >= 1 and fits_single_gpu_vram:
+        placement = "single_gpu_full_vram"
+    elif gpu_count >= 1 and multi_gpu_overflow_gib <= safe_ram_gib:
+        placement = "hybrid_multi_gpu_ram" if gpu_count >= 2 else "hybrid_single_gpu_ram"
+    else:
+        placement = "oom_risk"
+
+    if gpu_count < 2:
+        recommended_split_mode = "none"
+    elif hetero:
+        recommended_split_mode = "layer"
+    else:
+        # Homogeneous multi-GPU (e.g. 2x A100, 2x V100, 2x 4090): row split aggregates full HBM bandwidth in parallel.
+        recommended_split_mode = "row"
+
+    safe_host_moe_cache_mib = 0 if (fits_multi_gpu_vram or host_ram_tight or safe_ram_gib < 4.0) else int(min(safe_ram_gib * 0.75, 64.0) * 1024)
+    return {
+        "gpu_count": gpu_count,
+        "heterogeneous": hetero,
+        "usable_vram_gib_per_gpu": usable_per_gpu_gib,
+        "total_usable_vram_gib": total_usable_vram_gib,
+        "max_single_gpu_usable_gib": max_single_gpu_usable_gib,
+        "total_ram_gib": round(tot_ram, 2),
+        "free_ram_gib": round(avail_ram, 2),
+        "safe_ram_gib": safe_ram_gib,
+        "model_size_gib": round(size_gib, 2),
+        "estimated_need_gib": estimated_need_gib,
+        "fits_multi_gpu_vram": fits_multi_gpu_vram,
+        "fits_single_gpu_vram": fits_single_gpu_vram,
+        "single_gpu_overflow_gib": single_gpu_overflow_gib,
+        "multi_gpu_overflow_gib": multi_gpu_overflow_gib,
+        "host_ram_tight": host_ram_tight,
+        "single_gpu_oom_risk": single_gpu_oom_risk,
+        "placement": placement,
+        "recommended_split_mode": recommended_split_mode,
+        "safe_host_moe_cache_mib": safe_host_moe_cache_mib,
+        "tensor_split_arg": split.get("tensor_split_arg", ""),
+        "max_memory": split.get("max_memory") or {},
+    }
+
+
+def layer_args(
+    cards: list[dict],
+    caps: set[str],
+    extra: str,
+    explicit: bool,
+    *,
+    split_mode: str = "auto",
+) -> list[str]:
     if len(cards) < 2:
         return []
     if _PLACEMENT_ARG.search(extra):
@@ -462,7 +571,7 @@ def layer_args(cards: list[dict], caps: set[str], extra: str, explicit: bool) ->
             return []
     if not {"--split-mode", "--tensor-split"} <= caps:
         if explicit:
-            raise ValueError("当前引擎没有报告多卡分层能力，请升级原装 llama.cpp 或选择单卡。")
+            raise ValueError("当前引擎没有报告多卡分层能力，请升级 Cosmic 原生推理核或选择单卡。")
         return []
     # Leave space on each card for CUDA state, compute buffers, and the desktop.
     weights = [int(g.get("vram_free_mib") or 0) - 768 for g in cards]
@@ -470,7 +579,14 @@ def layer_args(cards: list[dict], caps: set[str], extra: str, explicit: bool) ->
         if explicit:
             raise ValueError("选中的显卡可用显存过低，请释放显存或手动选择其他显卡。")
         return []
-    return ["--split-mode", "layer", "--tensor-split", ",".join(str(n) for n in weights)]
+    req_mode = (split_mode or "auto").strip().lower()
+    if req_mode in ("row", "layer"):
+        chosen_mode = req_mode
+    else:
+        # Homogeneous multi-GPU uses true tensor-parallel row split to double/aggregate HBM bandwidth;
+        # heterogeneous mixed cards keep layer split for cross-arch / mismatched-VRAM stability.
+        chosen_mode = "layer" if is_heterogeneous_gpus(cards) else "row"
+    return ["--split-mode", chosen_mode, "--tensor-split", ",".join(str(n) for n in weights)]
 
 
 def positive_degree(raw: Any, name: str) -> int:
@@ -513,7 +629,7 @@ def vllm_parallel(python: str, model: dict, options: dict, caps: set[str], env: 
         if model.get("explicit_gpu_ids"):
             raise ValueError("多机模式由 Ray 分配每个节点的显卡，请取消本机绑定。")
         if not {"--pipeline-parallel-size", "--distributed-executor-backend"} <= caps:
-            raise ValueError("当前 vLLM 未报告 Ray 流水线并行能力。")
+            raise ValueError("当前并发推理核未报告分布式流水线并行能力。")
         try:
             ip = ipaddress.ip_address(env.get("VLLM_HOST_IP", ""))
         except ValueError as exc:
@@ -527,3 +643,123 @@ def vllm_parallel(python: str, model: dict, options: dict, caps: set[str], env: 
             raise ValueError(f"集群不足，需要 {pp} 台节点，每台 {tp} 张可用 GPU。")
         args += ["--pipeline-parallel-size", str(pp), "--distributed-executor-backend", "ray"]
     return args, tp, pp
+
+
+def resolve_multi_gpu_plan(
+    engine_id: str,
+    cards: list[dict[str, Any]],
+    model: dict[str, Any] | None = None,
+    options: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Unified TP/PP/tensor-split/--gpu plan across vllm, cosmic_turbo, cosmic_compress, and standard."""
+    mdl = model or {}
+    opts = options or {}
+    split = compute_heterogeneous_split(cards)
+    hybrid = compute_hybrid_memory_budget(
+        cards,
+        mdl,
+        total_ram_gib=float(mdl.get("host_total_ram_gib") or 0.0),
+        free_ram_gib=float(mdl.get("host_free_ram_gib") or 0.0),
+        ctx=int(mdl.get("planning_context") or opts.get("ctx_size") or 8192),
+    )
+    gpu_count = len(cards)
+    fmt = str(mdl.get("format") or "gguf").strip().lower()
+    arch = str(mdl.get("architecture") or "").strip().lower()
+    pinned = bool(mdl.get("explicit_gpu_ids"))
+    warnings = list(split["warnings"])
+
+    if gpu_count <= 1:
+        return {
+            "engine_id": engine_id,
+            "gpu_count": gpu_count,
+            "mode": "single",
+            "split_mode": "none",
+            "tensor_parallel_size": 1,
+            "pipeline_parallel_size": 1,
+            "gpu_indices_arg": ",".join(str(c.get("index", i)) for i, c in enumerate(cards)),
+            "tensor_split_arg": "",
+            "cuda_visible_devices": split["cuda_visible_devices"],
+            "max_memory": split["max_memory"],
+            "hybrid_budget": hybrid,
+            "heterogeneous": False,
+            "warnings": warnings,
+        }
+
+    if engine_id == "vllm":
+        tp = int(opts.get("tensor_parallel_size") or gpu_count)
+        pp = int(opts.get("pipeline_parallel_size") or 1)
+        return {
+            "engine_id": engine_id,
+            "gpu_count": gpu_count,
+            "mode": "pp" if pp > 1 else "tp",
+            "split_mode": "tp",
+            "tensor_parallel_size": max(1, min(tp, gpu_count)),
+            "pipeline_parallel_size": max(1, pp),
+            "gpu_indices_arg": ",".join(str(c.get("index", i)) for i, c in enumerate(cards)),
+            "tensor_split_arg": "",
+            "cuda_visible_devices": split["cuda_visible_devices"],
+            "max_memory": split["max_memory"],
+            "hybrid_budget": hybrid,
+            "heterogeneous": split["heterogeneous"],
+            "warnings": warnings,
+        }
+
+    if engine_id == "cosmic_turbo":
+        non_shardable_gguf = fmt == "gguf" and arch in ("qwen4exp", "gemma4")
+        if non_shardable_gguf:
+            tp = 1
+            mode = "single"
+        else:
+            size_gib = float(mdl.get("size_gib") or 0.0)
+            single_free_gib = max((float(c.get("vram_free_mib") or 0.0) / 1024.0 for c in cards), default=0.0)
+            use_tp = pinned or (fmt in ("safetensors", "gptq", "awq", "fp8") and (size_gib <= 0 or size_gib > max(0.0, single_free_gib - 2.0)))
+            tp = gpu_count if use_tp else 1
+            mode = "tp" if tp > 1 else "single"
+        return {
+            "engine_id": engine_id,
+            "gpu_count": gpu_count,
+            "mode": mode,
+            "split_mode": "tp" if tp > 1 else "single",
+            "tensor_parallel_size": tp,
+            "pipeline_parallel_size": 1,
+            "gpu_indices_arg": ",".join(str(c.get("index", i)) for i, c in enumerate(cards)),
+            "tensor_split_arg": "",
+            "cuda_visible_devices": split["cuda_visible_devices"],
+            "max_memory": split["max_memory"],
+            "hybrid_budget": hybrid,
+            "heterogeneous": split["heterogeneous"],
+            "warnings": warnings,
+        }
+
+    if engine_id in ("cosmic_compress", "cosmic_universe"):
+        return {
+            "engine_id": engine_id,
+            "gpu_count": gpu_count,
+            "mode": "hybrid_gpu_list",
+            "split_mode": hybrid["recommended_split_mode"],
+            "tensor_parallel_size": 1,
+            "pipeline_parallel_size": 1,
+            "gpu_indices_arg": ",".join(str(c.get("index", i)) for i, c in enumerate(cards)),
+            "tensor_split_arg": split["tensor_split_arg"],
+            "cuda_visible_devices": split["cuda_visible_devices"],
+            "max_memory": split["max_memory"],
+            "hybrid_budget": hybrid,
+            "heterogeneous": split["heterogeneous"],
+            "warnings": warnings,
+        }
+
+    return {
+        "engine_id": engine_id,
+        "gpu_count": gpu_count,
+        "mode": "tensor_split" if split["tensor_split_arg"] else "single",
+        "split_mode": hybrid["recommended_split_mode"],
+        "tensor_parallel_size": 1,
+        "pipeline_parallel_size": 1,
+        "gpu_indices_arg": ",".join(str(c.get("index", i)) for i, c in enumerate(cards)),
+        "tensor_split_arg": split["tensor_split_arg"],
+        "cuda_visible_devices": split["cuda_visible_devices"],
+        "max_memory": split["max_memory"],
+        "hybrid_budget": hybrid,
+        "heterogeneous": split["heterogeneous"],
+        "warnings": warnings,
+    }

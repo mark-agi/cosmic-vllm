@@ -33,43 +33,48 @@ def wait(e):
         time.sleep(.01)
     pytest.fail("worker still running")
 
-@pytest.mark.parametrize("first,other",[("cosmic_compress","cosmic_universe"),("cosmic_universe","cosmic_compress")])
-def test_one_strata_install_and_independent_turbo(clean,monkeypatch,first,other):
-    started=threading.Event()
-    go=threading.Event()
-    calls=[]
-    def install(dest,hw,engine_id="cosmic_compress"):
+def test_independent_universe_compress_and_turbo_installs(clean, monkeypatch):
+    started = threading.Event()
+    go = threading.Event()
+    calls = []
+
+    def install_compress(dest, hw, engine_id="cosmic_compress"):
         calls.append(dest.name)
-        rt._update_state(engine_id,progress=53,message="同步进度")
+        rt._update_state(engine_id, progress=53, message="同步进度")
         started.set()
         assert go.wait(3)
-    monkeypatch.setattr(rt,"_install_cosmic_turbo_dedicated", lambda dest,hw:calls.append(dest.name))
-    monkeypatch.setattr(rt,"_install_cosmic_compress_dedicated",install)
-    assert rt.install_engine_async(first, clean)["ok"] and started.wait(2)
+
+    monkeypatch.setattr(rt, "_install_cosmic_turbo_dedicated", lambda dest, hw: calls.append(dest.name))
+    monkeypatch.setattr(rt, "_install_cosmic_compress_dedicated", install_compress)
+    monkeypatch.setattr(rt, "_install_cosmic_universe_dedicated", lambda dest, hw, eid="cosmic_universe": calls.append(dest.name))
+
+    assert rt.install_engine_async("cosmic_compress", clean)["ok"] and started.wait(2)
     try:
-        other_reply=rt.install_engine_async(other, clean)
-        assert other_reply["already_running"]
-        assert other_reply["state"]["engine_id"]==other
-        assert other_reply["state"]["progress"]==53
-        assert other_reply["state"]["started_at"] == rt.get_install_states()[first]["started_at"]
-        assert rt.install_engine_async("cosmic_turbo",clean)["ok"]
-        assert wait("cosmic_turbo")["status"]=="completed"
-        assert rt.get_install_states()[other]["progress"]==53
+        dup_reply = rt.install_engine_async("cosmic_compress", clean)
+        assert dup_reply["already_running"]
+        assert dup_reply["state"]["engine_id"] == "cosmic_compress"
+        assert dup_reply["state"]["progress"] == 53
+        assert rt.install_engine_async("cosmic_turbo", clean)["ok"]
+        assert wait("cosmic_turbo")["status"] == "completed"
+        assert rt.install_engine_async("cosmic_universe", clean)["ok"]
+        assert wait("cosmic_universe")["status"] == "completed"
+        assert rt.get_install_states()["cosmic_compress"]["progress"] == 53
     finally:
         go.set()
-    for key in (first,other):
-        assert wait(key)["progress"]==100
-    assert calls==["compress","turbo"] and "standard" not in rt.get_install_states()
+    assert wait("cosmic_compress")["progress"] == 100
+    assert sorted(calls) == ["compress", "turbo", "universe"] and "standard" not in rt.get_install_states()
 
-def test_shared_error_and_retry(clean,monkeypatch):
+
+def test_independent_error_and_retry(clean, monkeypatch):
     def broken(*args):
         raise RuntimeError("mock offline")
-    monkeypatch.setattr(rt,"_install_cosmic_compress_dedicated",broken)
-    assert rt.install_engine_async("cosmic_universe",clean)["ok"]
-    assert wait("cosmic_compress")["status"]=="failed"
-    monkeypatch.setattr(rt,"_install_cosmic_compress_dedicated",lambda *a:None)
-    assert rt.install_engine_async("cosmic_compress",clean)["ok"]
-    assert wait("cosmic_universe")["status"]=="completed"
+
+    monkeypatch.setattr(rt, "_install_cosmic_universe_dedicated", broken)
+    assert rt.install_engine_async("cosmic_universe", clean)["ok"]
+    assert wait("cosmic_universe")["status"] == "failed"
+    monkeypatch.setattr(rt, "_install_cosmic_universe_dedicated", lambda *a: None)
+    assert rt.install_engine_async("cosmic_universe", clean)["ok"]
+    assert wait("cosmic_universe")["status"] == "completed"
 
 def test_timeout_stops_installer_even_if_no_output():
     child=subprocess.Popen([sys.executable,"-c","import time;time.sleep(15)"],stdout=subprocess.PIPE,text=True)
@@ -150,4 +155,4 @@ def test_suite_respects_windows_linux_only_binary(clean,monkeypatch):
     monkeypatch.setattr(rt,"_install_cosmic_compress_dedicated",lambda dest,hw:calls.append(dest.name))
     res=rt.install_engine_async("cosmic_suite",clean)
     assert res["ok"] and list(res["results"])==["cosmic_compress"]
-    assert wait("cosmic_universe")["status"]=="completed" and calls==["compress"]
+    assert wait("cosmic_compress")["status"]=="completed" and calls==["compress"]

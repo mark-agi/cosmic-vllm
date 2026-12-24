@@ -30,6 +30,8 @@ for (const [key, value] of Object.entries({ has_update: false, offline: true, ok
 }
 
 for (const [edition, filename] of [
+  ["windows", "CosmicFactory-Windows-4.1.5-x64-Setup.exe"],
+  ["macos", "CosmicFactory-macOS-4.1.5-arm64.dmg"],
   ["windows", "CosmicVLLM-Windows-4.1.5-x64-Setup.exe"],
   ["macos", "CosmicVLLM-macOS-4.1.5-arm64.dmg"],
 ]) {

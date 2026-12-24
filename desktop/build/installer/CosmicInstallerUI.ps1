@@ -3,7 +3,7 @@
   [string]$SevenZip = "",
   [string]$Logo = "",
   [string]$Uninstaller = "",
-  [string]$Version = "3.1.0",
+  [string]$Version = "4.2.0",
   [string]$InstallDir = "",
   [switch]$Silent,
   [switch]$LaunchAfterSilent
@@ -12,21 +12,25 @@
 $ErrorActionPreference = "Stop"
 
 if ([string]::IsNullOrWhiteSpace($InstallDir)) {
-  $InstallDir = Join-Path $env:LOCALAPPDATA "Programs\Cosmic vLLM"
+  $InstallDir = Join-Path $env:LOCALAPPDATA "Programs\Cosmic Factory"
 }
 
 function Stop-CosmicProcesses {
-  param([scriptblock]$LogFn)
-  if ($LogFn) { & $LogFn "检查并关闭正在运行的旧版 Cosmic vLLM 进程..." }
-  $names = @("Cosmic vLLM", "CosmicVLLM", "llama-server")
+  param([scriptblock]$LogFn, [string]$TargetDir = $InstallDir)
+  if ($LogFn) { & $LogFn "检查并关闭正在运行的旧版 奇点工厂 进程..." }
+  $names = @("Cosmic Factory", "CosmicVLLM")
   foreach ($n in $names) {
     Get-Process -Name $n -ErrorAction SilentlyContinue | ForEach-Object {
       try { Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue } catch {}
     }
   }
   try {
-    Get-CimInstance Win32_Process -Filter "CommandLine like '%cosmicvllm%'" -ErrorAction SilentlyContinue | ForEach-Object {
-      if ($_.ProcessId -ne $PID -and $_.Name -match 'python|node|electron') {
+    Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | ForEach-Object {
+      if ($_.ProcessId -eq $PID) { return }
+      $inTarget = ($TargetDir -and $_.ExecutablePath -and $_.ExecutablePath.StartsWith($TargetDir, [System.StringComparison]::OrdinalIgnoreCase))
+      $inLegacyDir = ($_.ExecutablePath -and $_.ExecutablePath -like "*\Programs\Cosmic*\*.exe" -and $_.Name -notlike "*Bots*")
+      $isWorker = ($_.CommandLine -and $_.CommandLine -match 'cosmicvllm' -and $_.Name -match 'python|node|electron')
+      if ($inTarget -or $inLegacyDir -or $isWorker) {
         try { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue } catch {}
       }
     }
@@ -127,13 +131,13 @@ function Register-InstallArtifacts {
     [bool]$MakeStartMenu,
     [scriptblock]$LogFn
   )
-  $exePath = Join-Path $TargetDir "Cosmic vLLM.exe"
+  $exePath = Join-Path $TargetDir "Cosmic Factory.exe"
   if (-not (Test-Path $exePath)) {
     $alt = Get-ChildItem -Path $TargetDir -Filter "*.exe" -File | Where-Object { $_.Name -notmatch "Uninstall|elevate|7za" } | Select-Object -First 1
     if ($alt) { $exePath = $alt.FullName }
   }
 
-  $uninstDst = Join-Path $TargetDir "Uninstall Cosmic vLLM.exe"
+  $uninstDst = Join-Path $TargetDir "Uninstall Cosmic Factory.exe"
   if ($UninstSource -and (Test-Path $UninstSource)) {
     Copy-Item -Path $UninstSource -Destination $uninstDst -Force
   }
@@ -141,27 +145,29 @@ function Register-InstallArtifacts {
   $desktopDir = [Environment]::GetFolderPath("Desktop")
   $startPrograms = [Environment]::GetFolderPath("Programs")
 
-  # Remove stale legacy CosmicVLLM shortcuts so users never see duplicate desktop icons
+  # Remove stale legacy shortcuts so users never see duplicate desktop icons
   foreach ($stale in @(
     (Join-Path $desktopDir "CosmicVLLM.lnk"),
-    (Join-Path $startPrograms "CosmicVLLM.lnk")
+    (Join-Path $desktopDir "Cosmic Factory.lnk"),
+    (Join-Path $startPrograms "CosmicVLLM.lnk"),
+    (Join-Path $startPrograms "Cosmic Factory.lnk")
   )) {
     if (Test-Path $stale) { Remove-Item -Path $stale -Force -ErrorAction SilentlyContinue }
   }
 
   if ($MakeDesktop) {
-    if ($LogFn) { & $LogFn "创建桌面快捷方式 Cosmic vLLM.lnk" }
-    Create-Shortcut (Join-Path $desktopDir "Cosmic vLLM.lnk") $exePath $TargetDir "Cosmic vLLM 本地大模型工作台"
+    if ($LogFn) { & $LogFn "创建桌面快捷方式 奇点工厂.lnk" }
+    Create-Shortcut (Join-Path $desktopDir "奇点工厂.lnk") $exePath $TargetDir "奇点工厂 · Cosmic Factory 本地大模型工作台"
   }
   if ($MakeStartMenu) {
-    if ($LogFn) { & $LogFn "添加开始菜单入口 Cosmic vLLM.lnk" }
-    Create-Shortcut (Join-Path $startPrograms "Cosmic vLLM.lnk") $exePath $TargetDir "Cosmic vLLM 本地大模型工作台"
+    if ($LogFn) { & $LogFn "添加开始菜单入口 奇点工厂.lnk" }
+    Create-Shortcut (Join-Path $startPrograms "奇点工厂.lnk") $exePath $TargetDir "奇点工厂 · Cosmic Factory 本地大模型工作台"
   }
 
   if ($LogFn) { & $LogFn "写入系统应用与卸载注册信息..." }
   $regPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\ai.cosmic.vllm"
   New-Item -Path $regPath -Force | Out-Null
-  Set-ItemProperty -Path $regPath -Name "DisplayName" -Value "Cosmic vLLM"
+  Set-ItemProperty -Path $regPath -Name "DisplayName" -Value "奇点工厂 · Cosmic Factory"
   Set-ItemProperty -Path $regPath -Name "DisplayVersion" -Value $VersionStr
   Set-ItemProperty -Path $regPath -Name "Publisher" -Value "CosmicAGI"
   Set-ItemProperty -Path $regPath -Name "InstallLocation" -Value $TargetDir
@@ -205,6 +211,38 @@ if ($Silent) {
 # ============================================================================
 # INTERACTIVE FRAMELESS WARM ALABASTER WPF WIZARD
 # ============================================================================
+# Enable Per-Monitor DPI awareness BEFORE WPF / WinForms initializes so the installer
+# renders razor-sharp on 125% / 150% / 200% Windows HiDPI displays.
+try {
+  Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class CosmicDpiNative {
+  [DllImport("user32.dll")]
+  public static extern bool SetProcessDpiAwarenessContext(IntPtr dpiContext);
+  [DllImport("shcore.dll")]
+  public static extern int SetProcessDpiAwareness(int value);
+  [DllImport("user32.dll")]
+  public static extern bool SetProcessDPIAware();
+  public static void EnablePerMonitorDpi() {
+    try {
+      if (SetProcessDpiAwarenessContext(new IntPtr(-4))) return;
+    } catch {}
+    try {
+      if (SetProcessDpiAwarenessContext(new IntPtr(-3))) return;
+    } catch {}
+    try {
+      if (SetProcessDpiAwareness(2) == 0) return;
+    } catch {}
+    try {
+      SetProcessDPIAware();
+    } catch {}
+  }
+}
+"@ -ErrorAction SilentlyContinue
+  [CosmicDpiNative]::EnablePerMonitorDpi()
+} catch {}
+
 Add-Type -AssemblyName PresentationFramework
 Add-Type -AssemblyName PresentationCore
 Add-Type -AssemblyName WindowsBase
@@ -215,7 +253,7 @@ $hw = Get-HardwareSummary
 [xml]$xaml = @"
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Cosmic vLLM 安装向导"
+        Title="奇点工厂 · Cosmic Factory 安装向导"
         Width="884" Height="568"
         WindowStyle="None"
         AllowsTransparency="True"
@@ -363,19 +401,23 @@ $hw = Get-HardwareSummary
         <DockPanel LastChildFill="True">
           <!-- Brand Header -->
           <StackPanel DockPanel.Dock="Top" Margin="22,26,18,26" Orientation="Horizontal" VerticalAlignment="Center">
-            <Border Width="40" Height="40" CornerRadius="10" ClipToBounds="True" Background="#1E203C">
-              <Image x:Name="BrandLogoImg" Width="40" Height="40" Stretch="UniformToFill" RenderOptions.BitmapScalingMode="HighQuality"/>
+            <Border x:Name="BrandLogoHost" Width="40" Height="40" CornerRadius="10" Background="#141926">
+              <Border x:Name="BrandLogoFill" CornerRadius="10" RenderOptions.BitmapScalingMode="HighQuality">
+                <Border.Background>
+                  <ImageBrush x:Name="BrandLogoBrush" Stretch="UniformToFill"/>
+                </Border.Background>
+              </Border>
             </Border>
             <StackPanel Margin="12,0,0,0" VerticalAlignment="Center">
-              <TextBlock Text="Cosmic vLLM" FontFamily="Georgia, Microsoft YaHei UI" FontSize="17" FontWeight="Bold" Foreground="#191815"/>
-              <TextBlock x:Name="SidebarVersionText" Text="Windows · v3.1.0" FontFamily="Consolas" FontSize="10.5" Foreground="#8A867C" Margin="0,3,0,0"/>
+              <TextBlock Text="奇点工厂" FontFamily="Microsoft YaHei UI, Georgia" FontSize="17" FontWeight="Bold" Foreground="#191815"/>
+              <TextBlock x:Name="SidebarVersionText" Text="Windows 版 · v4.2.0" FontFamily="Microsoft YaHei UI, Consolas" FontSize="10.5" Foreground="#8A867C" Margin="0,3,0,0"/>
             </StackPanel>
           </StackPanel>
 
           <!-- Footer -->
           <Border DockPanel.Dock="Bottom" Margin="22,0,22,20" Padding="0,14,0,0" BorderBrush="#E6E2D8" BorderThickness="0,1,0,0">
             <StackPanel>
-              <TextBlock x:Name="FooterVersionText" Text="Cosmic vLLM v3.1.0" FontFamily="Consolas, Microsoft YaHei UI" FontSize="10.5" Foreground="#8A867C"/>
+              <TextBlock x:Name="FooterVersionText" Text="Cosmic Factory v4.2.0" FontFamily="Consolas, Microsoft YaHei UI" FontSize="10.5" Foreground="#8A867C"/>
               <TextBlock Text="© 2026 CosmicAGI" FontFamily="Segoe UI" FontSize="10.5" Foreground="#9E9A90" Margin="0,3,0,0"/>
             </StackPanel>
           </Border>
@@ -433,9 +475,9 @@ $hw = Get-HardwareSummary
 
           <!-- VIEW 1: WELCOME & PATH -->
           <StackPanel x:Name="ViewWelcome" Visibility="Visible">
-            <TextBlock Text="STEP 1 OF 3" FontFamily="Consolas" FontSize="10.5" FontWeight="Bold" Foreground="#C96442"/>
-            <TextBlock Text="安装 Cosmic vLLM" FontFamily="Microsoft YaHei UI, Georgia" FontSize="26" FontWeight="SemiBold" Foreground="#191815" Margin="0,4,0,0"/>
-            <TextBlock Text="本地大模型推理工作台 · 自动识别本机显卡与内存" FontFamily="Microsoft YaHei UI" FontSize="12.5" Foreground="#666259" Margin="0,6,0,20"/>
+            <TextBlock Text="步骤 1 / 3" FontFamily="Microsoft YaHei UI, Consolas" FontSize="10.5" FontWeight="Bold" Foreground="#C96442"/>
+            <TextBlock Text="安装 奇点工厂" FontFamily="Microsoft YaHei UI, Georgia" FontSize="26" FontWeight="SemiBold" Foreground="#191815" Margin="0,4,0,0"/>
+            <TextBlock Text="Cosmic Factory 本地大模型推理工作台 · 自动识别本机显卡与内存" FontFamily="Microsoft YaHei UI" FontSize="12.5" Foreground="#666259" Margin="0,6,0,20"/>
 
             <!-- Hardware Auto-Check Card -->
             <Border Background="#FFFFFF" BorderBrush="#E6E2D8" BorderThickness="1" CornerRadius="12" Padding="16,14" Margin="0,0,0,18">
@@ -485,7 +527,7 @@ $hw = Get-HardwareSummary
 
           <!-- VIEW 2: DEPLOYING PROGRESS -->
           <StackPanel x:Name="ViewProgress" Visibility="Collapsed">
-            <TextBlock Text="STEP 2 OF 3" FontFamily="Consolas" FontSize="10.5" FontWeight="Bold" Foreground="#C96442"/>
+            <TextBlock Text="步骤 2 / 3" FontFamily="Microsoft YaHei UI, Consolas" FontSize="10.5" FontWeight="Bold" Foreground="#C96442"/>
             <Grid Margin="0,4,0,0">
               <TextBlock Text="正在安装" FontFamily="Microsoft YaHei UI" FontSize="26" FontWeight="SemiBold" Foreground="#191815" VerticalAlignment="Center"/>
               <TextBlock x:Name="PctText" Text="0%" FontFamily="Consolas" FontSize="25" FontWeight="Bold" Foreground="#C96442" HorizontalAlignment="Right" VerticalAlignment="Center"/>
@@ -541,9 +583,9 @@ $hw = Get-HardwareSummary
               <Path Data="M 5,12.5 L 10,17.5 L 19.5,7.5" Stroke="#3F7354" StrokeThickness="2.4" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"
                     Width="22" Height="22" Stretch="Uniform" HorizontalAlignment="Center" VerticalAlignment="Center"/>
             </Border>
-            <TextBlock Text="STEP 3 OF 3" FontFamily="Consolas" FontSize="10.5" FontWeight="Bold" Foreground="#3F7354" Margin="0,16,0,0"/>
-            <TextBlock Text="Cosmic vLLM 已安装完成" FontFamily="Microsoft YaHei UI, Georgia" FontSize="26" FontWeight="SemiBold" Foreground="#191815" Margin="0,4,0,0"/>
-            <TextBlock Text="运行环境与快捷方式已配置就绪，现在即可启动本地推理工作台。" FontFamily="Microsoft YaHei UI" FontSize="13" Foreground="#666259" Margin="0,8,0,24"/>
+            <TextBlock Text="步骤 3 / 3" FontFamily="Microsoft YaHei UI, Consolas" FontSize="10.5" FontWeight="Bold" Foreground="#3F7354" Margin="0,16,0,0"/>
+            <TextBlock Text="奇点工厂 已安装完成" FontFamily="Microsoft YaHei UI, Georgia" FontSize="26" FontWeight="SemiBold" Foreground="#191815" Margin="0,4,0,0"/>
+            <TextBlock Text="Cosmic Factory 运行环境与快捷方式已配置就绪，现在即可启动本地推理工作台。" FontFamily="Microsoft YaHei UI" FontSize="13" Foreground="#666259" Margin="0,8,0,24"/>
 
             <Border Background="#FFFFFF" BorderBrush="#E6E2D8" BorderThickness="1" CornerRadius="12" Padding="18,16">
               <Grid>
@@ -566,7 +608,7 @@ $hw = Get-HardwareSummary
                 <Border Grid.Column="3" Background="#ECE8DE" Margin="0,2"/>
                 <StackPanel Grid.Column="4" Margin="14,0,0,0">
                   <TextBlock Text="当前版本" FontFamily="Microsoft YaHei UI" FontSize="11" Foreground="#8A867C"/>
-                  <TextBlock x:Name="DoneVersionText" Text="v3.1.0 就绪" FontFamily="Consolas, Microsoft YaHei UI" FontSize="13" FontWeight="SemiBold" Foreground="#3F7354" Margin="0,5,0,0"/>
+                  <TextBlock x:Name="DoneVersionText" Text="v4.2.0 就绪" FontFamily="Consolas, Microsoft YaHei UI" FontSize="13" FontWeight="SemiBold" Foreground="#3F7354" Margin="0,5,0,0"/>
                 </StackPanel>
               </Grid>
             </Border>
@@ -593,7 +635,7 @@ $reader = New-Object System.Xml.XmlNodeReader $xaml
 $window = [Windows.Markup.XamlReader]::Load($reader)
 
 # Bind controls
-$BrandLogoImg       = $window.FindName("BrandLogoImg")
+$BrandLogoFill      = $window.FindName("BrandLogoFill")
 $SidebarVersionText = $window.FindName("SidebarVersionText")
 $FooterVersionText  = $window.FindName("FooterVersionText")
 $LeftSidebarDrag    = $window.FindName("LeftSidebarDrag")
@@ -635,19 +677,23 @@ $FooterHintText  = $window.FindName("FooterHintText")
 $BtnSecondary    = $window.FindName("BtnSecondary")
 $BtnPrimary      = $window.FindName("BtnPrimary")
 
-# Load official logo into sidebar + taskbar icon
+# Load official logo into rounded Border ImageBrush + taskbar icon
 if ($Logo -and (Test-Path $Logo)) {
   $bmp = New-Object System.Windows.Media.Imaging.BitmapImage
   $bmp.BeginInit()
   $bmp.CacheOption = [System.Windows.Media.Imaging.BitmapCacheOption]::OnLoad
   $bmp.UriSource = New-Object System.Uri($Logo)
   $bmp.EndInit()
-  $BrandLogoImg.Source = $bmp
+  $bmp.Freeze()
+  $imgBrush = New-Object System.Windows.Media.ImageBrush($bmp)
+  $imgBrush.Stretch = [System.Windows.Media.Stretch]::UniformToFill
+  [System.Windows.Media.RenderOptions]::SetBitmapScalingMode($imgBrush, [System.Windows.Media.BitmapScalingMode]::HighQuality)
+  $BrandLogoFill.Background = $imgBrush
   $window.Icon = $bmp
 }
 
-$SidebarVersionText.Text = "Windows · v$Version"
-$FooterVersionText.Text = "Cosmic vLLM v$Version"
+$SidebarVersionText.Text = "Windows 版 · v$Version"
+$FooterVersionText.Text = "Cosmic Factory v$Version"
 $DoneVersionText.Text = "v$Version 就绪"
 $HwGpuText.Text = $hw.GpuName
 $HwDetailText.Text = $hw.Detail
@@ -754,13 +800,13 @@ $PathTextBox.Add_TextChanged({
 
 $BtnBrowse.Add_Click({
   $dlg = New-Object System.Windows.Forms.FolderBrowserDialog
-  $dlg.Description = "选择 Cosmic vLLM 安装目录"
+  $dlg.Description = "选择 奇点工厂 · Cosmic Factory 安装目录"
   $dlg.SelectedPath = $PathTextBox.Text
   $dlg.ShowNewFolderButton = $true
   if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     $chosen = $dlg.SelectedPath
-    if (-not ($chosen -match "Cosmic\s*vLLM$")) {
-      $chosen = Join-Path $chosen "Cosmic vLLM"
+    if (-not ($chosen -match "(Cosmic\s*Factory|奇点工厂)$")) {
+      $chosen = Join-Path $chosen "Cosmic Factory"
     }
     $PathTextBox.Text = $chosen
   }
@@ -880,14 +926,18 @@ $BtnPrimary.Add_Click({
 
     try {
       & $emit 6 "检查并关闭已运行的旧版进程..." 1 "正在清理运行中进程..."
-      foreach ($n in @("Cosmic vLLM", "CosmicVLLM", "llama-server")) {
+      foreach ($n in @("Cosmic Factory", "CosmicVLLM")) {
         Get-Process -Name $n -ErrorAction SilentlyContinue | ForEach-Object {
           try { Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue } catch {}
         }
       }
       try {
-        Get-CimInstance Win32_Process -Filter "CommandLine like '%cosmicvllm%'" -ErrorAction SilentlyContinue | ForEach-Object {
-          if ($_.Name -match 'python|node|electron') {
+        Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | ForEach-Object {
+          if ($_.ProcessId -eq $PID) { return }
+          $inTarget = ($S.TargetDir -and $_.ExecutablePath -and $_.ExecutablePath.StartsWith($S.TargetDir, [System.StringComparison]::OrdinalIgnoreCase))
+          $inLegacyDir = ($_.ExecutablePath -and $_.ExecutablePath -like "*\Programs\Cosmic*\*.exe" -and $_.Name -notlike "*Bots*")
+          $isWorker = ($_.CommandLine -and $_.CommandLine -match 'cosmicvllm' -and $_.Name -match 'python|node|electron')
+          if ($inTarget -or $inLegacyDir -or $isWorker) {
             try { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue } catch {}
           }
         }
@@ -895,7 +945,7 @@ $BtnPrimary.Add_Click({
       Start-Sleep -Milliseconds 500
 
       New-Item -ItemType Directory -Path $S.TargetDir -Force | Out-Null
-      & $emit 12 "正在解压 Cosmic vLLM 主程序与内置 Python 运行时..." 1 "正在高速解压组件..."
+      & $emit 12 "正在解压 奇点工厂 主程序与内置 Python 运行时..." 1 "正在高速解压组件..."
 
       $psi = New-Object System.Diagnostics.ProcessStartInfo
       $psi.FileName = $S.SevenZip
@@ -929,10 +979,10 @@ $BtnPrimary.Add_Click({
               $logLine = ""
               if ($mapped -ge 40 -and -not $loggedStage2) {
                 $loggedStage2 = $true
-                $logLine = "Extracting bundled Python 3.12 runtime & FastAPI gateway..."
+                $logLine = "正在部署内置 Python 3.12 运行时与本地网关服务..."
               } elseif ($mapped -ge 72 -and -not $loggedStage3) {
                 $loggedStage3 = $true
-                $logLine = "Deploying hardware profiles & CUDA inference descriptors..."
+                $logLine = "正在配置硬件加速档案与多引擎推理环境..."
               }
               if ($mapped -ge 72) { $phase = 3 }
               elseif ($mapped -ge 38) { $phase = 2 }
@@ -948,43 +998,48 @@ $BtnPrimary.Add_Click({
       $proc.WaitForExit()
       if ($proc.ExitCode -ne 0) {
         $errOut = $proc.StandardError.ReadToEnd()
-        throw "组件解压失败 (ExitCode=$($proc.ExitCode)): $errOut"
+        throw "组件解压失败（退出码 $($proc.ExitCode)）：$errOut"
       }
 
       & $emit 90 "核心文件校验通过，正在配置快捷方式..." 4 "正在创建桌面与开始菜单快捷方式..."
 
-      $exePath = Join-Path $S.TargetDir "Cosmic vLLM.exe"
+      $exePath = Join-Path $S.TargetDir "Cosmic Factory.exe"
       if (-not (Test-Path $exePath)) {
         $alt = Get-ChildItem -Path $S.TargetDir -Filter "*.exe" -File | Where-Object { $_.Name -notmatch "Uninstall|elevate|7za" } | Select-Object -First 1
         if ($alt) { $exePath = $alt.FullName }
       }
-      $uninstDst = Join-Path $S.TargetDir "Uninstall Cosmic vLLM.exe"
+      $uninstDst = Join-Path $S.TargetDir "Uninstall Cosmic Factory.exe"
       if ($S.Uninstaller -and (Test-Path $S.Uninstaller)) {
         Copy-Item -Path $S.Uninstaller -Destination $uninstDst -Force
       }
 
       $desktopDir = [Environment]::GetFolderPath("Desktop")
       $startPrograms = [Environment]::GetFolderPath("Programs")
-      foreach ($stale in @((Join-Path $desktopDir "CosmicVLLM.lnk"), (Join-Path $startPrograms "CosmicVLLM.lnk"))) {
+      foreach ($stale in @(
+        (Join-Path $desktopDir "CosmicVLLM.lnk"),
+        (Join-Path $desktopDir "Cosmic Factory.lnk"),
+        (Join-Path $startPrograms "CosmicVLLM.lnk"),
+        (Join-Path $startPrograms "Cosmic Factory.lnk")
+      )) {
         if (Test-Path $stale) { Remove-Item -Path $stale -Force -ErrorAction SilentlyContinue }
       }
 
       $wsh = New-Object -ComObject WScript.Shell
       if ($S.MakeDesk) {
-        $sc = $wsh.CreateShortcut((Join-Path $desktopDir "Cosmic vLLM.lnk"))
+        $sc = $wsh.CreateShortcut((Join-Path $desktopDir "奇点工厂.lnk"))
         $sc.TargetPath = $exePath; $sc.WorkingDirectory = $S.TargetDir; $sc.IconLocation = "$exePath,0"
-        $sc.Description = "Cosmic vLLM 本地大模型工作台"; $sc.Save()
+        $sc.Description = "奇点工厂 · Cosmic Factory 本地大模型工作台"; $sc.Save()
       }
       if ($S.MakeMenu) {
-        $sc = $wsh.CreateShortcut((Join-Path $startPrograms "Cosmic vLLM.lnk"))
+        $sc = $wsh.CreateShortcut((Join-Path $startPrograms "奇点工厂.lnk"))
         $sc.TargetPath = $exePath; $sc.WorkingDirectory = $S.TargetDir; $sc.IconLocation = "$exePath,0"
-        $sc.Description = "Cosmic vLLM 本地大模型工作台"; $sc.Save()
+        $sc.Description = "奇点工厂 · Cosmic Factory 本地大模型工作台"; $sc.Save()
       }
 
       & $emit 96 "正在注册系统卸载入口与程序信息..." 4 "正在完成最后配置..."
       $regPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\ai.cosmic.vllm"
       New-Item -Path $regPath -Force | Out-Null
-      Set-ItemProperty -Path $regPath -Name "DisplayName" -Value "Cosmic vLLM"
+      Set-ItemProperty -Path $regPath -Name "DisplayName" -Value "奇点工厂 · Cosmic Factory"
       Set-ItemProperty -Path $regPath -Name "DisplayVersion" -Value $S.Version
       Set-ItemProperty -Path $regPath -Name "Publisher" -Value "CosmicAGI"
       Set-ItemProperty -Path $regPath -Name "InstallLocation" -Value $S.TargetDir
@@ -997,7 +1052,11 @@ $BtnPrimary.Add_Click({
       Set-ItemProperty -Path $regPath -Name "NoRepair" -Value 1 -Type DWord
       Set-ItemProperty -Path $regPath -Name "EstimatedSize" -Value 320000 -Type DWord
 
-      & $emit 100 "Cosmic vLLM v$($S.Version) 部署完成！" 5 "安装已完成"
+      # Remove old legacy CosmicVLLM uninstall key if present so Apps & Features has one clean entry
+      $oldReg = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\5d1e5b41-7084-51a2-99ea-6520e3745155"
+      if (Test-Path $oldReg) { Remove-Item -Path $oldReg -Recurse -Force -ErrorAction SilentlyContinue }
+
+      & $emit 100 "奇点工厂 · Cosmic Factory v$($S.Version) 部署完成！" 5 "安装已完成"
       $S.DoneExe = $exePath
       $S.Completed = $true
       Start-Sleep -Milliseconds 420
@@ -1032,7 +1091,7 @@ $BtnPrimary.Add_Click({
         $ViewComplete.Visibility = "Visible"
         $BtnSecondary.Content    = "稍后启动"
         $BtnSecondary.Visibility = "Visible"
-        $BtnPrimary.Content      = "立即启动 Cosmic vLLM"
+        $BtnPrimary.Content      = "立即启动 奇点工厂"
         $BtnPrimary.IsEnabled    = $true
         $FooterHintText.Text     = "已注册至 Windows 应用列表 · 随时可卸载"
       } else {

@@ -57,6 +57,9 @@ import { FinetuneView } from "./views/FinetuneView";
 import { ProfileView } from "./views/ProfileView";
 
 gsap.registerPlugin(useGSAP);
+if (typeof window !== "undefined" && window.cosmic?.softwareUi) {
+  gsap.ticker.fps(30);
+}
 
 export const App: React.FC = () => {
   const shellRef = useRef<HTMLDivElement | null>(null);
@@ -234,16 +237,29 @@ export const App: React.FC = () => {
     }).catch(() => {});
   }, [edition, canAccessWorkspace]);
 
+  const liveInFlightRef = useRef(false);
   const refreshLive = useCallback(() => {
-    if (!canAccessWorkspace) return;
-    api.hardware().then(setHardware).catch(() => {});
-    api.runtimeStatus().then((r) => {
-      setRuntime(r);
-      if (r.mode) setActiveMode(r.mode);
-    }).catch(() => {});
-    api.tunnelStatus().then(setTunnel).catch(() => {});
-    api.downloads().then((r) => setDownloads(r.tasks)).catch(() => {});
+    if (!canAccessWorkspace || liveInFlightRef.current) return;
+    liveInFlightRef.current = true;
+    Promise.allSettled([
+      api.hardware().then(setHardware),
+      api.runtimeStatus().then((r) => {
+        setRuntime(r);
+        if (r.mode) setActiveMode(r.mode);
+      }),
+      api.tunnelStatus().then(setTunnel),
+      api.downloads().then((r) => setDownloads(r.tasks)),
+    ]).finally(() => {
+      liveInFlightRef.current = false;
+    });
   }, [canAccessWorkspace]);
+
+  const liveBusy = Boolean(
+    runtime?.status === "loading" ||
+    runtime?.status === "ready" ||
+    runtime?.slots?.some((s) => s.status === "loading" || s.status === "ready") ||
+    downloads.some((d) => d.status === "downloading" || d.status === "queued"),
+  );
 
   useEffect(() => {
     checkAccountGate();
@@ -253,12 +269,27 @@ export const App: React.FC = () => {
     if (!canAccessWorkspace) return;
     refreshStatic();
     refreshLive();
-    const timer = window.setInterval(refreshLive, 3500);
     return () => {
       staticRequest.current++;
-      window.clearInterval(timer);
     };
   }, [canAccessWorkspace, refreshStatic, refreshLive]);
+
+  useEffect(() => {
+    if (!canAccessWorkspace) return;
+    const pollMs = liveBusy ? 3500 : 7000;
+    const tick = () => {
+      if (!document.hidden) refreshLive();
+    };
+    const timer = window.setInterval(tick, pollMs);
+    const onVis = () => {
+      if (!document.hidden) refreshLive();
+    };
+    document.addEventListener("visibilitychange", onVis);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVis);
+    };
+  }, [canAccessWorkspace, liveBusy, refreshLive]);
 
   // Downloads finish outside the library view. Refresh once per newly
   // completed batch so that a repaired card becomes loadable without restart.
@@ -397,10 +428,10 @@ export const App: React.FC = () => {
 
   const primaryGpu = hardware?.gpus?.[0];
   const cpuPct = Math.max(0, Math.min(100, Math.round(hardware?.cpu_usage_pct ?? 0)));
-  const vramPct = hardware && hardware.total_vram_gib > 0
-    ? Math.round((hardware.used_vram_gib / hardware.total_vram_gib) * 100)
+  const vramPct = hardware && (hardware.total_vram_gib ?? 0) > 0
+    ? Math.max(0, Math.min(100, Math.round(((hardware.used_vram_gib ?? 0) / hardware.total_vram_gib) * 100)))
     : 0;
-  const ramPct = hardware ? Math.round(hardware.ram.used_pct) : 0;
+  const ramPct = hardware?.ram ? Math.max(0, Math.min(100, Math.round(hardware.ram.used_pct ?? 0))) : 0;
   const activeDownloadsCount = new Set(
     downloads
       .filter((d) => ["queued", "downloading", "verifying"].includes(d.status))
@@ -714,7 +745,12 @@ export const App: React.FC = () => {
                 modelDirs={modelDirs}
                 hardware={hardware}
                 runtime={runtime}
+                downloads={downloads}
                 onRefresh={refreshStatic}
+                onRefreshDownloads={() => {
+                  refreshLive();
+                  refreshStatic();
+                }}
                 onLoadModelClick={(id) => handleOpenLoadModal(id)}
                 onEject={handleEject}
                 onOpenMediaTab={openMediaTab}
@@ -806,7 +842,7 @@ export const App: React.FC = () => {
                 <>
                   <span style={{ color: "var(--ink)", fontWeight: 600 }}>{primaryGpu.name}</span>
                   <span className="mini-meter" title="Apple 统一内存实时占用">
-                    统一内存 {hardware ? `${hardware.ram.used_gib.toFixed(1)}/${hardware.ram.total_gib.toFixed(0)}G` : "—"}
+                    统一内存 {hardware?.ram ? `${(hardware.ram.used_gib ?? 0).toFixed(1)}/${(hardware.ram.total_gib ?? 0).toFixed(0)}G` : "—"}
                     <span className="mini-bar">
                       <div style={{ width: `${ramPct}%` }} />
                     </span>
@@ -816,12 +852,12 @@ export const App: React.FC = () => {
                 <>
                   <span style={{ color: "var(--ink)", fontWeight: 600 }}>{hardware && hardware.gpus.length > 1 ? hardware.gpus.length + " 张 GPU" : primaryGpu.name}</span>
                   <span className="mini-meter" title="显存占用">
-                    VRAM {hardware?.used_vram_gib.toFixed(1)}/{hardware?.total_vram_gib.toFixed(0)}G
+                    VRAM {(hardware?.used_vram_gib ?? 0).toFixed(1)}/{(hardware?.total_vram_gib ?? 0).toFixed(0)}G
                     <span className="mini-bar">
                       <div style={{ width: `${vramPct}%` }} />
                     </span>
                   </span>
-                  {hardware?.gpus.map(g => <span key={g.index} title={g.name}>GPU {g.index} · {g.utilization_pct}% · {g.temperature_c > 0 ? g.temperature_c + "°C" : "—"}{g.thermal_slowdown === true && " · 温度降频"}</span>)}
+                  {hardware?.gpus.map(g => <span key={g.index} title={g.name}>GPU {g.index} · {g.utilization_pct ?? 0}% · {(g.temperature_c ?? 0) > 0 ? g.temperature_c + "°C" : "—"}{g.thermal_slowdown === true && " · 温度降频"}</span>)}
                 </>
               )
             ) : (
@@ -829,7 +865,7 @@ export const App: React.FC = () => {
             )}
             {hardware && !(hardware.is_apple_silicon || primaryGpu?.unified_memory) && (
               <span className="mini-meter" title="系统内存占用">
-                RAM {hardware.ram.used_gib.toFixed(1)}/{hardware.ram.total_gib.toFixed(0)}G
+                RAM {(hardware.ram?.used_gib ?? 0).toFixed(1)}/{(hardware.ram?.total_gib ?? 0).toFixed(0)}G
                 <span className="mini-bar">
                   <div style={{ width: `${ramPct}%` }} />
                 </span>

@@ -59,13 +59,49 @@ function promote(stage, dest, cfg, inspectFile = inspect) {
   fs.writeFileSync(path.join(stage,'windows-verified.json'),JSON.stringify({verifiedAt:new Date().toISOString(),installer:cfg.installer,...proof},null,2),{flag:'wx'});
   fs.renameSync(stage,dest);
 }
-function run() {
+function buildUnifiedReleaseArgs(cli, stage, info, selector) {
+  const metadata = info.product === 'Cosmic Bots'
+    ? ['--config.extraMetadata.description=Cosmic Bots - your local-first AI agent team.']
+    : [];
+  if (selector) metadata.push('--config.win.signtoolOptions.certificateSha1=' + selector);
+  return {
+    electronBuilderArgs: [cli, ...metadata, '--win', 'dir', '--x64', '--publish', 'never', '--config.directories.output=' + stage],
+    installerScript: path.resolve(__dirname, '../installer/build-win-installer.mjs'),
+    installerArgs: [
+      '--skip-build',
+      '--skip-pack',
+      '--unpacked-dir', path.join(stage, 'win-unpacked'),
+      '--stage-dir', path.join(stage, '.installer-stage'),
+      '--out-file', path.join(stage, info.installer),
+    ],
+  };
+}
+async function signWindowsExecutable(root, filePath, selector) {
+  const eb = require.resolve('electron-builder/package.json', { paths: [root] });
+  const libDir = path.dirname(require.resolve('app-builder-lib/package.json', { paths: [path.dirname(eb)] }));
+  const { Packager } = require(path.join(libDir, 'out/index.js'));
+  const { AppInfo } = require(path.join(libDir, 'out/appInfo.js'));
+  const { WinPackager } = require(path.join(libDir, 'out/winPackager.js'));
+  const pkgJson = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
+  const winCfg = { ...(pkgJson.build?.win || {}) };
+  if (selector) {
+    winCfg.signtoolOptions = { ...(winCfg.signtoolOptions || {}), certificateSha1: selector };
+  }
+  const packager = new Packager({ projectDir: root, config: { ...pkgJson.build, win: winCfg } });
+  await packager.validateConfig();
+  packager._appInfo = new AppInfo(packager, null);
+  const winPackager = new WinPackager(packager);
+  const signed = await winPackager._sign(filePath);
+  check(signed, 'Failed to Authenticode-sign Windows installer executable');
+  return signed;
+}
+async function run() {
   const pin=preflight(process.platform,process.env);
   const root=process.cwd();
   const pkg=JSON.parse(fs.readFileSync(path.join(root,'package.json'),'utf8'));
   const version=pkg.version;
   check(/^\d+\.\d+\.\d+$/.test(version),'Expected a stable release version');
-  const info={product:'Cosmic vLLM',installer:'CosmicVLLM-Windows-'+version+'-x64-Setup.exe'};
+  const info={product:'Cosmic Factory',installer:'CosmicFactory-Windows-'+version+'-x64-Setup.exe'};
   const output=path.join(root,'release');
   fs.mkdirSync(output,{recursive:true});
   check(fs.lstatSync(output).isDirectory(),'Unexpected release directory');
@@ -76,10 +112,16 @@ function run() {
   try {
     const packagePath=require.resolve('electron-builder/package.json',{paths:[root]});
     const cli=path.join(path.dirname(packagePath),require(packagePath).bin['electron-builder']);
-    const metadata=info.product==='Cosmic Bots'?['--config.extraMetadata.description=Cosmic Bots - your local-first AI agent team.']:[];
     const selector = (process.env.WIN_CERT_THUMBPRINT || '').trim();
-    if (selector) metadata.push('--config.win.signtoolOptions.certificateSha1='+selector);
-    execFileSync(process.execPath,[cli,...metadata,'--win','nsis','--x64','--publish','never','--config.directories.output='+stage],{cwd:root,stdio:'inherit'});
+    const plan = buildUnifiedReleaseArgs(cli, stage, info, selector);
+    execFileSync(process.execPath, plan.electronBuilderArgs, { cwd: root, stdio: 'inherit' });
+    execFileSync(process.execPath, [plan.installerScript, ...plan.installerArgs], {
+      cwd: root,
+      stdio: 'inherit',
+      env: { ...process.env, COSMIC_SIGNED_STAGE: '1' },
+    });
+    const installerPath = path.join(stage, info.installer);
+    await signWindowsExecutable(root, installerPath, selector);
     promote(stage,dest,{...info,pin,version});
     complete=true;
     console.log('Verified Windows release:',dest);
@@ -88,17 +130,19 @@ function run() {
   }
 }
 if (require.main===module) {
-  try {
-    const option = process.argv[2];
-    if (option && option !== '--preflight') throw new Error('Unknown signing option.');
-    require('./worker.cjs').prepareWorker();
-    if (option === '--preflight') preflight(process.platform,process.env);
-    else run();
-  } catch (error) {
-    console.error(error.code || error.status || error.signal
-      ? 'Windows signing or packaging failed. No release was promoted.'
-      : error.message);
-    process.exitCode = 1;
-  }
+  (async () => {
+    try {
+      const option = process.argv[2];
+      if (option && option !== '--preflight') throw new Error('Unknown signing option.');
+      require('./worker.cjs').prepareWorker();
+      if (option === '--preflight') preflight(process.platform,process.env);
+      else await run();
+    } catch (error) {
+      console.error(error.code || error.status || error.signal
+        ? 'Windows signing or packaging failed. No release was promoted.'
+        : error.message);
+      process.exitCode = 1;
+    }
+  })();
 }
-module.exports={preflight,validate,verifyPair,promote};
+module.exports={preflight,validate,verifyPair,promote,buildUnifiedReleaseArgs,signWindowsExecutable};

@@ -6,10 +6,77 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import statistics
 import tempfile
 import threading
 from typing import Any
+
+
+ENGINE_DISPLAY_NAMES: dict[str, str] = {
+    "cosmic_turbo": "Cosmic 极速引擎",
+    "cosmic_compress": "Cosmic 均衡引擎",
+    "cosmic_universe": "Cosmic 压缩引擎",
+    "cosmic_hyper": "Cosmic 专核引擎",
+    "standard": "Cosmic 原生推理核",
+    "vllm": "Cosmic 并发推理核",
+}
+
+DRIVER_DISPLAY_NAMES: dict[str, str] = {
+    "turbo_core": "Cosmic 极速引擎",
+    "compress_core": "Cosmic 均衡引擎",
+    "universe_core": "Cosmic 压缩引擎",
+    "hyper_core": "Cosmic 专核引擎",
+    "native_cuda_core": "Cosmic 原生推理核",
+    "vllm_core": "Cosmic 并发推理核",
+    "cosmic_apple_mlx": "Cosmic 苹果极速引擎",
+    "apple_mlx_core": "Cosmic 苹果极速引擎",
+    "native_metal_core": "Cosmic 苹果极速引擎",
+}
+
+MODE_DISPLAY_NAMES: dict[str, str] = {
+    "cosmic_turbo": "速度模式",
+    "cosmic_compress": "适中模式",
+    "cosmic_universe": "压缩模式",
+    "cosmic_hyper": "极致模式",
+    "standard": "兼容模式",
+    "vllm": "并发模式",
+}
+
+_CUSTOMER_SCRUB_RULES: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(r"\bcosmic\s+vllm\b", re.IGNORECASE), "Cosmic Factory"),
+    (re.compile(r"原装\s*vllm|vllm\s*官方推理", re.IGNORECASE), "Cosmic 并发推理核"),
+    (re.compile(r"llama\.cpp\s*官方推理", re.IGNORECASE), "Cosmic 原生推理核"),
+    (re.compile(r"multi[-_]?turboquant|\bturboquant\b", re.IGNORECASE), "Cosmic KV 压缩"),
+    (re.compile(r"\bdflash2?\b", re.IGNORECASE), "辅助预测权重"),
+    (re.compile(r"\bvolta[-_\s]+forever\b", re.IGNORECASE), "Cosmic Volta 兼容加速"),
+    (re.compile(r"\brapid[-_]?mlx\b|\bvllm[-_]?mlx\b|\bomlx\b|\bmlx[-_]?lm\b", re.IGNORECASE), "Cosmic 苹果极速引擎"),
+    (re.compile(r"\bmlx\b", re.IGNORECASE), "Cosmic 苹果极速引擎"),
+    (re.compile(r"\bfreetoken\b|\bfree\s+token\b|\bft\.exe\b|\bft-venv-cu\d+\b", re.IGNORECASE), "Cosmic 极速引擎"),
+    (re.compile(r"\bstrata(?:[-_](?:control|q\d+(?:[-_]lite)?))?(?:\.py|\.cmd)?\b", re.IGNORECASE), "Cosmic 均衡引擎"),
+    (re.compile(r"\bktransformers\b|\bkt[-_]kernel\b", re.IGNORECASE), "Cosmic 压缩引擎"),
+    (re.compile(r"\bninfer(?:[-_]v100)?\b", re.IGNORECASE), "Cosmic 专核引擎"),
+    (re.compile(r"llama\.cpp|\bllamacpp\b|llama[-_]server(?:\.exe)?|llama[-_]cli(?:\.exe)?|\bik_llama\b|\bggml\b", re.IGNORECASE), "Cosmic 原生推理核"),
+    (re.compile(r"(?<![a-z0-9_.])vllm(?:[_-]core)?(?:\.exe)?(?![a-z0-9_])(?!-tunnel)", re.IGNORECASE), "Cosmic 并发推理核"),
+    (re.compile(r"\bllama[-_]?factory\b|\bms[-_]?swift\b", re.IGNORECASE), "Cosmic 微调引擎"),
+]
+
+
+def scrub_customer_text(text: str) -> str:
+    """Scrub third-party inference framework names from customer-facing strings and reports."""
+    out = str(text or "")
+    for pat, rep in _CUSTOMER_SCRUB_RULES:
+        out = pat.sub(rep, out)
+    return out
+
+
+def format_engine_display(engine_id: str | None, internal_driver: str | None = None) -> str:
+    """Return canonical Cosmic customer-facing engine display name."""
+    if internal_driver and internal_driver in DRIVER_DISPLAY_NAMES:
+        return DRIVER_DISPLAY_NAMES[internal_driver]
+    if engine_id and engine_id in ENGINE_DISPLAY_NAMES:
+        return ENGINE_DISPLAY_NAMES[engine_id]
+    return "Cosmic 推理引擎"
 
 
 def timing_key(model: dict, driver: str, engine: str, gpu_ids: str,
@@ -76,9 +143,9 @@ class LoadHistory:
 def cold_seconds(driver: str, size_gib: float) -> float | None:
     """Rough first-run priors, never inferred from RSS or a stage percentage.
 
-    See docs/workstation-measurements.md. The Windows Strata loads took
-    ~138 s (35B) and ~500 s (62 GiB Flash Next). vLLM and FreeToken include
-    compilation. Cached files or different storage can change this substantially.
+    See docs/workstation-measurements.md. The Windows balanced engine loads took
+    ~138 s (35B) and ~500 s (62 GiB Flash Next). Concurrent and turbo engines
+    include compilation. Cached files or different storage can change this substantially.
     """
     if not math.isfinite(size_gib) or size_gib <= 0:
         return None

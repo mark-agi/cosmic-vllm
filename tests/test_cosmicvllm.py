@@ -783,7 +783,7 @@ class CosmicVLLMV2Tests(unittest.TestCase):
 
                 dense = {"name": "gemma-4-E2B_q4_0-it", "path": str(root / "gemma.gguf"),
                          "format": "gguf", "shards": 1, "is_moe": False}
-                with self.assertRaisesRegex(ValueError, "不支持"):
+                with self.assertRaisesRegex(RuntimeError, "不支持"):
                     resolve_launch_spec(model=dense, cfg=cfg, port=18089, engine_override="cosmic_compress")
                 spec_dense = resolve_launch_spec(model=dense, cfg=cfg, port=18089, engine_override="auto")
                 self.assertEqual(spec_dense.engine_id, "standard")
@@ -1245,7 +1245,7 @@ class CosmicVLLMV2Tests(unittest.TestCase):
         mac_ids = [e["id"] for e in mac_eng["engines"]]
         self.assertEqual(mac_ids, ["cosmic_turbo", "cosmic_compress", "cosmic_universe", "standard", "vllm"])
         turbo = next(e for e in mac_eng["engines"] if e["id"] == "cosmic_turbo")
-        self.assertIn("极速模式", turbo["name"])
+        self.assertIn("速度模式", turbo["name"])
         self.assertTrue(turbo["supports_anthropic"])
 
         mac_plg = self.client.get("/api/plugins?edition=macos").json()
@@ -1277,7 +1277,8 @@ class CosmicVLLMV2Tests(unittest.TestCase):
             found = scan_library([tmp], {"is_apple_silicon": True, "total_vram_gib": 16.0, "ram": {"total_gib": 16.0}})
             self.assertEqual(len(found), 1)
             self.assertEqual(found[0]["format"], "mlx")
-            self.assertEqual(found[0]["quant"], "4-bit MLX")
+            self.assertIn("苹果", found[0]["quant"])
+            self.assertNotIn("MLX", found[0]["quant"])
             self.assertIn("cosmic_turbo", found[0]["compatible_engines"])
 
             spec = _build_apple_mlx_launch_spec(
@@ -1327,7 +1328,7 @@ class CosmicVLLMV2Tests(unittest.TestCase):
         self.assertGreater(m8_turbo["decode_tps"], m8_std["decode_tps"] * 1.15)
         self.assertLessEqual(m8_turbo["decode_tps"], 26.0)
         calc_blob = json.dumps(r_m4, ensure_ascii=False).lower()
-        self.assertIn("llama.cpp 官方推理", calc_blob)
+        self.assertIn("兼容模式", calc_blob)
         for internal_term in ("turboquant", "strata", "freetoken", "ktransformers", "rapid-mlx", "omlx"):
             self.assertNotIn(internal_term, calc_blob)
 
@@ -1673,7 +1674,7 @@ class CosmicVLLMV2Tests(unittest.TestCase):
         from cosmicvllm.api import _estimate_messages_prompt_tokens, _parse_semver
 
         # 1. Current version and semver comparison
-        self.assertEqual(__version__, "4.1.7")
+        self.assertEqual(__version__, "4.2.0")
         self.assertGreater(_parse_semver("4.1.1"), _parse_semver("4.1.0"))
         self.assertEqual(_parse_semver("v4.0.0"), (4, 0, 0))
 

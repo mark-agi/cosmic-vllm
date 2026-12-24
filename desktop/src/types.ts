@@ -11,7 +11,7 @@ export type NavTab =
   | "finetune"
   | "profile";
 
-export type PerformanceModeId = "max_speed" | "balanced" | "memory_tier";
+export type PerformanceModeId = "max_speed" | "balanced" | "memory_tier" | "hyper_speed";
 
 export interface GpuIdentity {
   index?: number;
@@ -147,7 +147,7 @@ export interface EngineCustomConfig {
   ubatch_size?: number;
   parallel?: number;
   threads?: number;
-  // vLLM
+  // Concurrent server engine
   dtype?: string;
   gpu_memory_utilization?: number;
   max_model_len?: number;
@@ -202,6 +202,42 @@ export interface BenchmarkResult {
   completion_tokens: number;
   elapsed_s: number;
   measured_at: number;
+}
+
+export interface BenchmarkSuiteRow {
+  engine_id: string;
+  display_name: string;
+  status: string;
+  error?: string;
+  load_time_s?: number;
+  ttft_ms?: number;
+  ttft_p95_ms?: number;
+  decode_tps?: number;
+  e2e_tps?: number;
+  peak_vram_mib?: number;
+  resident_ram_mib?: number;
+  speedup_vs_standard_pct?: number | null;
+  speedup_vs_lmstudio_pct?: number | null;
+  speedup_vs_vllm_pct?: number | null;
+  target_300_tps_met?: boolean;
+}
+
+export interface BenchmarkSuiteResult {
+  timestamp: string;
+  model_id: string;
+  model_name: string;
+  gpu_ids: string;
+  context_length: number;
+  max_tokens: number;
+  warmup_runs: number;
+  prompt_count: number;
+  best_cosmic_engine: string | null;
+  best_cosmic_display_name?: string | null;
+  best_decode_tps: number;
+  target_300_tps_met: boolean;
+  avg_speedup_vs_standard_pct: number | null;
+  results: BenchmarkSuiteRow[];
+  output_path?: string;
 }
 
 export interface LoadPlanPreview {
@@ -463,6 +499,11 @@ export interface DownloadTask {
   filename: string;
   url: string;
   dest_path: string;
+  group_id?: string;
+  group_downloaded_bytes?: number;
+  group_total_bytes?: number;
+  group_progress_pct?: number;
+  group_status?: string;
   status: "queued" | "downloading" | "verifying" | "completed" | "paused" | "cancelled" | "failed";
   total_bytes: number;
   downloaded_bytes: number;
@@ -470,6 +511,31 @@ export interface DownloadTask {
   speed_bps: number;
   eta_seconds: number | null;
   error: string;
+}
+
+export interface DownloadShardInfo {
+  id: string;
+  filename: string;
+  status: DownloadTask["status"];
+  downloaded_bytes: number;
+  total_bytes: number;
+  error?: string;
+}
+
+export interface DownloadGroupSummary {
+  group_id: string;
+  source: string;
+  repo_id: string;
+  status: DownloadTask["status"];
+  group_downloaded_bytes: number;
+  group_total_bytes: number;
+  progress_pct: number;
+  total_files: number;
+  completed_files: number;
+  failed_files: number;
+  downloading_files: number;
+  failed_shard_ids: string[];
+  shards: DownloadShardInfo[];
 }
 
 export interface AddonItem {
@@ -802,7 +868,14 @@ export interface CompanionToolItem {
   name: string;
   category: "ai_app" | "ops_tool" | string;
   installed: boolean;
+  version?: string | null;
   binary?: string | null;
+  status_label?: string;
+  install_method?: string;
+  platform_supported?: boolean;
+  legacy_alias?: boolean;
+  service_active?: boolean;
+  persistence_mode_enabled?: boolean | null;
   summary: string;
   action_label: string;
   download_url: string;
@@ -1142,7 +1215,7 @@ export interface HardwareCalcPayload {
     linux_gpu_unlock: boolean;
     gpu_supports_unlock: boolean;
     arch_filter?: "all" | "dense" | "moe";
-    inference_mode?: "auto" | "cosmic_turbo" | "cosmic_compress" | "cosmic_universe" | "standard" | "vllm";
+    inference_mode?: "auto" | "cosmic_turbo" | "cosmic_compress" | "cosmic_hyper" | "cosmic_universe" | "standard" | "vllm";
     custom_params_b?: number | null;
     custom_weight_gib?: number | null;
     extra_gpus?: {gpu_model: string; gpu_count: number}[];

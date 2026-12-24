@@ -9,6 +9,9 @@ import { version as buildVersion } from "../package.json";
 document.title = `${factoryName} v${buildVersion}`;
 
 document.documentElement.lang = isChinese ? "zh-CN" : "en";
+if (window.cosmic?.softwareUi) {
+  document.documentElement.dataset.softwareUi = "1";
+}
 resumeLocalLogin();
 window.addEventListener("pageshow", event => {
   if (event.persisted) resumeLocalLogin();

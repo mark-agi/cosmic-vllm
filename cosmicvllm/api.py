@@ -33,7 +33,11 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from . import __version__, remote_access as access
-from .hardware_diagnostics import HardwareDiagnostics
+from .benchmarks import BenchmarkSuiteRunner
+from .diagnostic_report import LocalModelRequiredError, LocalReportError, generate_local_diagnostic_report
+from .gpu_checks import GpuIsolationConflictError
+from .hardware_diagnostics import HardwareDiagnostics, load_latest_telemetry
+from .load_timing import format_engine_display, scrub_customer_text
 from .dashboard import summary as dashboard_summary
 from .upstream import close_stream
 from .calculator import estimate_hardware_performance
@@ -126,14 +130,42 @@ class LoadRequest(BaseModel):
 
 
 class DiagnosticRequest(BaseModel, extra="forbid"):
-    scope: Literal["all", "cpu", "memory", "disk", "board"] = "all"
+    scope: Literal["all", "gpu", "psu", "cpu", "memory", "disk", "board"] = "all"
     volume: Literal["data", "models"] = "data"
+    gpu_uuids: list[str] = Field(default_factory=list, max_length=16)
+    gpu_tool: Literal["auto", "dcgm", "gpu_burn", "both"] = "auto"
+    psu_duration_s: int = Field(default=35, ge=15, le=120)
+    gpu_burn_duration_s: int = Field(default=30, ge=5, le=600)
+    gpu_burn_isolated: bool = False
+    force_isolate: bool = False
 
 
 class GpuDiagnosticRequest(BaseModel, extra="forbid"):
     scope: Literal["gpu_burn", "dcgm"]
     gpu_uuid: str = Field(pattern=r"^GPU-[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$")
     confirmation: Literal["run-single-gpu-load"]
+    gpu_burn_duration_s: int = Field(default=30, ge=5, le=600)
+    gpu_burn_isolated: bool = False
+    force_isolate: bool = False
+
+
+class DiagnosticReportRequest(BaseModel):
+    job_id: str | None = None
+    slot_id: str | None = None
+    auto_load_model_id: str | None = None
+
+
+class BenchmarkSuiteRequest(BaseModel):
+    model_id: str
+    engines: list[str] | None = None
+    gpu_ids: str | None = None
+    context_length: int = Field(default=8192, ge=512, le=1048576)
+    max_tokens: int = Field(default=256, ge=16, le=4096)
+    warmup_runs: int = Field(default=1, ge=0, le=5)
+    prompts: list[str] | None = None
+    lmstudio_baseline_json: str | None = None
+    include_lmstudio: bool = True
+    debranded: bool = True
 
 
 class MultiGpuTestRequest(BaseModel):
@@ -207,6 +239,18 @@ class DownloadStartRequest(BaseModel):
     expected_sha256: str = ""
     dest_dir: str | None = None
     avatar_url: str = ""
+    alternate_urls: list[str] = Field(default_factory=list)
+    group_id: str = ""
+    allow_companion: bool = False
+
+
+class DownloadGroupStartRequest(BaseModel):
+    source: str = "modelscope"
+    repo_id: str
+    files: list[dict[str, Any]]
+    dest_dir: str | None = None
+    avatar_url: str = ""
+    group_id: str = ""
 
 
 class TurboQuantCalcRequest(BaseModel):
@@ -447,11 +491,20 @@ def _manual_update(manifest: dict[str, Any], edition: str) -> dict[str, Any] | N
             or _parse_semver(version) <= _parse_semver(__version__)):
         return None
     if edition == "windows":
-        kind, filename = "nsis", f"CosmicVLLM-Windows-{version}-x64-Setup.exe"
+        kind = "nsis"
+        allowed_filenames = (
+            f"CosmicFactory-Windows-{version}-x64-Setup.exe",
+            f"CosmicVLLM-Windows-{version}-x64-Setup.exe",
+        )
     else:
-        kind, filename = "dmg", f"CosmicVLLM-macOS-{version}-arm64.dmg"
+        kind = "dmg"
+        allowed_filenames = (
+            f"CosmicFactory-macOS-{version}-arm64.dmg",
+            f"CosmicVLLM-macOS-{version}-arm64.dmg",
+        )
+    filename = str(entry.get("filename") or "")
     digest = str(entry.get("sha256") or "").lower()
-    if (entry.get("filename") != filename or entry.get("kind") != kind
+    if (filename not in allowed_filenames or entry.get("kind") != kind
             or not re.fullmatch(r"[a-f0-9]{64}", digest)):
         return None
     url = str(entry.get("url") or "")
@@ -475,7 +528,17 @@ class _NoUpdateRedirect(urllib.request.HTTPRedirectHandler):
 
 def _open_update(req: urllib.request.Request, timeout: float):
     _check_update_url(req.full_url)
-    return urllib.request.build_opener(_NoUpdateRedirect()).open(req, timeout=timeout)
+    direct = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoUpdateRedirect())
+    system = urllib.request.build_opener(_NoUpdateRedirect())
+    try:
+        return direct.open(req, timeout=timeout)
+    except urllib.error.HTTPError:
+        raise
+    except (OSError, urllib.error.URLError) as original:
+        try:
+            return system.open(req, timeout=timeout)
+        except Exception:
+            raise original
 
 
 _MAX_CHAT_FILE_BYTES = 20 * 1024 * 1024
@@ -694,7 +757,11 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
     from .remote_channel import DeviceChannel, identity
     from .tunnel import refresh_cosmic_session
 
-    diagnostics = HardwareDiagnostics()
+    store = ConfigStore(data_dir)
+    store.config.gateway_host = gateway_host
+    if gateway_port is not None:
+        store.config.gateway_port = gateway_port
+    diagnostics = HardwareDiagnostics(data_dir=store.data_dir)
 
     @asynccontextmanager
     async def channel_lifespan(_):
@@ -728,12 +795,9 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
         allow_headers=["*"],
     )
 
-    store = ConfigStore(data_dir)
-    store.config.gateway_host = gateway_host
-    if gateway_port is not None:
-        store.config.gateway_port = gateway_port
     _authorization_lock = threading.Lock()
     _authorization: dict[str, Any] = {}
+    _authorization_seq = [0]
 
     access_control = access.RemoteAccess()
 
@@ -822,7 +886,7 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
             cloud_data = sync_local_vllm_usage_to_cloud(
                 acc,
                 device_id=store.config.device_id,
-                machine_name=os.environ.get("COMPUTERNAME") or os.uname().nodename if hasattr(os, "uname") else "Cosmic vLLM",
+                machine_name=os.environ.get("COMPUTERNAME") or os.uname().nodename if hasattr(os, "uname") else "Cosmic Factory",
                 gpu_summary=gpu_sum,
                 usage_summary=summary,
             )
@@ -1120,7 +1184,7 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
             return
         if _has_valid_api_key(request):
             return
-        raise HTTPException(status_code=401, detail="Invalid or missing CosmicVLLM API key")
+        raise HTTPException(status_code=401, detail="Invalid or missing Cosmic Factory API key")
 
     # ---------------- Core System & Config ----------------
 
@@ -1526,6 +1590,71 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
 
+    def _scrub_customer_payload(obj: Any) -> Any:
+        text_keys = {
+            "summary",
+            "warning",
+            "error",
+            "launch_error",
+            "engine_label",
+            "backend_display",
+            "backend_name",
+            "plan_summary",
+            "plan_warning",
+            "load_stage",
+            "speed_note",
+            "status_label",
+            "tagline",
+            "role",
+            "description",
+            "message",
+            "note",
+            "name",
+            "label",
+            "quant",
+        }
+        preserve_keys = {
+            "engine_id",
+            "backend_driver",
+            "id",
+            "product",
+            "model_id",
+            "served_model_id",
+            "slot_id",
+            "gpu_ids",
+            "binary",
+            "url",
+            "download_url",
+            "web_url",
+            "openai_url",
+            "anthropic_url",
+            "dashboard_url",
+            "api_url",
+            "command",
+            "repo",
+            "install_method",
+        }
+        if isinstance(obj, list):
+            return [_scrub_customer_payload(item) for item in obj]
+        if isinstance(obj, dict):
+            is_companion = obj.get("category") in ("ops_tool", "ai_app")
+            out: dict[str, Any] = {}
+            for k, v in obj.items():
+                if k in preserve_keys:
+                    out[k] = v
+                elif k == "name" and (is_companion or "repo_id" in obj or "path" in obj):
+                    out[k] = v
+                elif k in text_keys and isinstance(v, str):
+                    out[k] = scrub_customer_text(v)
+                elif k == "error_tail" and isinstance(v, list):
+                    out[k] = [scrub_customer_text(str(x)) for x in v]
+                elif isinstance(v, (dict, list)):
+                    out[k] = _scrub_customer_payload(v)
+                else:
+                    out[k] = v
+            return out
+        return obj
+
     @app.get("/api/engines")
     def api_engines(edition: str | None = None):
         ed = resolve_edition(edition)
@@ -1537,7 +1666,7 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
                 component = {"cosmic_turbo": "freetoken", "cosmic_compress": "strata"}.get(eng["id"])
                 if component and binaries.get(component):
                     eng["update"] = dedicated_update_info(eng["id"], binaries[component])
-        return {"edition": ed, "engines": engines, "modes": get_performance_modes(edition=ed)}
+        return _scrub_customer_payload({"edition": ed, "engines": engines, "modes": get_performance_modes(edition=ed)})
 
     @app.get("/api/engines/install-status")
     def api_engines_install_status():
@@ -1559,11 +1688,11 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
 
     @app.get("/api/plugins")
     def api_plugins(edition: str | None = None):
-        return get_all_plugins(store.config, _hw(), edition=edition)
+        return _scrub_customer_payload(get_all_plugins(store.config, _hw(), edition=edition))
 
     @app.get("/api/addons")
     def api_addons(edition: str | None = None):
-        return {"edition": resolve_edition(edition), "addons": get_addons(store.config, _hw(), edition=edition)}
+        return _scrub_customer_payload({"edition": resolve_edition(edition), "addons": get_addons(store.config, _hw(), edition=edition)})
 
     @app.post("/api/addons/check-driver")
     def api_check_driver(edition: str | None = None):
@@ -1638,13 +1767,109 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
     def api_diagnostic_status(request: Request):
         return diagnostics.snapshot(_diagnostic_owner(request))
 
+    @app.get("/api/system/diagnostics/latest")
+    def api_diagnostic_latest(request: Request):
+        _diagnostic_owner(request)
+        tel = diagnostics.latest_telemetry(store.data_dir) or load_latest_telemetry(store.data_dir)
+        if not tel:
+            return {"available": False, "telemetry": None}
+        return {"available": True, "telemetry": tel}
+
+    @app.post("/api/system/diagnostics/report")
+    def api_diagnostic_report(req: DiagnosticReportRequest, request: Request):
+        owner = _diagnostic_owner(request)
+        snap = diagnostics.snapshot(owner)
+        telemetry_or_job: dict[str, Any] | None = None
+        if req.job_id:
+            if snap.get("id") == req.job_id and snap.get("state") not in (None, "idle"):
+                telemetry_or_job = snap
+            else:
+                persisted = load_latest_telemetry(store.data_dir)
+                if persisted and (not persisted.get("job_id") or persisted.get("job_id") == req.job_id):
+                    telemetry_or_job = persisted
+        elif snap.get("state") not in (None, "idle"):
+            telemetry_or_job = snap
+
+        def _reload_local_model(model_id: str, prior_slot_config: dict[str, Any] | None = None):
+            cfg_dict = prior_slot_config if isinstance(prior_slot_config, dict) else {}
+            load_req = LoadRequest(
+                model_id=model_id,
+                mode=str(cfg_dict.get("mode") or "balanced"),
+                engine=str(cfg_dict.get("engine_id") or "auto"),
+                context_length=cfg_dict.get("context_length"),
+                gpu_ids=cfg_dict.get("gpu_ids") or None,
+            )
+            try:
+                return _load_from_snapshot(load_req, _hw(force=True))
+            except HTTPException as exc:
+                model_obj = cfg_dict.get("model")
+                if isinstance(model_obj, dict) and model_obj.get("path"):
+                    return supervisor.load(
+                        model=model_obj,
+                        mode=load_req.mode,
+                        engine_override=load_req.engine,
+                        context_length=load_req.context_length,
+                        gpu_ids=load_req.gpu_ids,
+                    )
+                raise LocalReportError(str(exc.detail), status_code=exc.status_code) from exc
+
+        try:
+            res = generate_local_diagnostic_report(
+                supervisor,
+                telemetry_or_job,
+                slot_id=req.slot_id or "",
+                auto_load_model_id=req.auto_load_model_id or "",
+                model_manager=_reload_local_model,
+                data_dir=store.data_dir,
+            )
+            return _scrub_customer_payload(res)
+        except LocalModelRequiredError as exc:
+            return JSONResponse(status_code=503, content=exc.to_dict())
+        except LocalReportError as exc:
+            return JSONResponse(
+                status_code=exc.status_code,
+                content={"detail": scrub_customer_text(exc.message), "code": "LOCAL_REPORT_ERROR"},
+            )
+
     @app.post("/api/system/diagnostics")
     def api_diagnostic_start(req: DiagnosticRequest, request: Request):
+        owner = _diagnostic_owner(request)
         directory = store.data_dir if req.volume == "data" else Path(store.config.download_dir or "")
+        gpu_targets: list[tuple[int, str]] = []
+        if req.gpu_uuids:
+            cards = selected_hardware(_hw(force=True), None).get("gpus") or []
+            by_uuid = {
+                g.get("gpu_uuid"): g for g in cards
+                if g.get("gpu_uuid") and not g.get("unified_memory") and g.get("compute_available") is not False
+            }
+            for u in dict.fromkeys(req.gpu_uuids):
+                card = by_uuid.get(u)
+                if not card:
+                    raise HTTPException(409, detail="显卡清单已变化，请刷新并重新选择目标卡。")
+                gpu_targets.append((int(card.get("index", 0)), u))
+        if req.scope == "gpu" and not gpu_targets:
+            raise HTTPException(400, detail="请至少勾选一张可用显卡后再开始显卡检测。")
         try:
-            job = diagnostics.start(_diagnostic_owner(request), req.scope, req.volume, directory)
+            job = diagnostics.start(
+                owner,
+                req.scope,
+                req.volume,
+                directory,
+                gpu_targets=gpu_targets or None,
+                gpu_tool=req.gpu_tool,
+                psu_duration_s=req.psu_duration_s,
+                gpu_burn_duration_s=req.gpu_burn_duration_s,
+                gpu_burn_isolated=req.gpu_burn_isolated,
+                force_isolate=req.force_isolate,
+                supervisor=supervisor,
+                data_dir=store.data_dir,
+            )
+        except GpuIsolationConflictError as exc:
+            return JSONResponse(status_code=409, content=exc.to_dict())
+        except ValueError as exc:
+            raise HTTPException(400, detail=str(exc)) from exc
         except NotImplementedError:
-            raise HTTPException(400, detail="硬件自检支持 Windows 和 Linux。") from None
+            raise HTTPException(400, detail="硬件自检支持 Windows 和 Linux（显卡深度检测仅支持 Linux）。") from None
         except RuntimeError:
             raise HTTPException(503, detail="未能启动硬件自检，请稍后重试。") from None
         if job is None:
@@ -1661,8 +1886,23 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
         if len(matches) != 1:
             raise HTTPException(409, detail="显卡清单已变化，请刷新并重新选择目标卡。")
         try:
-            job = diagnostics.start(owner, req.scope, "data", store.data_dir, gpu_uuid=req.gpu_uuid,
-                                    gpu_index=matches[0].get("index"))
+            job = diagnostics.start(
+                owner,
+                req.scope,
+                "data",
+                store.data_dir,
+                gpu_uuid=req.gpu_uuid,
+                gpu_index=matches[0].get("index"),
+                gpu_burn_duration_s=req.gpu_burn_duration_s,
+                gpu_burn_isolated=req.gpu_burn_isolated,
+                force_isolate=req.force_isolate,
+                supervisor=supervisor,
+                data_dir=store.data_dir,
+            )
+        except GpuIsolationConflictError as exc:
+            return JSONResponse(status_code=409, content=exc.to_dict())
+        except ValueError as exc:
+            raise HTTPException(400, detail=str(exc)) from exc
         except NotImplementedError:
             raise HTTPException(400, detail="这两项显卡测试仅支持 Linux。") from None
         except RuntimeError:
@@ -1688,10 +1928,10 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
         )
 
     @app.get("/api/system/processes")
-    def api_system_processes():
-        data = list_gpu_and_ai_processes(supervisor)
-        data["runtimes"] = list_installed_runtimes(store.config)
-        return data
+    def api_system_processes(force: bool = False):
+        data = list_gpu_and_ai_processes(supervisor, cache_ttl=0.0 if force else 5.0)
+        data["runtimes"] = list_installed_runtimes(store.config, cache_ttl=0.0 if force else 120.0)
+        return _scrub_customer_payload(data)
 
     @app.post("/api/system/clear-vram")
     def api_system_clear_vram(req: ClearVramRequest):
@@ -1805,9 +2045,9 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
             )
             if ejected_model:
                 res["ejected_runtime_model"] = ejected_model
-            return res
+            return _scrub_customer_payload(res)
         except Exception as e:
-            raise HTTPException(status_code=400, detail=str(e))
+            raise HTTPException(status_code=400, detail=scrub_customer_text(str(e)))
 
     @app.post("/api/finetune/fuse")
     def api_finetune_fuse(req: FinetuneFuseRequest, edition: str | None = None):
@@ -1836,9 +2076,9 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
             res = finetune.start(port=req.port)
             if ejected_model:
                 res["ejected_runtime_model"] = ejected_model
-            return res
+            return _scrub_customer_payload(res)
         except Exception as e:
-            raise HTTPException(status_code=400, detail=str(e))
+            raise HTTPException(status_code=400, detail=scrub_customer_text(str(e)))
 
     @app.post("/api/finetune/stop")
     def api_finetune_stop(edition: str | None = None):
@@ -1883,9 +2123,9 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
             )
             if ejected_model:
                 res["ejected_runtime_model"] = ejected_model
-            return res
+            return _scrub_customer_payload(res)
         except Exception as e:
-            raise HTTPException(status_code=400, detail=str(e))
+            raise HTTPException(status_code=400, detail=scrub_customer_text(str(e)))
 
     @app.post("/api/finetune/apple/fuse")
     def api_apple_finetune_fuse(req: AppleFinetuneFuseRequest):
@@ -2210,21 +2450,29 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
         # accepted by Uvicorn, not the untrusted Host header or a stale saved port.
         server = request.scope.get("server")
         port = int(server[1]) if server and server[1] else store.config.gateway_port
+        with _authorization_lock:
+            # Once a new attempt starts, a tab from a previous attempt must
+            # not be able to change the account, even if this attempt fails.
+            _authorization_seq[0] += 1
+            attempt_seq = _authorization_seq[0]
+            _authorization.clear()
+            cancel_cosmicapi_oauth()
         try:
-            with _authorization_lock:
-                # Once a new attempt starts, a tab from a previous attempt must
-                # not be able to change the account, even if this attempt fails.
-                _authorization.clear()
-                cancel_cosmicapi_oauth()
-                result = start_cosmicapi_oauth(site, port)
-                _authorization.update(state=result["state"], expires_at=result["expires_at"],
-                                      status="pending", return_to_app=return_to_app,
-                                      launch_url=result.get("auth_url"))
-                return result
+            # Never hold _authorization_lock across network I/O so /status, /cancel,
+            # /logout and /callback remain responsive even when upstream is slow.
+            result = start_cosmicapi_oauth(site, port)
         except DesktopLoginError as exc:
             return JSONResponse(status_code=exc.status, content={"detail": str(exc), "reason": exc.reason})
         except (RuntimeError, ValueError, TypeError, OverflowError) as exc:
             raise HTTPException(status_code=502, detail="登录服务未返回有效的授权信息，请重试。") from exc
+        with _authorization_lock:
+            if _authorization_seq[0] != attempt_seq:
+                cancel_cosmicapi_oauth(result.get("state"))
+                raise HTTPException(status_code=409, detail="已有新的登录请求正在进行，请重试。")
+            _authorization.update(state=result["state"], expires_at=result["expires_at"],
+                                  status="pending", return_to_app=return_to_app,
+                                  launch_url=result.get("auth_url"))
+            return result
 
     @app.post("/api/account/oauth/start")
     def api_account_oauth_start(req: AccountOAuthStartRequest, request: Request):
@@ -2238,16 +2486,18 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
         with _authorization_lock:
             if req.state != _authorization.get("state"):
                 return {"status": "expired"}
-            if _authorization.get("status") == "pending" and time.time() >= _authorization["expires_at"]:
+            raw_status = _authorization.get("status", "expired")
+            if raw_status == "pending" and time.time() >= _authorization["expires_at"]:
                 return {"status": "expired"}
-            result = {"status": _authorization.get("status", "expired")}
-            if result["status"] == "failed" and _authorization.get("reason"):
+            public_status = "pending" if raw_status == "exchanging" else raw_status
+            result: dict[str, Any] = {"status": public_status}
+            if public_status == "failed" and _authorization.get("reason"):
                 result["reason"] = _authorization["reason"]
             if req.launch_url is not None:
                 # Only the locally initiated, still-pending desktop flow may
                 # open an external tab. Never echo the URL or PKCE state.
                 result["launch_allowed"] = bool(
-                    result["status"] == "pending" and not _authorization.get("return_to_app")
+                    raw_status == "pending" and not _authorization.get("return_to_app")
                     and req.launch_url and req.launch_url == _authorization.get("launch_url")
                 )
             return result
@@ -2258,8 +2508,9 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
         # A delayed cancel for attempt A must never invalidate attempt B.
         with _authorization_lock:
             if _authorization.get("state") == req.state and _authorization.get("status") == "pending":
+                _authorization_seq[0] += 1
                 _authorization.clear()
-                cancel_cosmicapi_oauth()
+                cancel_cosmicapi_oauth(req.state)
         return {"ok": True}
 
     def _login_page(request: Request, ok: bool, *, browser: bool = False):
@@ -2300,9 +2551,25 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
             if _authorization.get("state") != state or _authorization.get("status") != "pending":
                 return _login_page(request, False)
             browser = bool(_authorization.get("return_to_app"))
+            attempt_seq = _authorization_seq[0]
+            _authorization["status"] = "exchanging"
+            prev_acc = dict(store.config.cosmic_account or {})
+        try:
+            acc = exchange_cosmicapi_oauth(code, state)
+        except DesktopLoginError as exc:
+            with _authorization_lock:
+                if _authorization_seq[0] == attempt_seq and _authorization.get("state") == state:
+                    _authorization.update(status="failed", reason=exc.reason)
+            return _login_page(request, False, browser=browser)
+        except Exception:
+            with _authorization_lock:
+                if _authorization_seq[0] == attempt_seq and _authorization.get("state") == state:
+                    _authorization["status"] = "failed"
+            return _login_page(request, False, browser=browser)
+        with _authorization_lock:
+            if _authorization_seq[0] != attempt_seq or _authorization.get("state") != state:
+                return _login_page(request, False, browser=browser)
             try:
-                prev_acc = dict(store.config.cosmic_account or {})
-                acc = exchange_cosmicapi_oauth(code, state)
                 acc["auto_bind_cloud"] = False
                 should_sync = bool(store.config.tunnel_enabled)
                 site_changed = _unbind_previous_account_if_changed(prev_acc, acc)
@@ -2310,9 +2577,6 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
                     channel.revoke()
                     access_control.reset()
                     store.update({"cosmic_account": acc, "channel_owner": ""})
-            except DesktopLoginError as exc:
-                _authorization.update(status="failed", reason=exc.reason)
-                return _login_page(request, False, browser=browser)
             except Exception:
                 _authorization["status"] = "failed"
                 return _login_page(request, False, browser=browser)
@@ -2377,6 +2641,7 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
         with _authorization_lock, access_control.change:
             cfg = store.config
             acc = dict(cfg.cosmic_account or {})
+            _authorization_seq[0] += 1
             _authorization.clear()
             cancel_cosmicapi_oauth()
             store.update({"cosmic_account": {}, "channel_owner": ""})
@@ -2593,12 +2858,12 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
         hw = _hw()
         items, effective_dirs = _scan_models(hw)
         clean_dirs = [d for d in effective_dirs if "freetoken" not in d.lower() and "strata" not in d.lower()]
-        return {
+        return _scrub_customer_payload({
             "models": items,
             "model_dirs": clean_dirs or [store.config.download_dir],
             "count": len(items),
             "index_path": str(library_index_path),
-        }
+        })
 
     @app.post("/api/library/scan-machine")
     def api_library_scan_machine(req: LibraryScanMachineRequest | None = None):
@@ -2676,7 +2941,7 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
 
     @app.get("/api/runtime/status")
     def api_runtime_status():
-        return supervisor.status()
+        return _scrub_customer_payload(supervisor.status())
 
     @app.get("/api/runtime/logs")
     def api_runtime_logs(tail: int = 120, slot_id: str | None = None):
@@ -2716,7 +2981,7 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
         target = _match_library_model(items, req.model_id)
         if not target:
             raise HTTPException(status_code=404, detail=f"Model {req.model_id} not found in library")
-        return preview_load_plan(
+        return _scrub_customer_payload(preview_load_plan(
             model={**target, "explicit_gpu_ids": bool(req.gpu_ids)},
             cfg=store.config,
             hw=hw,
@@ -2725,7 +2990,7 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
             context_length=req.context_length,
             kv_cache=req.kv_cache,
             engine_config=req.engine_config,
-        )
+        ))
 
     # Bind the same hardware inventory and model scan that were verified by
     # the picker. Re-reading indices after a hotplug can select another GPU.
@@ -2802,9 +3067,9 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
                     "saved_at": time.time(),
                 }
             })
-            return res
+            return _scrub_customer_payload(res)
         except Exception as e:
-            raise HTTPException(status_code=400, detail=str(e))
+            raise HTTPException(status_code=400, detail=scrub_customer_text(str(e)))
 
     @app.get("/api/runtime/presets")
     def api_runtime_presets(model_id: str | None = None):
@@ -2993,12 +3258,13 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
         elapsed_s = max(1e-6, time.perf_counter() - t0)
         tokens_per_second = stats.tps or stats.tokens / elapsed_s
         ttft_ms = round((first_t - t0) * 1000, 1)
+        raw_eng_label = st.get("engine_label") or format_engine_display(st.get("engine_id"), st.get("backend_driver")) or engine_display_name(st["engine_id"])
         return {
             "ok": True,
             "gpu_name": gpu_name,
             "model": st["served_model_id"],
             "engine_id": st["engine_id"],
-            "engine_label": st.get("engine_label") or engine_display_name(st["engine_id"]),
+            "engine_label": scrub_customer_text(str(raw_eng_label)),
             "context_length": st.get("context_length") or 32768,
             "tps": round(tokens_per_second, 1),
             "tps_source": "engine" if stats.tps else "end_to_end",
@@ -3008,6 +3274,30 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
             "elapsed_s": round(elapsed_s, 2),
             "measured_at": time.time(),
         }
+
+    @app.post("/api/runtime/benchmark/suite")
+    def api_runtime_benchmark_suite(req: BenchmarkSuiteRequest, request: Request):
+        if _is_remote_request(request) and req.lmstudio_baseline_json:
+            raise HTTPException(status_code=400, detail="基线文件路径仅可在主机端设置。")
+        runner = BenchmarkSuiteRunner(store.config, data_dir=store.data_dir, supervisor=supervisor)
+        try:
+            res = runner.run_suite(
+                req.model_id,
+                engines=req.engines,
+                gpu_ids=req.gpu_ids,
+                context_length=req.context_length,
+                max_tokens=req.max_tokens,
+                warmup_runs=req.warmup_runs,
+                prompts=req.prompts,
+                lmstudio_baseline_json=req.lmstudio_baseline_json,
+                include_lmstudio=req.include_lmstudio,
+                debranded=req.debranded,
+            )
+            return _scrub_customer_payload(res)
+        except ValueError as exc:
+            raise HTTPException(status_code=404 if "未在模型库找到" in str(exc) else 400, detail=scrub_customer_text(str(exc))) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=scrub_customer_text(f"基准测试运行失败: {exc}")) from exc
 
     # ---------------- Triple Hub: ModelScope + GitHub + HuggingFace ----------------
 
@@ -3182,26 +3472,40 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
                 companions = listed.get("companion_files") or []
                 existing_names = {str(x.get("name") or x.get("path") or "") for x in chosen}
                 chosen = [*chosen, *[c for c in companions if str(c.get("name") or c.get("path") or "") not in existing_names]]
-            started_tasks = []
-            for f in chosen:
-                started_tasks.append(
-                    downloads.start(
-                        source=src,
-                        repo_id=repo,
-                        filename=f.get("name") or f.get("path"),
-                        url=f["download_url"],
-                        dest_dir=store.config.download_dir,
-                        total_bytes=int(f.get("size_bytes") or 0),
-                        expected_sha256=str(f.get("sha256") or ""),
-                        avatar_url=str(req.avatar_url or listed.get("avatar_url") or ""),
-                    )
+            group_summary: dict[str, Any] | None = None
+            if len(chosen) > 1:
+                group_summary = downloads.start_group(
+                    source=src,
+                    repo_id=repo,
+                    files=chosen,
+                    dest_dir=store.config.download_dir,
+                    avatar_url=str(req.avatar_url or listed.get("avatar_url") or ""),
                 )
+                gid = group_summary["group_id"]
+                started_tasks = [t for t in downloads.list_tasks() if t.get("group_id") == gid]
+            else:
+                started_tasks = []
+                for f in chosen:
+                    started_tasks.append(
+                        downloads.start(
+                            source=src,
+                            repo_id=repo,
+                            filename=f.get("name") or f.get("path"),
+                            url=f["download_url"],
+                            dest_dir=store.config.download_dir,
+                            total_bytes=int(f.get("size_bytes") or 0),
+                            expected_sha256=str(f.get("sha256") or ""),
+                            avatar_url=str(req.avatar_url or listed.get("avatar_url") or ""),
+                            alternate_urls=list(f.get("alternate_urls") or []),
+                        )
+                    )
             return {
                 "ok": True,
                 "source": src,
                 "repo_id": repo,
                 "selected_files": chosen,
                 "tasks": started_tasks,
+                **({"group": group_summary} if group_summary else {}),
             }
         except HTTPException:
             raise
@@ -3228,7 +3532,45 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
 
     @app.get("/api/downloads")
     def api_downloads():
-        return {"tasks": downloads.list_tasks()}
+        return {"tasks": downloads.list_tasks(), "groups": downloads.list_groups()}
+
+    @app.get("/api/downloads/groups")
+    def api_download_groups():
+        return {"groups": downloads.list_groups()}
+
+    @app.post("/api/downloads/groups")
+    def api_start_download_group(req: DownloadGroupStartRequest):
+        dest = req.dest_dir or store.config.download_dir
+        try:
+            return downloads.start_group(
+                source=req.source,
+                repo_id=req.repo_id,
+                files=req.files,
+                dest_dir=dest,
+                avatar_url=req.avatar_url,
+                group_id=req.group_id,
+            )
+        except AuxiliaryWeightError as e:
+            raise HTTPException(409, detail=str(e)) from None
+        except ValueError as e:
+            raise HTTPException(400, detail=str(e)) from None
+
+    @app.get("/api/downloads/groups/{group_id}")
+    def api_get_download_group(group_id: str):
+        grp = downloads.get_group(group_id)
+        if not grp:
+            raise HTTPException(status_code=404, detail="Download group not found")
+        return grp
+
+    @app.post("/api/downloads/groups/{group_id}/retry")
+    def api_retry_download_group(group_id: str):
+        try:
+            grp = downloads.retry_group(group_id)
+        except AuxiliaryWeightError as e:
+            raise HTTPException(409, detail=str(e)) from None
+        if not grp:
+            raise HTTPException(status_code=404, detail="Download group not found")
+        return grp
 
     @app.post("/api/downloads")
     def api_start_download(req: DownloadStartRequest):
@@ -3243,6 +3585,9 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
                 total_bytes=req.total_bytes,
                 expected_sha256=req.expected_sha256,
                 avatar_url=req.avatar_url,
+                alternate_urls=req.alternate_urls or None,
+                group_id=req.group_id,
+                allow_companion=req.allow_companion,
             )
         except AuxiliaryWeightError as e:
             raise HTTPException(409, detail=str(e)) from None
@@ -3376,7 +3721,10 @@ def create_app(data_dir: Path | None = None, *, gateway_port: int | None = None,
             direct_answer[model_id] = (
                 direct_answer.get(model_id, True)
                 and item.get("engine_id") == "standard"
-                and item.get("backend_name") == "llama.cpp"
+                and (
+                    item.get("backend_driver") == "native_cuda_core"
+                    or item.get("backend_name") in ("llama.cpp", "Cosmic 原生推理核")
+                )
                 and bool(re.search(r"(?:^|[/-])qwen3[.]6-35b-a3b(?:[-_.]|$)", model_id, re.I))
             )
         for slot in ready_list:

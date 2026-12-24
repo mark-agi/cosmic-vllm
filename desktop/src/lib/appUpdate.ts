@@ -6,13 +6,13 @@ export function manualDownload(info: AppUpdateCheckResult | null, edition: AppEd
   const item = info?.manual_update;
   if (!item || !info?.ok || info.offline || info.edition !== edition || edition === "linux" ||
       !/^\d{1,5}\.\d{1,5}\.\d{1,5}$/.test(item.version) || !/^[a-f0-9]{64}$/.test(item.sha256)) return null;
-  const expected = edition === "windows"
-    ? `CosmicVLLM-Windows-${item.version}-x64-Setup.exe`
-    : `CosmicVLLM-macOS-${item.version}-arm64.dmg`;
+  const allowed = edition === "windows"
+    ? [`CosmicFactory-Windows-${item.version}-x64-Setup.exe`, `CosmicVLLM-Windows-${item.version}-x64-Setup.exe`]
+    : [`CosmicFactory-macOS-${item.version}-arm64.dmg`, `CosmicVLLM-macOS-${item.version}-arm64.dmg`];
   try {
     const { hostname } = new URL(item.url);
-    return item.filename === expected && trusted.has(hostname) &&
-      item.url === `https://${hostname}/downloads/updates/${expected}` ? item : null;
+    return allowed.includes(item.filename) && trusted.has(hostname) &&
+      item.url === `https://${hostname}/downloads/updates/${item.filename}` ? item : null;
   } catch {
     return null;
   }

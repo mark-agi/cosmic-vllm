@@ -40,5 +40,5 @@ def test_mixed_dense_auto_and_35b_reference():
     result = estimate(**args)
     assert result["inputs"]["total_vram_gib"] == 44
     assert row(result, "m-35b-moe")["size_gib"] == round(22360456160 / 2**30, 2)
-    assert row(result, "m-27b")["mode_label"].startswith("llama.cpp")
+    assert row(result, "m-27b")["mode_label"].startswith("兼容模式")
     assert row(result, "m-27b")["decode_tps"] == row(estimate(**args, inference_mode="standard"), "m-27b")["decode_tps"]

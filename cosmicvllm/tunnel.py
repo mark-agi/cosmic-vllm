@@ -645,7 +645,7 @@ def _auth_post(origin: str, action: str, payload: dict[str, Any]) -> tuple[dict[
         response = account_transport.post_login(
             f"{origin}/api/desktop-auth/{action}", json=payload,
             headers={"Accept": "application/json", "User-Agent": "CosmicVLLM/4"},
-            timeout=30.0 if action == "start" else 18.0, follow_redirects=False,
+            timeout=12.0 if action == "start" else 15.0, follow_redirects=False,
         )
     except httpx.TimeoutException as exc:
         raise DesktopLoginError("timeout") from exc
@@ -695,9 +695,12 @@ def start_cosmicapi_oauth(site: str, gateway_port: int) -> dict[str, Any]:
     return {"auth_url": auth_url, "state": state, "site": site, "origin": origin, "expires_at": expires_at}
 
 
-def cancel_cosmicapi_oauth() -> None:
+def cancel_cosmicapi_oauth(state: str | None = None) -> None:
     with _OAUTH_LOCK:
-        _PENDING_OAUTH.clear()
+        if state is None:
+            _PENDING_OAUTH.clear()
+        else:
+            _PENDING_OAUTH.pop(state, None)
 
 
 def _extract_set_cookies(resp: Any, existing: str = "") -> str:

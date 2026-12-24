@@ -54,7 +54,7 @@ def tiers(hw=TWO, items=(SMALL, MOE, LARGE), pinned=None):
 
 def test_profile_order_and_defaults(setup):
     opts = tiers()
-    assert [o.public["label"] for o in opts.values()] == ["极速", "中档", "极致"]
+    assert [o.public["label"] for o in opts.values()] == ["速度模式", "适中模式", "压缩模式"]
     fast, medium, maxq = opts.values()
     assert fast.options["model_id"] == SMALL["id"] and fast.options["gpu_ids"] == "1"
     assert fast.options["engine"] == "cosmic_turbo" and fast.options["engine_config"] == {"single_user": True}
@@ -311,7 +311,7 @@ def test_small_resident_gguf_on_mixed_generation(setup, mode):
         current = tiers(hw, [SMALL])[mode]
         assert current.options["gpu_ids"] == "1"
         assert current.options["engine"] == "cosmic_turbo"
-        assert current.public["runtime_label"] == "FreeToken"
+        assert current.public["runtime_label"] == "Cosmic 极速引擎"
         assert current.public["context_length"] == old["context_length"]
         assert current.public["model_id"] == old["model_id"]
     # Old choices still revalidate against the exact device, including a user's manual choice.
@@ -387,6 +387,10 @@ def test_volta_qwen4_gguf_missing_or_complete_and_tp_probe(setup,monkeypatch,tmp
     monkeypatch.setattr(ad,"supports_parallel_switch",lambda args,flag:flag=="--tensor-parallel-size")
     options=tiers(machine_v,[item])
     assert all(s.options["engine"]=="cosmic_turbo" for s in options.values())
-    assert options["max_speed"].options["gpu_ids"]=="0,1"
+    # qwen4exp GGUF embeddings are non-shardable across TP>1, so single-card Volta is preserved
+    assert options["max_speed"].options["gpu_ids"] in ("0", "1")
+    shardable = {**model("Qwen3-30B-A3B-Q4_K_M", 22.0), "architecture": "qwen3moe", "is_moe": True}
+    shardable_opts = tiers(machine_v, [shardable])
+    assert shardable_opts["max_speed"].options["gpu_ids"] == "0,1"
     monkeypatch.setattr(ad,"supports_parallel_switch",lambda *_:False)
-    assert not qs.recommendations([item],machine_v,CosmicConfig(),revalidate=options["max_speed"].public["choice_id"])
+    assert not qs.recommendations([shardable],machine_v,CosmicConfig(),revalidate=shardable_opts["max_speed"].public["choice_id"])

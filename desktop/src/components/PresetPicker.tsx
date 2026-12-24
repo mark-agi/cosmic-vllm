@@ -5,9 +5,9 @@ import { IconBolt, IconCpu, IconPlay, IconRefresh, IconSparkle } from "./Icons";
 import "./PresetPicker.css";
 
 const modes = [
-  ["max_speed", "极速", IconBolt],
-  ["balanced", "中档", IconCpu],
-  ["memory_tier", "极致", IconSparkle],
+  ["max_speed", "速度", IconBolt],
+  ["balanced", "适中", IconCpu],
+  ["memory_tier", "压缩", IconSparkle],
 ] as const;
 
 interface Props {
@@ -116,7 +116,7 @@ export function PresetPicker({ runtime, onStarted, onManual, onDiscover }: Props
       : choice ? <>
         <div aria-live="polite" className="quick-info">
           <strong title={choice.name}>{choice.name}</strong>
-          <span>{choice.runtime_label === "llama.cpp" ? "仅有手动兼容方案 · llama.cpp" : [choice.runtime_label, choice.note].filter(Boolean).join(" · ")}</span>
+          <span>{choice.runtime_label === "Cosmic 原生推理核" || choice.runtime_label === "llama.cpp" ? "仅有手动兼容方案 · Cosmic 原生推理核" : [choice.runtime_label, choice.note].filter(Boolean).join(" · ")}</span>
           <span className="quick-machine">{choice.device}{!choice.cpu && choice.device !== choice.placement ? " · " + choice.placement : ""}
             {" · "}{choice.size_gib.toLocaleString("zh-CN", {maximumFractionDigits: 1})} GiB
             {" · "}{choice.context_length.toLocaleString("zh-CN")} 上下文</span>
@@ -125,7 +125,7 @@ export function PresetPicker({ runtime, onStarted, onManual, onDiscover }: Props
         <div className="quick-actions">
           <button className="btn btn-primary" type="button" disabled={pending || active}
             onClick={() => void start(choice)}>
-            <IconPlay size={13}/>{pending ? "正在启动…" : confirm === choice.choice_id ? "确认用 CPU 启动" : choice.runtime_label === "llama.cpp" ? "手动使用 llama.cpp" : "启动模型"}
+            <IconPlay size={13}/>{pending ? "正在启动…" : confirm === choice.choice_id ? "确认用 CPU 启动" : (choice.runtime_label === "Cosmic 原生推理核" || choice.runtime_label === "llama.cpp") ? "手动使用兼容模式" : "启动模型"}
           </button>
           {onManual && <button className="btn btn-ghost" type="button" disabled={pending} onClick={onManual}>手动选择</button>}
           <button className="btn btn-ghost" type="button" disabled={pending} title="刷新推荐" aria-label="刷新推荐"

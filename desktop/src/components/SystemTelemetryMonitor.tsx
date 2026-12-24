@@ -120,25 +120,46 @@ export const SystemTelemetryMonitor: React.FC<Props> = ({ hardware, edition, onA
   const isApple = Boolean(hardware?.is_apple_silicon || edition === "macos");
 
   const processGeneration = useRef(0);
-  const pollProcessesAndLogs = useCallback(() => {
+  const pollProcesses = useCallback(() => {
     const id = ++processGeneration.current;
     api.systemProcesses().then(
       (result) => { if (processGeneration.current === id) setProcData(result); },
       () => { if (processGeneration.current === id) setProcData(null); },
     );
+  }, []);
+
+  const pollLogs = useCallback(() => {
     api.runtimeLogs(120).then((r) => setRuntimeLogLines(r.lines || [])).catch(() => {});
     api.gatewayLogs().then((r) => setGatewayEntries(r.entries || [])).catch(() => {});
   }, []);
 
+  const pollProcessesAndLogs = useCallback(() => {
+    pollProcesses();
+    pollLogs();
+  }, [pollProcesses, pollLogs]);
+
+  // Fetch lightweight process summary once on mount, then only poll what the active tab actually displays (paused when hidden).
   useEffect(() => {
-    pollProcessesAndLogs();
-    const t = window.setInterval(() => {
-      if (!paused) {
-        pollProcessesAndLogs();
-      }
-    }, 3000);
-    return () => window.clearInterval(t);
-  }, [paused, pollProcessesAndLogs]);
+    pollProcesses();
+  }, [pollProcesses]);
+
+  useEffect(() => {
+    if (paused) return;
+    if (activeTab === "processes") {
+      pollProcesses();
+      const t = window.setInterval(() => {
+        if (!document.hidden) pollProcesses();
+      }, 8000);
+      return () => window.clearInterval(t);
+    }
+    if (activeTab === "logs") {
+      pollLogs();
+      const t = window.setInterval(() => {
+        if (!document.hidden) pollLogs();
+      }, 5000);
+      return () => window.clearInterval(t);
+    }
+  }, [paused, activeTab, pollProcesses, pollLogs]);
 
   // Append a timestamped history sample whenever live hardware telemetry refreshes
   const pushSample = useCallback(
@@ -146,8 +167,8 @@ export const SystemTelemetryMonitor: React.FC<Props> = ({ hardware, edition, onA
       if (!hw) return;
       const gpusNow: GpuSample[] = (hw.gpus || []).map((g) => {
         const appleCard = Boolean(hw.is_apple_silicon || edition === "macos" || g.unified_memory);
-        const usedG = appleCard ? hw.ram.used_gib : g.vram_used_mib / 1024;
-        const totG = appleCard ? hw.ram.total_gib : g.vram_total_mib / 1024;
+        const usedG = appleCard ? (hw.ram?.used_gib ?? 0) : (g.vram_used_mib ?? 0) / 1024;
+        const totG = appleCard ? (hw.ram?.total_gib ?? 0) : (g.vram_total_mib ?? 0) / 1024;
         const vPct = totG > 0 ? Math.min(100, Math.round((usedG / totG) * 100)) : 0;
         return {
           index: g.index,
@@ -177,27 +198,16 @@ export const SystemTelemetryMonitor: React.FC<Props> = ({ hardware, edition, onA
     [edition],
   );
 
-  // Record immediate sample on first hardware snapshot and on every 2.5s tick while unpaused
-  const hwRef = useRef<HardwareSnapshot | null>(hardware);
-  hwRef.current = hardware;
-  const seededRef = useRef(false);
+  // Record a sample reactively only when a fresh hardware snapshot arrives (no redundant 2.5s repaint timer)
+  const lastSampleTsRef = useRef<number>(0);
 
   useEffect(() => {
-    if (hardware && !seededRef.current) {
-      seededRef.current = true;
-      pushSample(hardware, procRef.current);
-    }
-  }, [hardware, pushSample]);
-
-  useEffect(() => {
-    if (paused) return;
-    const t = window.setInterval(() => {
-      if (hwRef.current) {
-        pushSample(hwRef.current, procRef.current);
-      }
-    }, 2500);
-    return () => window.clearInterval(t);
-  }, [paused, pushSample]);
+    if (!hardware || paused) return;
+    const ts = Number(hardware.timestamp || 0);
+    if (ts > 0 && ts === lastSampleTsRef.current) return;
+    lastSampleTsRef.current = ts || Date.now();
+    pushSample(hardware, procRef.current);
+  }, [hardware, paused, pushSample]);
 
   const handleClearVram = async (item?: GpuProcessItem) => {
     if (item && (!item.killable || !item.slot_id)) return;
@@ -483,7 +493,7 @@ export const SystemTelemetryMonitor: React.FC<Props> = ({ hardware, edition, onA
             <div>
               <div style={{ fontSize: 11, fontWeight: 700, color: "var(--ink-muted)" }}>系统内存 RAM</div>
               <div style={{ fontFamily: "var(--font-mono)", fontSize: 16.5, fontWeight: 800, color: "var(--ink)", marginTop: 1 }}>
-                {hardware ? `${hardware.ram.used_gib.toFixed(1)}/${hardware.ram.total_gib.toFixed(0)}G` : "—"}
+                {hardware?.ram ? `${(hardware.ram.used_gib ?? 0).toFixed(1)}/${(hardware.ram.total_gib ?? 0).toFixed(0)}G` : "—"}
                 <span style={{ fontSize: 12, color: pctTone(ramPct), marginLeft: 5 }}>{ramPct}%</span>
               </div>
             </div>
@@ -577,10 +587,10 @@ export const SystemTelemetryMonitor: React.FC<Props> = ({ hardware, edition, onA
 
                 {!appleCard && (
                   <div style={{ display: "flex", justifyContent: "space-between", gap: 6, fontSize: 11, fontFamily: "var(--font-mono)", color: "var(--ink-secondary)" }}>
-                    <span>算力 {Math.round(gpu.utilization_pct)}%</span>
-                    <span style={{ color: tempTone(gpu.temperature_c), fontWeight: 700 }}>{gpu.temperature_c > 0 ? Math.round(gpu.temperature_c) + "°C" : "—"}</span>
-                    <span>{gpu.power_draw_w > 0 ? Math.round(gpu.power_draw_w) + "W" : "—"}</span>
-                    {gpu.pcie_width > 0 && <span style={{ color: "var(--ink-muted)" }}>PCIe{gpu.pcie_gen}×{gpu.pcie_width}</span>}
+                    <span>算力 {Number.isFinite(gpu.utilization_pct) ? `${Math.round(gpu.utilization_pct)}%` : "—"}</span>
+                    <span style={{ color: tempTone(gpu.temperature_c ?? 0), fontWeight: 700 }}>{(gpu.temperature_c ?? 0) > 0 ? Math.round(gpu.temperature_c) + "°C" : "—"}</span>
+                    <span>{(gpu.power_draw_w ?? 0) > 0 ? Math.round(gpu.power_draw_w) + "W" : "—"}</span>
+                    {(gpu.pcie_width ?? 0) > 0 && <span style={{ color: "var(--ink-muted)" }}>PCIe{gpu.pcie_gen}×{gpu.pcie_width}</span>}
                   </div>
                 )}
                 {!appleCard && <ClockStatus gpu={gpu} />}
@@ -883,7 +893,7 @@ export const SystemTelemetryMonitor: React.FC<Props> = ({ hardware, edition, onA
           <div style={{ overflowX: "auto", maxHeight: 230, overflowY: "auto" }}>
             {processes.length === 0 ? (
               <div style={{ padding: "16px 12px", fontSize: 12, color: "var(--ink-muted)", textAlign: "center" }}>
-                当前无残留 vLLM / llama-server / Ollama / GPU 计算进程
+                当前无残留 本地推理服务 / Ollama / GPU 计算进程
               </div>
             ) : (
               <table

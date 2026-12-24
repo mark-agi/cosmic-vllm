@@ -17,6 +17,12 @@ class EmptyCompletionTest(unittest.TestCase):
         (root / "config.json").write_text(json.dumps({
             "cosmic_account": {"logged_in": True, "site": "global", "account_id": "fixture"},
         }))
+        hw_patch = patch("cosmicvllm.api.get_hardware_snapshot", return_value={})
+        sync_patch = patch("cosmicvllm.api.sync_local_vllm_usage_to_cloud", return_value=None)
+        hw_patch.start()
+        sync_patch.start()
+        self.addCleanup(hw_patch.stop)
+        self.addCleanup(sync_patch.stop)
         self.client = TestClient(create_app(data_dir=root), client=("127.0.0.1", 50000))
         self.addCleanup(self.client.close)
 

@@ -12,6 +12,11 @@ module.exports = async function afterPack(context) {
   require("./channelRuntime.cjs").stageChannelRuntime(context);
   if (context.electronPlatformName === "linux") {
     require("./stageTurbo.cjs").stageTurbo(context.appOutDir);
+    const pyHeader = path.join(context.appOutDir, "resources", "py-runtime", "include", "python3.12", "Python.h");
+    if (!fs.existsSync(pyHeader)) {
+      throw new Error(`[afterPack] Missing Linux Python headers required by Cosmic Turbo runtime: ${pyHeader}`);
+    }
+    console.log(`  • [afterPack] Verified Linux py-runtime CPython headers (${path.basename(pyHeader)})`);
   }
   if (context.electronPlatformName === "darwin") {
     const appPath = path.join(context.appOutDir, `${context.packager.appInfo.productFilename}.app`);
@@ -48,6 +53,7 @@ module.exports = async function afterPack(context) {
     };
     stripPycache(path.join(resDir, "backend"));
     stripPycache(path.join(resDir, "py-runtime"));
+    stripPycache(path.join(resDir, "scripts"));
     if (process.platform === "darwin" && process.env.CSC_IDENTITY_AUTO_DISCOVERY === "false") {
       const { execFileSync } = require("node:child_process");
       execFileSync("/usr/bin/codesign", ["--force", "--deep", "--sign", "-", appPath], { stdio: "inherit" });
@@ -93,24 +99,24 @@ module.exports = async function afterPack(context) {
     iconFile.icons.map((item) => item.data),
   );
 
-  // Refresh ALL PE VersionInfo string tables so Windows Firewall, Task Manager & Properties show CosmicVLLM (never "Electron")
+  // Refresh ALL PE VersionInfo string tables so Windows Firewall, Task Manager & Properties show Cosmic Factory (never "Electron")
   const viList = ResEdit.Resource.VersionInfo.fromEntries(res.entries);
   if (viList.length > 0) {
     const vi = viList[0];
-    const verStr = String(context.packager.appInfo.version || "3.1.0");
+    const verStr = String(context.packager.appInfo.version || "4.2.0");
     const parts = verStr.split(".").map((n) => parseInt(n, 10) || 0);
-    vi.setFileVersion(parts[0] || 2, parts[1] || 9, parts[2] || 1, 0, targetLang);
-    vi.setProductVersion(parts[0] || 2, parts[1] || 9, parts[2] || 1, 0, targetLang);
+    vi.setFileVersion(parts[0] ?? 4, parts[1] ?? 2, parts[2] ?? 0, 0, targetLang);
+    vi.setProductVersion(parts[0] ?? 4, parts[1] ?? 2, parts[2] ?? 0, 0, targetLang);
     const langs = vi.getAllLanguagesForStringValues();
     const langTargets = langs.length > 0 ? langs : [{ lang: 1033, codepage: 1200 }];
     for (const langObj of langTargets) {
       vi.setStringValues(langObj, {
         CompanyName: "CosmicAGI",
-        FileDescription: "Cosmic vLLM",
-        InternalName: "Cosmic vLLM",
+        FileDescription: "奇点工厂 · Cosmic Factory",
+        InternalName: "Cosmic Factory",
         LegalCopyright: "Copyright (C) CosmicAGI",
         OriginalFilename: exeName,
-        ProductName: "Cosmic vLLM",
+        ProductName: "Cosmic Factory",
         FileVersion: verStr,
         ProductVersion: verStr,
       });
@@ -122,6 +128,6 @@ module.exports = async function afterPack(context) {
   const outBuf = Buffer.from(exe.generate());
   fs.writeFileSync(exePath, outBuf);
   console.log(
-    `  • [afterPack] Injected ${iconFile.icons.length}-layer 3-bar CosmicVLLM icon.ico & VersionInfo into ${exeName}`,
+    `  • [afterPack] Injected ${iconFile.icons.length}-layer Cosmic Factory icon.ico & VersionInfo into ${exeName}`,
   );
 };

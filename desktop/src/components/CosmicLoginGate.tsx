@@ -2,13 +2,37 @@ import { AgiSignInNotice } from "./AgiSignInNotice";
 import { isChinese } from "../lib/brand";
 import React, { useEffect, useRef, useState } from "react";
 import { api } from "../lib/api";
-import { loginInBrowser, preferredLoginSite } from "../lib/browserLogin";
+import { loginInBrowser, preferredLoginSite, reopenLoginUrl } from "../lib/browserLogin";
 import type { GateInfo } from "../types";
 import { CosmicLogo } from "./Icons";
 
 interface Props {
   gateInfo: GateInfo | null;
   onAuthenticated: () => void;
+}
+
+async function copyText(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    /* fallback below */
+  }
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand("copy");
+    document.body.removeChild(ta);
+    return ok;
+  } catch {
+    return false;
+  }
 }
 
 export const CosmicLoginGate: React.FC<Props> = ({ gateInfo, onAuthenticated }) => {
@@ -19,10 +43,14 @@ export const CosmicLoginGate: React.FC<Props> = ({ gateInfo, onAuthenticated }) 
   const credential = password ? line("管理员密码", "Admin password") : line("主机控制台 PIN", "Console PIN");
   const [pin, setPin] = useState("");
   const [busy, setBusy] = useState(false);
+  const [stage, setStage] = useState<"idle" | "connecting" | "waiting">("idle");
+  const [authUrl, setAuthUrl] = useState("");
+  const [copied, setCopied] = useState(false);
   const [error, setError] = useState("");
-  const [retryable, setRetryable] = useState(false);
-  const [waiting, setWaiting] = useState(false);
   const [detectedSite, setDetectedSite] = useState<"cn" | "global" | null>(null);
+  const current = useRef<AbortController | null>(null);
+  const startedAt = useRef<number>(0);
+
   useEffect(() => {
     if (remote || gateInfo?.logged_in) return;
     let cancelled = false;
@@ -33,37 +61,82 @@ export const CosmicLoginGate: React.FC<Props> = ({ gateInfo, onAuthenticated }) 
     }).catch(() => {});
     return () => { cancelled = true; };
   }, [remote, gateInfo?.logged_in]);
-  useEffect(() => {
-    if (!busy || !waiting || locked || retryable) return;
-    const timer = window.setTimeout(() => setRetryable(true), 12_000);
-    return () => window.clearTimeout(timer);
-  }, [busy, waiting, locked, retryable]);
-  const current = useRef<AbortController | null>(null);
-  useEffect(() => () => current.current?.abort(), []);
+
+  useEffect(() => () => {
+    current.current?.abort();
+    void window.cosmic?.closeLoginWindow?.().catch(() => {});
+  }, []);
+
+  function cancelSignIn() {
+    current.current?.abort();
+    current.current = null;
+    setBusy(false);
+    setStage("idle");
+    setAuthUrl("");
+    setCopied(false);
+    setError("");
+    void window.cosmic?.closeLoginWindow?.().catch(() => {});
+  }
+
+  async function handleReopen(mode: "window" | "external") {
+    if (!authUrl) return;
+    setError("");
+    try {
+      await reopenLoginUrl(authUrl, mode);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : line("无法打开登录页面，请复制链接在浏览器中打开。", "Could not open sign-in page. Copy the link instead."));
+    }
+  }
+
+  async function handleCopyLink() {
+    if (!authUrl) return;
+    const ok = await copyText(authUrl);
+    if (ok) {
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 2400);
+    }
+  }
 
   async function signIn(event: React.FormEvent) {
     event.preventDefault();
-    if ((current.current && !retryable) || (remote && !locked)) return;
+    if (remote && !locked) return;
+    // If waiting with an active authUrl, clicking primary button immediately re-pops the focused login window
+    if (!locked && busy && stage === "waiting" && authUrl) {
+      await handleReopen("window");
+      return;
+    }
+    // Guard against accidental double-click within 400ms; afterwards allow immediate cancel & retry even while connecting
+    if (busy && Date.now() - startedAt.current < 400) return;
+
     current.current?.abort();
-    setRetryable(false);
-    setWaiting(false);
     const task = new AbortController();
     current.current = task;
+    startedAt.current = Date.now();
     setError("");
+    setAuthUrl("");
+    setCopied(false);
     setBusy(true);
+    setStage("connecting");
     try {
       if (locked) {
         const result = await api.accountRemoteUnlock(password ? { method: "password", password: pin } : { method: "pin", pin });
-        if (!result.remote_unlocked) throw new Error("无法解锁，请核对主机设置。");
+        if (!result.remote_unlocked) throw new Error(line("无法解锁，请核对主机设置。", "Cannot unlock. Check the host settings."));
       } else {
         const hint = detectedSite ?? (gateInfo?.default_site === "cn" || gateInfo?.default_site === "global" ? gateInfo.default_site : null);
         const signedIn = await loginInBrowser(preferredLoginSite(hint), task.signal, false, {
           automatic: true,
-          stage: stage => { if (!task.signal.aborted) setWaiting(stage === "waiting"); },
+          stage: next => { if (!task.signal.aborted) setStage(next); },
+          onAuthUrl: url => { if (!task.signal.aborted) setAuthUrl(url); },
         });
         if (!signedIn) return;
       }
-      if (!task.signal.aborted) { setPin(""); onAuthenticated(); }
+      if (!task.signal.aborted) {
+        setPin("");
+        setAuthUrl("");
+        setStage("idle");
+        void window.cosmic?.closeLoginWindow?.().catch(() => {});
+        onAuthenticated();
+      }
     } catch (err) {
       if (task.signal.aborted) return;
       if (locked) {
@@ -80,9 +153,18 @@ export const CosmicLoginGate: React.FC<Props> = ({ gateInfo, onAuthenticated }) 
       if (!task.signal.aborted) {
         current.current = null;
         setBusy(false);
+        setStage("idle");
       }
     }
   }
+
+  const primaryLabel = locked
+    ? (busy ? line("正在解锁…", "Unlocking…") : line("解锁", "Unlock"))
+    : busy
+      ? (stage === "waiting"
+        ? line("重新弹出登录窗口", "Reopen sign-in window")
+        : line("正在连接…（点击重试）", "Connecting… (click to retry)"))
+      : line("登录", "Sign in");
 
   return (
     <main className="signin-screen">
@@ -101,12 +183,48 @@ export const CosmicLoginGate: React.FC<Props> = ({ gateInfo, onAuthenticated }) 
             value={pin} onChange={event => setPin(event.target.value.replace(/\D/g, ""))} />
         )}
         {remote && !locked ? <p>{line("请先在主机上登录。", "Sign in on the host first.")}</p> : (
-          <button type="submit" disabled={busy && !retryable} aria-live="polite">
-            {locked ? (busy ? line("正在解锁…", "Unlocking…") : line("解锁", "Unlock")) : (retryable ? (isChinese ? "重新打开登录页" : "Reopen login") : busy ? (waiting ? (isChinese ? "等待浏览器授权…" : "Waiting for approval…") : (isChinese ? "正在连接…" : "Connecting…")) : (isChinese ? "登录" : "Sign in"))}
+          <button type="submit" className="signin-primary-btn" disabled={locked && busy} aria-live="polite">
+            {primaryLabel}
           </button>
         )}
+
+        {!locked && !remote && busy && (
+          <div className="signin-helper-bar" role="region" aria-label={line("登录辅助操作", "Sign-in helper actions")}>
+            {authUrl ? (
+              <>
+                <span className="signin-helper-label">
+                  {line("未看到登录窗口？", "Don't see the sign-in window?")}
+                </span>
+                <div className="signin-helper-actions">
+                  {window.cosmic?.openLogin && (
+                    <button type="button" className="signin-helper-link" onClick={() => void handleReopen("window")}>
+                      {line("重新弹出", "Reopen")}
+                    </button>
+                  )}
+                  <button type="button" className="signin-helper-link" onClick={() => void handleReopen("external")}>
+                    {line("在默认浏览器中打开", "Open in browser")}
+                  </button>
+                  <button type="button" className="signin-helper-link" onClick={() => void handleCopyLink()}>
+                    {copied ? line("已复制链接", "Copied") : line("复制登录链接", "Copy link")}
+                  </button>
+                  <button type="button" className="signin-helper-link is-muted" onClick={cancelSignIn}>
+                    {line("取消", "Cancel")}
+                  </button>
+                </div>
+              </>
+            ) : (
+              <div className="signin-helper-actions">
+                <span className="signin-helper-label">{line("正在请求授权地址…", "Requesting sign-in session…")}</span>
+                <button type="button" className="signin-helper-link is-muted" onClick={cancelSignIn}>
+                  {line("取消", "Cancel")}
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+
         {!remote && <AgiSignInNotice zh={isChinese} />}
-        {error && <p role="alert">{error}</p>}
+        {error && <p className="signin-alert" role="alert">{error}</p>}
       </form>
     </main>
   );

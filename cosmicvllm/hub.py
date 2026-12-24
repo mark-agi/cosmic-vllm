@@ -192,7 +192,12 @@ def format_params_label(params_b: float | None) -> str:
 
 def _sanitize_public_tags(raw_tags: list[str]) -> list[str]:
     """Strip internal/third-party engine words from displayed hub tags for strict white-label cleanliness."""
-    forbidden = ("mlx", "llama.cpp", "llamacpp", "ggml", "vllm", "sglang", "tensorrt", "ktransformers", "unsloth", "strata", "freetoken", "ninfer", "volta-forever", "nbald", "neroued", "geoffwatts")
+    forbidden = (
+        "mlx", "llama.cpp", "llamacpp", "llama-server", "llama-cli", "ggml", "ik_llama",
+        "vllm", "sglang", "tensorrt", "ktransformers", "kt-kernel", "kt_kernel",
+        "unsloth", "strata", "freetoken", "free token", "ninfer", "volta-forever",
+        "turboquant", "dflash", "nbald", "neroued", "geoffwatts",
+    )
     out: list[str] = []
     for t in raw_tags:
         s = str(t or "").strip()
@@ -486,7 +491,7 @@ def get_featured_models(hw: dict[str, Any]) -> list[dict[str, Any]]:
             "size_bytes": QWEN_35B_Q4_BYTES,
             "is_moe": True,
             "benchmark_note": "轻量稀疏专家架构 · 兼顾高吞吐与低显存占用",
-            "recommended_engine": "Cosmic 极速狂飙模式",
+            "recommended_engine": "速度模式 · Cosmic 极速引擎",
             "tags": ["35B MoE", "GGUF", "ModelScope"],
         },
         {
@@ -501,7 +506,7 @@ def get_featured_models(hw: dict[str, Any]) -> list[dict[str, Any]]:
             "size_bytes": 66_420_000_000,
             "is_moe": True,
             "benchmark_note": "百亿级高效率 MoE 架构 · 多档量化可选（Q2 / Q4 / Q8）",
-            "recommended_engine": "Cosmic 超级压缩模式",
+            "recommended_engine": "适中模式 · Cosmic 均衡引擎",
             "tags": ["125B MoE", "GGUF", "ModelScope"],
         },
         {
@@ -516,7 +521,7 @@ def get_featured_models(hw: dict[str, Any]) -> list[dict[str, Any]]:
             "size_bytes": 16_564_259_744,
             "is_moe": False,
             "benchmark_note": "通用编程与复杂逻辑推理主力稠密模型",
-            "recommended_engine": "均衡档（超快与压缩）",
+            "recommended_engine": "适中模式 · Cosmic 均衡引擎",
             "tags": ["27B Dense", "GGUF", "ModelScope"],
         },
         {
@@ -531,7 +536,7 @@ def get_featured_models(hw: dict[str, Any]) -> list[dict[str, Any]]:
             "size_bytes": 404_000_000_000,
             "is_moe": True,
             "benchmark_note": "旗舰级满血开源推理模型 · 支持大内存跨层压缩部署",
-            "recommended_engine": "巨模档（超级压缩）",
+            "recommended_engine": "压缩模式 · Cosmic 压缩引擎",
             "tags": ["671B MoE", "GGUF", "深度思考"],
         },
         {
@@ -546,7 +551,7 @@ def get_featured_models(hw: dict[str, Any]) -> list[dict[str, Any]]:
             "size_bytes": 5_027_784_704,
             "is_moe": False,
             "benchmark_note": "入门级本地推理 · 建议单卡 8G 以上显存或 16G Mac，速度取决于上下文和推理后端",
-            "recommended_engine": "极速档（超快）",
+            "recommended_engine": "速度模式 · Cosmic 极速引擎",
             "tags": ["8B Dense", "GGUF", "极速入门"],
         },
         {
@@ -561,7 +566,7 @@ def get_featured_models(hw: dict[str, Any]) -> list[dict[str, Any]]:
             "size_bytes": 141_733_920_768,
             "is_moe": True,
             "benchmark_note": "旗舰级超长上下文稀疏模型 · 适合多卡或大内存异构部署",
-            "recommended_engine": "巨模档（超级压缩）",
+            "recommended_engine": "压缩模式 · Cosmic 压缩引擎",
             "tags": ["235B MoE", "GGUF", "超长上下文"],
         },
     ]
@@ -749,6 +754,35 @@ def _is_companion_file(path: str) -> bool:
     return name in _COMPANION_NAMES or name.endswith(".safetensors.index.json") or name.endswith(".jinja")
 
 
+def build_alternate_urls(
+    source: str,
+    repo_id: str,
+    path: str,
+    primary_url: str = "",
+    mirror: str = "",
+) -> list[str]:
+    """Build ordered cross-mirror fallback URLs (ModelScope <-> HF-Mirror <-> HuggingFace)."""
+    clean_repo = (repo_id or "").strip().strip("/")
+    clean_path = (path or "").strip().lstrip("/")
+    if not clean_repo or not clean_path or "/" not in clean_repo:
+        return []
+    quoted = urllib.parse.quote(clean_path, safe="/")
+    src = (source or "").strip().lower()
+    candidates: list[str] = []
+    if src == "modelscope":
+        for base in _hf_candidate_bases(mirror):
+            candidates.append(f"{base}/{clean_repo}/resolve/main/{quoted}")
+    elif src in ("huggingface", "hf", "hf-mirror"):
+        for base in _hf_candidate_bases(mirror):
+            candidates.append(f"{base}/{clean_repo}/resolve/main/{quoted}")
+        candidates.append(f"https://modelscope.cn/models/{clean_repo}/resolve/master/{quoted}")
+    out: list[str] = []
+    for u in candidates:
+        if u and u != primary_url and u not in out:
+            out.append(u)
+    return out
+
+
 def list_modelscope_files(repo_id: str, hw: dict[str, Any]) -> dict[str, Any]:
     encoded = "/".join(urllib.parse.quote(seg, safe="") for seg in repo_id.strip("/").split("/"))
     url = f"https://modelscope.cn/api/v1/models/{encoded}/repo/files?Recursive=True"
@@ -767,6 +801,7 @@ def list_modelscope_files(repo_id: str, hw: dict[str, Any]) -> dict[str, Any]:
         low = path.lower()
         size = int(f.get("Size") or 0)
         dl_url = f"https://modelscope.cn/models/{repo_id}/resolve/master/{urllib.parse.quote(path, safe='/')}"
+        alt_urls = build_alternate_urls("modelscope", repo_id, path, primary_url=dl_url)
         if _is_companion_file(path) and "/" not in path:
             companion_files.append({
                 "path": path,
@@ -775,6 +810,7 @@ def list_modelscope_files(repo_id: str, hw: dict[str, Any]) -> dict[str, Any]:
                 "sha256": f.get("Sha256") or "",
                 "format": "meta",
                 "download_url": dl_url,
+                "alternate_urls": alt_urls,
             })
             continue
         if not (low.endswith(".gguf") or low.endswith(".safetensors")):
@@ -787,6 +823,7 @@ def list_modelscope_files(repo_id: str, hw: dict[str, Any]) -> dict[str, Any]:
             "quant": parse_quant(path),
             "format": "gguf" if low.endswith(".gguf") else "safetensors",
             "download_url": dl_url,
+            "alternate_urls": alt_urls,
             "fit": evaluate_model_fit(size, is_moe, f"{repo_id}/{path}", hw),
         })
     files = _model_weights(repo_id, files)
@@ -837,7 +874,7 @@ def search_github(query: str, page: int = 1, page_size: int = 18) -> dict[str, A
             "downloads": int(r.get("forks_count") or 0),
             "stars": int(r.get("stargazers_count") or 0),
             "license": (r.get("license") or {}).get("spdx_id") or "",
-            "tags": topics,
+            "tags": _sanitize_public_tags(topics),
             "updated_at": r.get("updated_at") or "",
             "source": "github",
             "is_moe": is_moe,
@@ -1093,6 +1130,7 @@ def list_huggingface_files(repo_id: str, hw: dict[str, Any], mirror: str = "http
         size = int(f.get("size") or (f.get("lfs") or {}).get("size") or 0)
         sha = (f.get("lfs") or {}).get("oid") or ""
         dl_url = f"{active_base}/{repo_id}/resolve/main/{urllib.parse.quote(path, safe='/')}"
+        alt_urls = build_alternate_urls("huggingface", repo_id, path, primary_url=dl_url, mirror=mirror)
         if _is_companion_file(path) and "/" not in path:
             companion_files.append({
                 "path": path,
@@ -1101,6 +1139,7 @@ def list_huggingface_files(repo_id: str, hw: dict[str, Any], mirror: str = "http
                 "sha256": sha,
                 "format": "meta",
                 "download_url": dl_url,
+                "alternate_urls": alt_urls,
             })
             continue
         if not (low.endswith(".gguf") or low.endswith(".safetensors")):
@@ -1113,6 +1152,7 @@ def list_huggingface_files(repo_id: str, hw: dict[str, Any], mirror: str = "http
             "quant": parse_quant(path),
             "format": "gguf" if low.endswith(".gguf") else "safetensors",
             "download_url": dl_url,
+            "alternate_urls": alt_urls,
             "fit": evaluate_model_fit(size, is_moe, f"{repo_id}/{path}", hw),
         })
     files = _model_weights(repo_id, files)

@@ -1,6 +1,6 @@
 {
   "name": "cosmicvllm-desktop",
-  "version": "4.1.7",
+  "version": "4.2.0",
   "description": "Cosmic Factory - Minimalist Local LLM Inference Workstation",
   "main": "dist/electron/main.js",
   "scripts": {
@@ -12,12 +12,12 @@
     "start": "electron .",
     "signing:check": "node build/windows-release/windows-release.cjs --preflight",
     "package:win": "node build/windows-release/windows-release.cjs --preflight && npm run build && node build/windows-release/windows-release.cjs",
-    "package:mac": "npm run build && electron-builder --mac dmg --arm64",
+    "package:mac": "npm run build && electron-builder --mac dmg --arm64 -c.electronDist=node_modules/electron/dist",
     "package:linux": "npm run build && electron-builder --linux AppImage deb --x64"
   },
   "build": {
     "appId": "ai.cosmic.vllm",
-    "productName": "Cosmic vLLM",
+    "productName": "Cosmic Factory",
     "directories": {
       "output": "release"
     },
@@ -53,7 +53,7 @@
         "signingHashAlgorithms": ["sha256"],
         "rfc3161TimeStampServer": "http://timestamp.digicert.com"
       },
-      "artifactName": "CosmicVLLM-Windows-${version}-${arch}-Setup.${ext}",
+      "artifactName": "CosmicFactory-Windows-${version}-${arch}-Setup.${ext}",
       "signAndEditExecutable": true,
       "forceCodeSigning": true,
       "verifyUpdateCodeSignature": true,
@@ -99,7 +99,7 @@
       "createStartMenuShortcut": true,
       "runAfterFinish": false,
       "allowElevation": false,
-      "shortcutName": "Cosmic vLLM",
+      "shortcutName": "奇点工厂",
       "installerIcon": "build/icon.ico",
       "uninstallerIcon": "build/icon.ico",
       "installerHeader": "build/installerHeader.bmp",
@@ -107,7 +107,7 @@
       "uninstallerSidebar": "build/installerSidebar.bmp"
     },
     "mac": {
-      "artifactName": "CosmicVLLM-macOS-${version}-${arch}.${ext}",
+      "artifactName": "CosmicFactory-macOS-${version}-${arch}.${ext}",
       "icon": "build/icon.icns",
       "category": "public.app-category.developer-tools",
       "forceCodeSigning": true,
@@ -157,28 +157,30 @@
     },
     "dmg": {
       "sign": true,
-      "title": "Cosmic Factory ${version} (Apple Silicon)",
+      "title": "Cosmic Factory ${version}",
       "icon": "build/icon.icns",
+      "background": "build/dmg-background.png",
+      "iconSize": 104,
       "contents": [
         {
-          "x": 140,
-          "y": 175
+          "x": 165,
+          "y": 205
         },
         {
-          "x": 410,
-          "y": 175,
+          "x": 435,
+          "y": 205,
           "type": "link",
           "path": "/Applications"
         }
       ],
       "window": {
-        "width": 550,
-        "height": 340
+        "width": 600,
+        "height": 380
       }
     },
     "linux": {
       "synopsis": "Cosmic Factory Multi-Engine Local LLM Inference Workstation (Linux Edition)",
-      "artifactName": "CosmicVLLM-Linux-${version}-${arch}.${ext}",
+      "artifactName": "CosmicFactory-Linux-${version}-${arch}.${ext}",
       "icon": "build/icons",
       "maintainer": "CosmicAGI <support@cosmicagi.cn>",
       "category": "Development",

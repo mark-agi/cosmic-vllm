@@ -1538,7 +1538,7 @@ print("PROGRESS 100 图片生成完成！", flush=True)
                 text=True,
                 errors="replace",
                 env=env,
-                start_new_session=True,
+                **({"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if os.name == "nt" else {"start_new_session": True}),
             )
             with self._lock:
                 self._task_procs[task_id] = proc
@@ -2069,7 +2069,7 @@ print("PROGRESS 100 视频生成完成！", flush=True)
                 text=True,
                 errors="replace",
                 env=env,
-                start_new_session=True,
+                **({"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if os.name == "nt" else {"start_new_session": True}),
             )
             with self._lock:
                 self._task_procs[task_id] = proc
@@ -2312,7 +2312,7 @@ print("PROGRESS 100 视频生成完成！", flush=True)
                 stderr=subprocess.STDOUT,
                 text=True,
                 errors="replace",
-                start_new_session=True,
+                **({"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if os.name == "nt" else {"start_new_session": True}),
             )
             with self._lock:
                 self._task_procs[task_id] = proc

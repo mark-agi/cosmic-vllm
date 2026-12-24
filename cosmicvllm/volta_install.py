@@ -25,7 +25,7 @@ _URL = f"https://github.com/nbald/volta-forever/releases/download/v0.1.7/{_PACKA
 _SHA256 = "236527f0356dcfa29661da6550acaa8324194525f87e3e14911af2464f7d773d"
 _SIZE = 26_574_178
 _PATH = "/usr/bin:/bin:/usr/local/bin"
-_EXISTS = "已存在 Volta 组件目录或链接，已保留原内容。"
+_EXISTS = "已存在 Cosmic Volta 兼容组件目录或链接，已保留原内容。"
 
 
 class _Failure(ValueError):
@@ -107,11 +107,11 @@ def _run(package: Path, command: str, timeout: int) -> None:
         except ProcessLookupError:
             pass
         proc.wait(timeout=10)
-        raise _Failure("下载 NVIDIA 运行库超时。" if command == "fetch" else "Volta 组件自检超时。") from None
+        raise _Failure("下载 NVIDIA 运行库超时。" if command == "fetch" else "Cosmic Volta 兼容组件自检超时。") from None
     if status:
         if command == "fetch":
             raise _Failure("NVIDIA 运行库下载或校验失败，请检查网络与可用空间。")
-        raise _Failure("Volta 组件自检未通过，请检查显卡驱动和系统环境。")
+        raise _Failure("Cosmic Volta 兼容组件自检未通过，请检查显卡驱动和系统环境。")
 
 
 def _publish(package: Path, target: Path) -> None:
@@ -128,7 +128,7 @@ def _publish(package: Path, target: Path) -> None:
 
 def _preflight(root: Path) -> None:
     if platform.system() != "Linux" or platform.machine() != "x86_64":
-        raise _Failure("Volta 组件只支持 Linux x86_64。")
+        raise _Failure("Cosmic Volta 兼容组件只支持 Linux x86_64。")
     if not os.geteuid() or not os.getuid():
         raise _Failure("请以普通用户运行奇点工厂。")
     libc, version = platform.libc_ver()
@@ -143,7 +143,7 @@ def _preflight(root: Path) -> None:
     if os.path.lexists(root / "volta"):
         raise _Failure(_EXISTS)
     if shutil.disk_usage(root).free < 3 * 1024**3:
-        raise _Failure("安装 Volta 组件需要至少 3 GiB 可用空间。")
+        raise _Failure("安装 Cosmic Volta 兼容组件需要至少 3 GiB 可用空间。")
 
 
 def install_volta(
@@ -158,7 +158,7 @@ def install_volta(
         _preflight(root)
         with tempfile.TemporaryDirectory(prefix=".volta-", dir=root) as temp:
             archive, package = Path(temp) / "vf.tar.gz", Path(temp) / _PACKAGE
-            progress(5, "下载并校验 Volta 兼容组件")
+            progress(5, "下载并校验 Cosmic Volta 兼容组件")
             failure = "无法下载兼容组件，请检查网络和可用空间。"
             _download(archive)
             progress(25, "检查并解压兼容组件")
@@ -172,15 +172,23 @@ def install_volta(
                 path = (package / "cuda-12.9.2/lib" / name).resolve()
                 if not path.is_relative_to(package.resolve()) or not path.is_file() or not path.stat().st_size:
                     raise _Failure("NVIDIA 运行库不完整，未启用组件。")
-            progress(90, "检查 Volta 组件和本地运行库")
+            progress(90, "检查 Cosmic Volta 兼容组件和本地运行库")
             _run(package, "doctor", 60)
             progress(98, "重新确认本机设备和安装条件")
             failure = "设备、驱动或安装条件已变化，未启用组件。"
             recheck()
-            failure = "无法在本机安全启用 Volta 组件。"
+            failure = "无法在本机安全启用 Cosmic Volta 兼容组件。"
             _publish(package, root / "volta")
     except _Failure:
         raise
     except Exception:
         # Network URLs, subprocess diagnostics and callback errors may contain secrets.
         raise ValueError(failure) from None
+
+
+def volta_component_ready(vf_bin: str | None) -> bool:
+    """Return True when the managed Cosmic Volta compatibility binary is installed and executable."""
+    if not vf_bin:
+        return False
+    p = Path(vf_bin)
+    return p.is_file() and os.access(p, os.X_OK)

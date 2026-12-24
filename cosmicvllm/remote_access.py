@@ -32,7 +32,7 @@ HOST_ONLY = frozenset({
     "/api/account/switch-site", "/api/account/bind-channel", "/api/account/unbind-channel",
     "/api/account/oauth/start", "/api/account/oauth/status", "/api/account/oauth/cancel",
     "/api/tunnel/start", "/api/tunnel/stop", "/api/tunnel/regenerate-key",
-    "/api/addons/install", "/api/system/env-action", "/api/integrations/cosmic-bot/import",
+    "/api/addons/install", "/api/plugins/companion-install", "/api/system/env-action", "/api/integrations/cosmic-bot/import",
 })
 
 

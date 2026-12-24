@@ -333,7 +333,9 @@ export const FinetuneView: React.FC<Props> = ({ edition, runtime, models, onEjec
       status?.fusing ||
       status?.status === "starting" ||
       status?.status === "fusing";
-    const t = window.setInterval(fetchStatus, fast ? 1500 : 5000);
+    const t = window.setInterval(() => {
+      if (!document.hidden) void fetchStatus();
+    }, fast ? 2000 : 8000);
     return () => window.clearInterval(t);
   }, [status?.installing, status?.running, status?.fusing, status?.status, fetchStatus]);
 

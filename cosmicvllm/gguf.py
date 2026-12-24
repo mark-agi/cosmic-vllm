@@ -10,7 +10,7 @@ from typing import Any, BinaryIO
 
 
 AUXILIARY_MESSAGE = "这是辅助权重，不能单独运行。请回到模型广场选择主模型。"
-DFLASH_MESSAGE = "这是 DFlash 辅助权重，不能单独运行。请回到模型广场选择主模型。"
+DFLASH_MESSAGE = "这是辅助预测权重，不能单独运行。请回到模型广场选择主模型。"
 
 
 def is_gguf_sidecar(path: str) -> bool:
@@ -220,3 +220,19 @@ def has_dflash_header(path: str, *, fresh: bool = False) -> bool:
     # An ordinary split member can have no architecture key and just one tensor.
     # Check positive evidence only. Size and tensor count cannot classify it.
     return is_dflash_architecture(read_gguf_metadata(path, architecture_only=fresh).get("architecture", ""))
+
+
+def is_valid_gguf_file(path: str) -> bool:
+    """Return True iff path is a readable GGUF v2/v3 file with valid 24-byte header and not DFlash."""
+    try:
+        with open(path, "rb") as f:
+            header = f.read(24)
+    except OSError:
+        return False
+    if len(header) != 24 or header[:4] != b"GGUF":
+        return False
+    if int.from_bytes(header[4:8], "little") not in (2, 3):
+        return False
+    if has_dflash_header(path, fresh=True):
+        return False
+    return True

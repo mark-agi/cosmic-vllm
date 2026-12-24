@@ -2,7 +2,7 @@ import { version as buildVersion } from "../../package.json";
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import gsap from "gsap";
 import { useGSAP } from "@gsap/react";
-import { loginInBrowser } from "../lib/browserLogin";
+import { loginInBrowser, reopenLoginUrl } from "../lib/browserLogin";
 import { api, getApiBase } from "../lib/api";
 import type { AppEdition, AppUpdateCheckResult, CosmicProfilePayload, NavTab } from "../types";
 import {
@@ -65,8 +65,13 @@ export const ProfileView: React.FC<Props> = ({
   // Region switch & re-auth state
   const [switchingSite, setSwitchingSite] = useState<"cn" | "global" | null>(null);
   const loginTask = useRef<AbortController | null>(null);
-  useEffect(() => () => loginTask.current?.abort(), []);
   const [reauthBusy, setReauthBusy] = useState(false);
+  const [pendingAuthUrl, setPendingAuthUrl] = useState("");
+  const [copiedAuthUrl, setCopiedAuthUrl] = useState(false);
+  useEffect(() => () => {
+    loginTask.current?.abort();
+    void window.cosmic?.closeLoginWindow?.().catch(() => {});
+  }, []);
 
   // Hardware payback ROI cost edit state
   const [editingRigCost, setEditingRigCost] = useState(false);
@@ -227,15 +232,51 @@ export const ProfileView: React.FC<Props> = ({
     }
   };
 
+  const cancelAuthorize = () => {
+    loginTask.current?.abort();
+    loginTask.current = null;
+    setSwitchingSite(null);
+    setReauthBusy(false);
+    setPendingAuthUrl("");
+    setCopiedAuthUrl(false);
+    void window.cosmic?.closeLoginWindow?.().catch(() => {});
+  };
+
+  const handleReopenPendingAuth = async (mode: "window" | "external") => {
+    if (!pendingAuthUrl) return;
+    try {
+      await reopenLoginUrl(pendingAuthUrl, mode);
+    } catch (err) {
+      setToast({ ok: false, msg: err instanceof Error ? err.message : "无法打开登录页面，请复制链接在浏览器中打开" });
+    }
+  };
+
+  const handleCopyPendingAuth = async () => {
+    if (!pendingAuthUrl) return;
+    try {
+      await navigator.clipboard.writeText(pendingAuthUrl);
+      setCopiedAuthUrl(true);
+      window.setTimeout(() => setCopiedAuthUrl(false), 2400);
+    } catch {
+      setToast({ ok: false, msg: "复制失败，请点击「在默认浏览器中打开」" });
+    }
+  };
+
   const authorize = async (site: "cn" | "global", switching: boolean) => {
     if (loginTask.current || (switching && profile?.site === site)) return;
     const task = new AbortController();
     loginTask.current = task;
     if (switching) setSwitchingSite(site);
     else setReauthBusy(true);
+    setPendingAuthUrl("");
+    setCopiedAuthUrl(false);
     setToast(null);
     try {
-      const done = await loginInBrowser(site, task.signal, switching);
+      const done = await loginInBrowser(site, task.signal, switching, {
+        onAuthUrl: (url) => {
+          if (!task.signal.aborted) setPendingAuthUrl(url);
+        },
+      });
       if (!done || task.signal.aborted) return;
       setToast({ ok: true, msg: switching ? "已切换到" + (site === "cn" ? "牛来 API" : "CosmicAPI") : "已重新授权" });
       onRefreshAll();
@@ -247,6 +288,7 @@ export const ProfileView: React.FC<Props> = ({
       if (!task.signal.aborted) {
         setSwitchingSite(null);
         setReauthBusy(false);
+        setPendingAuthUrl("");
       }
     }
   };
@@ -578,7 +620,7 @@ export const ProfileView: React.FC<Props> = ({
         </section>
       </div>
 
-      {/* Local vLLM Token Metering, Equivalent Cloud API Savings & Hardware Payback ROI */}
+      {/* Local Cosmic Token Metering, Equivalent Cloud API Savings & Hardware Payback ROI */}
       {profile?.local_usage && (() => {
         const lu = profile.local_usage;
         const cloudTok = profile.cloud_total_tokens || 0;
@@ -605,7 +647,7 @@ export const ProfileView: React.FC<Props> = ({
             {/* 4 Core ROI KPIs */}
             <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))", gap: 12 }}>
               <div className="kpi-tile" style={{ padding: "14px 16px" }}>
-                <div className="kpi-label">本机 vLLM 累计推理</div>
+                <div className="kpi-label">本机 Cosmic 累计推理</div>
                 <div style={{ fontFamily: "var(--font-mono)", fontWeight: 600, fontSize: 23, color: "var(--ink)", marginTop: 4 }}>
                   {fmtTok(lu.total_tokens)} <span style={{ fontSize: 12, fontWeight: 500, color: "var(--ink-muted)" }}>tokens</span>
                 </div>
@@ -1027,6 +1069,44 @@ export const ProfileView: React.FC<Props> = ({
               )}
             </button>
           </div>
+
+          {(switchingSite !== null || reauthBusy) && (
+            <div
+              className="glass-card-subtle"
+              style={{
+                padding: "10px 12px",
+                display: "flex",
+                flexDirection: "column",
+                gap: 8,
+                fontSize: 12,
+                color: "var(--ink-secondary)",
+              }}
+            >
+              <span>
+                {pendingAuthUrl ? "未看到登录窗口？可重新弹出或改用系统浏览器完成授权：" : "正在连接授权服务…"}
+              </span>
+              <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                {pendingAuthUrl && window.cosmic?.openLogin && (
+                  <button type="button" className="btn btn-sm" onClick={() => void handleReopenPendingAuth("window")}>
+                    重新弹出登录窗口
+                  </button>
+                )}
+                {pendingAuthUrl && (
+                  <button type="button" className="btn btn-sm" onClick={() => void handleReopenPendingAuth("external")}>
+                    在默认浏览器中打开
+                  </button>
+                )}
+                {pendingAuthUrl && (
+                  <button type="button" className="btn btn-sm" onClick={() => void handleCopyPendingAuth()}>
+                    {copiedAuthUrl ? "已复制链接" : "复制登录链接"}
+                  </button>
+                )}
+                <button type="button" className="btn btn-sm" onClick={cancelAuthorize}>
+                  取消
+                </button>
+              </div>
+            </div>
+          )}
         </section>
 
         <section className="glass-card prof-anim" style={{ display: "flex", flexDirection: "column", gap: 12 }}>

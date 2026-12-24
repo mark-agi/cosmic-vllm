@@ -12,7 +12,7 @@ from typing import Any
 
 from .config import default_data_dir
 from .gguf import (AUXILIARY_MESSAGE, DFLASH_MESSAGE, has_dflash_header, is_dflash_architecture,
-                   is_gguf_sidecar, read_gguf_metadata)
+                   is_gguf_sidecar, is_valid_gguf_file, read_gguf_metadata)
 from .hardware import evaluate_model_fit
 from .hub import guess_is_moe, infer_model_vendor, parse_quant, resolve_official_avatar
 
@@ -190,6 +190,84 @@ def _completed_sizes(tasks: list[dict[str, Any]] | None) -> dict[str, int]:
     return sizes
 
 
+def _incomplete_download_paths(tasks: list[dict[str, Any]] | None) -> set[str]:
+    incomplete: set[str] = set()
+    for t in (tasks or []):
+        if t.get("status") in ("queued", "downloading", "verifying", "paused", "failed", "cancelled"):
+            dp = t.get("dest_path")
+            if dp:
+                incomplete.add(os.path.normcase(os.path.abspath(str(dp))))
+    return incomplete
+
+
+def _gguf_shard_verified(path: str, completed_sizes: dict[str, int], incomplete_paths: set[str]) -> bool:
+    norm = os.path.normcase(os.path.abspath(path))
+    if norm in incomplete_paths:
+        return False
+    if os.path.exists(path + ".part") or os.path.exists(path + ".state.json"):
+        return False
+    if not os.path.isfile(path):
+        return False
+    expected = completed_sizes.get(norm)
+    try:
+        if expected and os.path.getsize(path) != expected:
+            return False
+    except OSError:
+        return False
+    if not is_valid_gguf_file(path):
+        return False
+    return _ista_member_ok(path)
+
+
+def _safetensors_dir_complete(
+    dirpath: str,
+    filenames: list[str],
+    completed_sizes: dict[str, int],
+    incomplete_paths: set[str],
+) -> bool:
+    if any(fn.endswith(".part") or fn.endswith(".state.json") for fn in filenames):
+        return False
+    norm_dir = os.path.normcase(os.path.abspath(dirpath))
+    for inc in incomplete_paths:
+        if os.path.normcase(os.path.dirname(inc)) == norm_dir:
+            return False
+    st_files = [fn for fn in filenames if fn.endswith(".safetensors")]
+    if not st_files:
+        return False
+    for fn in st_files:
+        fp = os.path.join(dirpath, fn)
+        if not os.path.isfile(fp):
+            return False
+        try:
+            sz = os.path.getsize(fp)
+        except OSError:
+            return False
+        if sz <= 0:
+            return False
+        expected = completed_sizes.get(os.path.normcase(os.path.abspath(fp)))
+        if expected and sz != expected:
+            return False
+    idx_path = os.path.join(dirpath, "model.safetensors.index.json")
+    if os.path.isfile(idx_path):
+        try:
+            idx_data = json.loads(Path(idx_path).read_text(encoding="utf-8-sig"))
+            wmap = idx_data.get("weight_map") if isinstance(idx_data, dict) else None
+            if isinstance(wmap, dict) and wmap:
+                for shard_rel in set(str(v) for v in wmap.values() if v):
+                    sp = os.path.join(dirpath, shard_rel)
+                    if not os.path.isfile(sp):
+                        return False
+                    sz = os.path.getsize(sp)
+                    if sz <= 0:
+                        return False
+                    expected = completed_sizes.get(os.path.normcase(os.path.abspath(sp)))
+                    if expected and sz != expected:
+                        return False
+        except Exception:
+            return False
+    return True
+
+
 # Legacy ISTA imports may have no download history. Never trust just the
 # filenames of a split model. Full SHA-256 verification stays in downloads.
 _ISTA_MAIN_BYTES = {
@@ -277,6 +355,7 @@ def scan_library(
     seen_paths: set[str] = set()
     downloads_index: dict[str, dict[str, str]] = {}
     completed_sizes = _completed_sizes(downloads_tasks)
+    incomplete_paths = _incomplete_download_paths(downloads_tasks)
     for t in (downloads_tasks or []):
         fn = str(t.get("filename") or "").strip().lower()
         repo = str(t.get("repo_id") or "").strip()
@@ -321,7 +400,7 @@ def scan_library(
                     vendor = infer_model_vendor(folder_name + " " + repo_id)
                     avatar_url = resolve_official_avatar(repo_id or folder_name, vendor, avatar_url)
                     st_ctx = int(st_meta.get("max_context") or 0)
-                    quant_label = f"{st_meta['mlx_bits']}-bit MLX" if st_meta.get("mlx_bits") else ("MLX" if is_mlx else parse_quant(folder_name))
+                    quant_label = f"苹果 {st_meta['mlx_bits']}-bit 架构" if st_meta.get("mlx_bits") else ("苹果统一架构" if is_mlx else parse_quant(folder_name))
                     is_mac = platform.system().lower() == "darwin"
                     compat = ["cosmic_turbo"] if is_mac else ["vllm", "cosmic_turbo"]
                     models.append({
@@ -345,6 +424,7 @@ def scan_library(
                         "size_bytes": total_bytes,
                         "size_gib": round(total_bytes / (1024 ** 3), 2),
                         "shards": sum(1 for f in filenames if f.endswith(".safetensors")),
+                        "complete_shards": _safetensors_dir_complete(dirpath, filenames, completed_sizes, incomplete_paths),
                         "has_mtp": "mtp" in folder_name.lower(),
                         "compatible_engines": compat,
                         "fit": fit,
@@ -413,7 +493,8 @@ def scan_library(
                     "size_gib": round(total_bytes / (1024 ** 3), 2),
                     "shards": len(group),
                     "complete_shards": len(group) == expected_shards and all(
-                        index == pos and count == expected_shards and _ista_member_ok(member)
+                        index == pos and count == expected_shards
+                        and _gguf_shard_verified(member, completed_sizes, incomplete_paths)
                         for pos, (index, count, member) in enumerate(group, 1)
                     ),
                     "has_mtp": "mtp" in (prefix + dirpath).lower() or "flash-next" in low_name,
@@ -459,7 +540,7 @@ def scan_library(
                     "size_bytes": size_bytes,
                     "size_gib": round(size_bytes / (1024 ** 3), 2),
                     "shards": 1,
-                    "complete_shards": True,
+                    "complete_shards": _gguf_shard_verified(full, completed_sizes, incomplete_paths),
                     "has_mtp": "mtp" in low_name,
                     "compatible_engines": engines,
                     "fit": fit,
@@ -753,12 +834,14 @@ def _scan_explicit_model_file(
             size_bytes = 0
             for n in range(1, shards + 1):
                 member = os.path.join(dirpath, f"{stem}-{n:05d}-of-{shards:05d}{fn[-5:]}")
-                if not _is_model_candidate(member, completed_sizes) or not _ista_member_ok(member):
+                if not _is_model_candidate(member, completed_sizes) or not _gguf_shard_verified(member, completed_sizes, set()):
                     return None
                 size_bytes += os.path.getsize(member)
         else:
             stem = fn[:-5] if fn.lower().endswith(".gguf") else fn
             size_bytes = os.path.getsize(path)
+            if os.path.exists(path + ".part") or not is_valid_gguf_file(path):
+                return None
         seen_paths.add(norm)
         gmeta = read_gguf_metadata(path)
         is_moe = bool(int(gmeta.get("expert_count") or 0) > 1) or guess_is_moe(stem + " " + dirpath)

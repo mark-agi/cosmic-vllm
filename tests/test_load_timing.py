@@ -157,4 +157,4 @@ def test_overrun_uses_displayed_deadline():
 
 def test_backend_name_uses_actual_apple_engine():
     slot = sup.ModelSlot("a", EngineLaunchSpec("vllm", "cosmic_apple_mlx", []), {}, "balanced")
-    assert slot.to_dict()["engine_label"] == "Apple 目录推理 · MLX"
+    assert slot.to_dict()["engine_label"] == "Cosmic 苹果极速引擎"

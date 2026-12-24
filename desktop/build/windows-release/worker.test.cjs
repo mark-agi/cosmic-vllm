@@ -58,3 +58,18 @@ test('installed SignTool manager builds a single SHA-256 signature and RFC 3161 
   }
   for (const flag of ['/t','/as','/p','/f','/a']) assert.equal(args.includes(flag),false);
 });
+test('unified Windows release pipeline packs dir, invokes custom NSIS installer, and verifies both binaries', () => {
+  const { buildUnifiedReleaseArgs, verifyPair } = require('./windows-release.cjs');
+  const stage = '/tmp/stage-420';
+  const info = { product: 'Cosmic Factory', installer: 'CosmicFactory-Windows-4.2.0-x64-Setup.exe' };
+  const plan = buildUnifiedReleaseArgs('cli.js', stage, info, selector);
+  assert.ok(plan.electronBuilderArgs.includes('--win') && plan.electronBuilderArgs.includes('dir'));
+  assert.equal(plan.electronBuilderArgs.includes('nsis'), false);
+  assert.ok(plan.installerScript.endsWith(path.join('installer', 'build-win-installer.mjs')));
+  assert.ok(plan.installerArgs.includes('--skip-pack'));
+  assert.ok(plan.installerArgs.includes(path.join(stage, info.installer)));
+  const mainRec = { status: 'Valid', type: 'Authenticode', timestamped: true, certSha256: pin, product: 'Cosmic Factory', version: '4.2.0', fileVersion: '4.2.0', sha256: '1'.repeat(64), size: 100 };
+  const setupRec = { ...mainRec, sha256: '2'.repeat(64), size: 200 };
+  assert.ok(verifyPair(mainRec, setupRec, { ...info, pin, version: '4.2.0' }));
+  assert.throws(() => verifyPair(mainRec, { ...setupRec, status: 'NotSigned' }, { ...info, pin, version: '4.2.0' }), /unsigned/);
+});

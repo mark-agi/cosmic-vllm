@@ -22,8 +22,8 @@ def test_json_health_over_http_200(monkeypatch, body, expected):
 
 
 @pytest.mark.parametrize("driver,backend", [
-    ("native_cuda_core", "llama.cpp"), ("compress_core", "Strata"),
-    ("turbo_core", "FreeToken"), ("universe_core", "KTransformers"),
+    ("native_cuda_core", "Cosmic 原生推理核"), ("compress_core", "Cosmic 均衡引擎"),
+    ("turbo_core", "Cosmic 极速引擎"), ("universe_core", "Cosmic 压缩引擎"),
 ])
 def test_actual_backend_visible_independent_of_mode(driver, backend):
     spec = EngineLaunchSpec("cosmic_turbo", driver, ["example"])

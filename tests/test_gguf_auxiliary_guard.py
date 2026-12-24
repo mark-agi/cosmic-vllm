@@ -81,8 +81,9 @@ def test_real_split_member_is_kept_and_replaced_sidecar_rejected_at_launch(tmp_p
     library.check_model_launch(model)
     last.write_bytes(DRAFT)
     assert not any(m["complete_shards"] for m in library.scan_library([str(tmp_path)], {}))
-    with pytest.raises(ValueError, match="DFlash"):
+    with pytest.raises(ValueError, match="辅助") as exc_rt:
         RuntimeSupervisor(lambda: {}, timing_path=tmp_path / "time.json").load(model, keep_existing=True)
+    assert "dflash" not in str(exc_rt.value).lower()
     assert first.read_bytes() == MAIN and last.read_bytes() == DRAFT
 
 
@@ -94,8 +95,9 @@ def test_launch_rechecks_unchanged_name_length_and_mtime(tmp_path):
     path.write_bytes(DRAFT)
     os.utime(path, ns=(old.st_atime_ns, old.st_mtime_ns))
     assert path.stat().st_size == old.st_size
-    with pytest.raises(ValueError, match="DFlash"):
+    with pytest.raises(ValueError, match="辅助") as exc_chk:
         library.check_model_launch(model)
+    assert "dflash" not in str(exc_chk.value).lower()
 
 
 @pytest.mark.parametrize("name,url", [
@@ -149,12 +151,12 @@ def test_renamed_download_never_published_or_retried(tmp_path, monkeypatch, chun
         while time.monotonic() < limit and manager.list_tasks()[0]["status"] != "failed":
             time.sleep(0.005)
         result = manager.list_tasks()[0]
-        assert result["status"] == "failed" and "DFlash" in result["blocked_reason"]
+        assert result["status"] == "failed" and "辅助" in result["blocked_reason"] and "dflash" not in result["blocked_reason"].lower()
         assert dest.read_bytes() == MAIN
         n = wire.call_count
         assert n > 0
         for dm in (manager, downloads.DownloadManager(tmp_path)):
-            with pytest.raises(downloads.AuxiliaryWeightError, match="DFlash"):
+            with pytest.raises(downloads.AuxiliaryWeightError, match="辅助"):
                 dm.retry(task["id"])
         assert wire.call_count == n
 
@@ -173,12 +175,12 @@ def test_historical_task_retained_but_api_retry_and_direct_source_declined(tmp_p
         client = TestClient(create_app(data_dir=tmp_path), client=("127.0.0.1", 50980))
         try:
             old, = client.get("/api/downloads").json()["tasks"]
-            assert old["status"] == status and "DFlash" in old["blocked_reason"]
+            assert old["status"] == status and "辅助" in old["blocked_reason"] and "dflash" not in old["blocked_reason"].lower()
             retry = client.post("/api/downloads/old/retry")
             direct = client.post("/api/downloads", json=dict(source="modelscope", repo_id=REPO, filename=PUBLIC_NAME,
                                                               url=SOURCE + "source", dest_dir=str(tmp_path)))
             assert retry.status_code == direct.status_code == 409
-            assert "DFlash" in retry.json()["detail"]
+            assert "辅助" in retry.json()["detail"] and "dflash" not in retry.json()["detail"].lower()
         finally:
             client.close()
     assert original.read_bytes() == DRAFT

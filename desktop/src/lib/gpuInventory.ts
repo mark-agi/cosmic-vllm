@@ -19,7 +19,7 @@ export function inferenceCards(hw?: HardwareSnapshot | null): GpuInfo[] {
 
 /** Capacity available for model placement, before dynamic memory pressure. */
 export function assignedVramGiB(hw: HardwareSnapshot): number {
-  if (hw.launch_gpu_indices === undefined || hw.is_apple_silicon) return hw.total_vram_gib;
+  if (hw.launch_gpu_indices === undefined || hw.is_apple_silicon) return hw.total_vram_gib ?? 0;
   return inferenceCards(hw).reduce((sum, g) => sum + (g.vram_total_mib || 0) / 1024, 0);
 }
 

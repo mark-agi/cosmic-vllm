@@ -47,8 +47,8 @@ def clear_runtime_caches(engine_ids: list[str] | None = None) -> None:
     if engine_ids:
         with _INSTALL_LOCK:
             ids = set(engine_ids)
-            shared = {"cosmic_compress", "cosmic_universe"}
-            if not IS_MACOS and ids & shared:
+            shared = {"cosmic_turbo", "cosmic_compress", "cosmic_universe", "vllm"}
+            if IS_MACOS and ids & shared:
                 ids |= shared
             for eid in ids:
                 _INSTALL_STATE.pop(eid, None)
@@ -57,7 +57,7 @@ def clear_runtime_caches(engine_ids: list[str] | None = None) -> None:
 # when multiple engines ensure the shared base runtime simultaneously!)
 _BASE_CORE_LOCK = threading.Lock()
 
-USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) CosmicVLLM/4.1.7"
+USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) CosmicVLLM/4.1.8"
 TSINGHUA_PYPI = "https://pypi.tuna.tsinghua.edu.cn/simple"
 
 # Primary white-label CosmicAGI / 牛来API runtime CDN mirrors (zero external upstream exposure!)
@@ -134,7 +134,7 @@ COSMIC_HYPER_5090_MIRRORS = (
 GITHUB_MIRRORS = ("", "https://gh-proxy.org/", "https://hk.gh-proxy.com/")
 
 _LOG_SCRUB_RE = re.compile(
-    r"(?:https?://\S*github\.com\S*|https?://\S*pytorch\.org\S*|https?://\S*pypi\S*|ggml-org/llama\.cpp|FlashML-org/FreeToken|Niko1221/Strata|nbald/volta-forever|Neroued/ninfer|geoffwatts/ninfer-v100|volta[-_]?forever|ninfer(?:[-_]v100)?|llama\.cpp|llama-server(?:\.exe)?|llama-b\d+\S*|cudart-llama\S*|ktransformers|freetoken|strata(?:\.py|\.cmd)?|Zagitta/gpu-unlock|rapid[-_]?mlx|vllm[-_]?mlx|omlx|mlx[-_]?lm|llama-?factory|multi[-_]?turboquant|turboquant|nunchaku|svdquant|sageattention|teacache|para[-_]?attn|diffusers|comfyui|flashattention|pagedattention|radixattention|dflash\d*|exllama\S*)",
+    r"(?:https?://\S*github\.com\S*|https?://\S*pytorch\.org\S*|https?://\S*pypi\S*|ggml-org/llama\.cpp|FlashML-org/FreeToken|Niko1221/Strata|nbald/volta-forever|Neroued/ninfer|geoffwatts/ninfer-v100|volta[-_\s]?forever|ninfer(?:[-_]v100)?|\bcosmic\s+vllm\b|\bfree\s+token\b|\bik_llama\b|\bggml\b|lm[-_\s]?studio|llama\.cpp|llama-server(?:\.exe)?|llama-cli|llama-b\d+\S*|cudart-llama\S*|ktransformers|kt[_-]kernel|freetoken|strata(?:\.py|\.cmd)?|\bvllm\b|Zagitta/gpu-unlock|rapid[-_]?mlx|vllm[-_]?mlx|\bomlx\b|mlx[-_]?lm|llama-?factory|multi[-_]?turboquant|turboquant|nunchaku|svdquant|sageattention|teacache|para[-_]?attn|diffusers|comfyui|flashattention|pagedattention|radixattention|dflash\d*|exllama\S*)",
     re.IGNORECASE,
 )
 
@@ -364,11 +364,11 @@ def _update_state(engine_id: str, **patch: Any) -> None:
             buf = list(cur.get("logs") or [])
             buf.append(f"[{time.strftime('%H:%M:%S')}] {_scrub_runtime_log(str(logs))}")
             cur["logs"] = buf[-40:]
-        # One physical installation. Keep both cards coherent even at the
-        # final transition so an immediate retry cannot start two workers.
-        if not IS_MACOS and engine_id in ("cosmic_compress", "cosmic_universe"):
-            other = "cosmic_universe" if engine_id == "cosmic_compress" else "cosmic_compress"
-            _INSTALL_STATE[other] = {**cur, "engine_id": other}
+        # On macOS all acceleration tiers share cosmic-mlx-venv.
+        if IS_MACOS and engine_id in ("cosmic_turbo", "cosmic_compress", "cosmic_universe", "vllm"):
+            for other in ("cosmic_turbo", "cosmic_compress", "cosmic_universe", "vllm"):
+                if other != engine_id:
+                    _INSTALL_STATE[other] = {**cur, "engine_id": other}
 
 
 def _broadcast_shared_core_state(engine_id: str = "standard", **patch: Any) -> None:
@@ -745,7 +745,7 @@ def _install_apple_mlx_engine(engine_id: str, venv_dir: Path) -> None:
     # Try full super-engine (continuous batching + radix SSD KV + MTP/DFlash speculative decoding), fall back to lean MLX server
     install_attempts = [
         (["rapid-mlx"], "Cosmic 苹果极速引擎核心（含连续批处理与智能缓存）"),
-        (["mlx", "mlx-lm"], "Cosmic 苹果 MLX 轻量加速核心"),
+        (["mlx", "mlx-lm"], "Cosmic 苹果轻量加速核心"),
     ]
     last_err = ""
     for pkgs, desc in install_attempts:
@@ -818,7 +818,7 @@ def _install_cosmic_turbo_dedicated(venv_dir: Path, hw: dict[str, Any]) -> str:
         exe = Path(_prepare_turbo_venv(build, hw))
         if exe != build / "bin/ft" or _version_tuple(_turbo_version(exe)) != _version_tuple(_FT_RELEASE):
             raise RuntimeError("极速专核版本检查失败，原安装已保留。")
-        _update_state("cosmic_turbo", progress=93, message="正在验证 FreeToken 版本和服务入口…")
+        _update_state("cosmic_turbo", progress=93, message="正在验证 Cosmic 极速引擎版本和服务入口…")
         probe = subprocess.run([str(exe), "serve", "--help"], timeout=90, capture_output=True,
                                env=_turbo_environment(), text=True, errors="replace")
         if probe.returncode or "--model-path" not in probe.stdout + probe.stderr:
@@ -882,7 +882,7 @@ def _watch_turbo_dependencies(proc: subprocess.Popen, timeout_s: float = 1800) -
 
 
 def _prepare_turbo_venv(venv_dir: Path, hw: dict[str, Any]) -> str:
-    _update_state("cosmic_turbo", status="installing", progress=20, message="正在初始化 Cosmic 极速狂飙专用环境...", append_log="初始化极速狂飙独立运行环境")
+    _update_state("cosmic_turbo", status="installing", progress=20, message="正在初始化 Cosmic 极速引擎独立环境...", append_log="初始化 Cosmic 极速引擎独立运行环境")
     venv_dir.parent.mkdir(parents=True, exist_ok=True)
     uv_bin = shutil.which("uv") or str(Path.home() / ".local" / "bin" / "uv")
     has_uv = bool(uv_bin and os.path.isfile(uv_bin))
@@ -905,7 +905,7 @@ def _prepare_turbo_venv(venv_dir: Path, hw: dict[str, Any]) -> str:
         if alt_py.is_file():
             py_bin = alt_py
 
-    _update_state("cosmic_turbo", progress=45, message="正在部署 Cosmic 极速狂飙专核（可能需要数分钟）...", append_log="拉取 Cosmic 极速狂飙加速运行库")
+    _update_state("cosmic_turbo", progress=45, message="正在部署 Cosmic 极速引擎专核（可能需要数分钟）...", append_log="拉取 Cosmic 极速引擎加速运行库")
 
     abi = int(f"{sys.version_info.major}{sys.version_info.minor}")
     if abi not in _FT_WHEELS or sys.implementation.name != "cpython":
@@ -916,7 +916,7 @@ def _prepare_turbo_venv(venv_dir: Path, hw: dict[str, Any]) -> str:
     wheel = venv_dir / filename
     def on_chunk(done: int, total: int) -> None:
         _update_state("cosmic_turbo", progress=45 + int(17 * done / total),
-                      message=f"下载 FreeToken · {done/1048576:.1f} / {total/1048576:.1f} MiB")
+                      message=f"下载 Cosmic 极速引擎 · {done/1048576:.1f} / {total/1048576:.1f} MiB")
 
     bundled = Path(__file__).resolve().parents[2] / "scripts" / "runtime-wheels" / filename
     sources = ["pypi.tuna.tsinghua.edu.cn", "files.pythonhosted.org"]
@@ -928,7 +928,7 @@ def _prepare_turbo_venv(venv_dir: Path, hw: dict[str, Any]) -> str:
                 if bundled.stat().st_size != size:
                     raise IOError("包内文件长度不符")
                 shutil.copyfile(bundled, wheel)
-                _update_state("cosmic_turbo", progress=62, message="正在校验内置 FreeToken 安装包…")
+                _update_state("cosmic_turbo", progress=62, message="正在校验内置 Cosmic 极速引擎安装包…")
             else:
                 _download_stream(f"https://{host}/packages/{prefix}/{filename}", wheel,
                                  timeout_s=75, core_size=size, progress_cb=on_chunk)
@@ -973,11 +973,248 @@ def _prepare_turbo_venv(venv_dir: Path, hw: dict[str, Any]) -> str:
             os.chmod(wrapper, 0o755)
         ft_exe = wrapper
 
+    if installed and ft_exe.is_file():
+        if not IS_WINDOWS:
+            ensure_turbo_nvcc(str(ft_exe))
+        has_ft_pkg = bool(
+            list(venv_dir.glob("lib/python*/site-packages/freetoken"))
+            or list(venv_dir.glob("Lib/site-packages/freetoken"))
+        )
+        if has_ft_pkg:
+            ensure_turbo_ninja(str(ft_exe), from_install=True)
+
     if turbo_compiler_missing(str(ft_exe)):
         raise RuntimeError("极速专核需要 CUDA 工具包中的 nvcc，请安装后再试")
     if not installed or not ft_exe.is_file():
         raise RuntimeError(f"极速专核或依赖安装失败 ({last_err})，请检查安装日志。原安装已保留。")
     return str(ft_exe)
+
+
+def has_bundled_turbo_nvcc(ft_bin: str | None) -> bool:
+    """Return True when a Linux FreeToken venv already contains a bundled nvidia/cu1*/bin/nvcc."""
+    if IS_WINDOWS or IS_MACOS or not ft_bin:
+        return False
+    try:
+        venv_root = Path(ft_bin).resolve().parent.parent
+        for cand in sorted(venv_root.glob("lib/python*/site-packages/nvidia/cu1*"), reverse=True):
+            if (cand / "bin" / "nvcc").is_file():
+                return True
+    except OSError:
+        return False
+    return False
+
+
+def ensure_turbo_nvcc(ft_bin: str, *, from_install: bool = True) -> bool:
+    """Ensure a Linux FreeToken cu13 venv includes matching CUDA 13.0 nvcc so stale OS nvcc (e.g. 11.5) never breaks JIT."""
+    if IS_WINDOWS or IS_MACOS or not ft_bin:
+        return False
+    try:
+        ft_path = Path(ft_bin).resolve()
+        venv_root = ft_path.parent.parent
+        # Already has a bundled CUDA 13/12 nvcc inside the venv
+        for cand in sorted(venv_root.glob("lib/python*/site-packages/nvidia/cu1*"), reverse=True):
+            nvcc = cand / "bin" / "nvcc"
+            if nvcc.is_file():
+                try:
+                    os.chmod(nvcc, 0o755)
+                except OSError:
+                    pass
+                return True
+        # Only auto-install nvidia-cuda-nvcc==13.0.88 into a cu13 torch venv
+        cu13_dirs = list(venv_root.glob("lib/python*/site-packages/nvidia/cu13"))
+        if not cu13_dirs:
+            return False
+        py_bin = venv_root / "bin" / "python3"
+        if not py_bin.is_file():
+            py_bin = venv_root / "bin" / "python"
+        if not py_bin.is_file():
+            return False
+        if from_install:
+            _update_state("cosmic_turbo", progress=94, message="正在补齐 CUDA 13.0 编译器组件 (nvcc)...")
+        uv_bin = shutil.which("uv") or str(Path.home() / ".local" / "bin" / "uv")
+        has_uv = bool(uv_bin and os.path.isfile(uv_bin))
+        pip_env = _turbo_environment()
+        spec = "nvidia-cuda-nvcc==13.0.88"
+        for index_url in (TSINGHUA_PYPI, "https://pypi.org/simple"):
+            if has_uv:
+                cmd = [uv_bin, "pip", "install", "--python", str(py_bin), "--index-url", index_url, "--no-deps", "--only-binary", ":all:", spec]
+            else:
+                cmd = [str(py_bin), "-m", "pip", "install", "--no-cache-dir", "-i", index_url, "--no-deps", "--only-binary", ":all:", spec]
+            try:
+                res = subprocess.run(cmd, env=pip_env, capture_output=True, text=True, timeout=120)
+                if res.returncode == 0:
+                    break
+            except (OSError, subprocess.SubprocessError):
+                continue
+        for cand in sorted(venv_root.glob("lib/python*/site-packages/nvidia/cu1*"), reverse=True):
+            bin_dir = cand / "bin"
+            if (bin_dir / "nvcc").is_file():
+                for tool in bin_dir.iterdir():
+                    if tool.is_file():
+                        try:
+                            os.chmod(tool, 0o755)
+                        except OSError:
+                            pass
+                return True
+    except Exception:
+        return False
+    return False
+
+
+def ensure_turbo_ninja(ft_bin: str | None, *, from_install: bool = True) -> bool:
+    """Ensure `ninja` exists inside the FreeToken venv bin/dir (or PATH) for CUDA JIT builds."""
+    if not ft_bin:
+        return False
+    try:
+        ft_path = Path(ft_bin).resolve()
+        bin_dir = ft_path.parent
+        venv_root = bin_dir.parent
+        ninja_name = "ninja.exe" if IS_WINDOWS else "ninja"
+        local_ninja = bin_dir / ninja_name
+        if local_ninja.is_file():
+            if not IS_WINDOWS:
+                try:
+                    os.chmod(local_ninja, 0o755)
+                except OSError:
+                    pass
+            return True
+        if shutil.which("ninja"):
+            return True
+        py_bin = (
+            venv_root / ("Scripts" if IS_WINDOWS else "bin") / ("python.exe" if IS_WINDOWS else "python3")
+        )
+        if not py_bin.is_file():
+            py_bin = venv_root / ("Scripts" if IS_WINDOWS else "bin") / ("python.exe" if IS_WINDOWS else "python")
+        if not py_bin.is_file():
+            return False
+        if from_install:
+            _update_state("cosmic_turbo", progress=95, message="正在补齐 CUDA 编译调度组件 (ninja)...")
+        uv_bin = shutil.which("uv") or str(Path.home() / ".local" / "bin" / "uv")
+        has_uv = bool(uv_bin and os.path.isfile(uv_bin))
+        pip_env = _turbo_environment()
+        for index_url in (TSINGHUA_PYPI, "https://pypi.org/simple"):
+            if has_uv:
+                cmd = [uv_bin, "pip", "install", "--python", str(py_bin), "--index-url", index_url, "--no-input", "ninja"]
+            else:
+                cmd = [str(py_bin), "-m", "pip", "install", "--no-input", "--no-cache-dir", "-i", index_url, "ninja"]
+            try:
+                res = subprocess.run(cmd, env=pip_env, capture_output=True, text=True, timeout=60)
+                if res.returncode == 0:
+                    break
+            except (OSError, subprocess.SubprocessError):
+                continue
+        if local_ninja.is_file():
+            if not IS_WINDOWS:
+                try:
+                    os.chmod(local_ninja, 0o755)
+                except OSError:
+                    pass
+            return True
+        return bool(shutil.which("ninja"))
+    except Exception:
+        return False
+
+
+def turbo_runtime_lib_dirs(ft_bin: str | None) -> list[str]:
+    """Return venv nvidia/*/lib directories (cu1* prioritized) for LD_LIBRARY_PATH."""
+    if IS_WINDOWS or os.name == "nt" or not ft_bin:
+        return []
+    try:
+        venv_root = Path(ft_bin).resolve().parent.parent
+        cu_dirs: list[str] = []
+        other_dirs: list[str] = []
+        for lib_dir in sorted(venv_root.glob("lib/python*/site-packages/nvidia/*/lib")):
+            if not lib_dir.is_dir():
+                continue
+            s = str(lib_dir)
+            if lib_dir.parent.name.startswith("cu1"):
+                cu_dirs.append(s)
+            else:
+                other_dirs.append(s)
+        return sorted(cu_dirs, reverse=True) + other_dirs
+    except OSError:
+        return []
+
+
+def turbo_runtime_include_dirs(ft_bin: str | None) -> list[str]:
+    """Return venv nvidia/*/include directories (cu1*/cuda_runtime/cuda_nvcc first) to shadow stale host CUDA headers."""
+    if IS_WINDOWS or os.name == "nt" or not ft_bin:
+        return []
+    try:
+        venv_root = Path(ft_bin).resolve().parent.parent
+        cu_dirs: list[str] = []
+        core_dirs: list[str] = []
+        other_dirs: list[str] = []
+        for inc_dir in sorted(venv_root.glob("lib/python*/site-packages/nvidia/*/include")):
+            if not inc_dir.is_dir():
+                continue
+            s = str(inc_dir)
+            parent = inc_dir.parent.name.lower()
+            if parent.startswith("cu1"):
+                cu_dirs.append(s)
+            elif parent in ("cuda_runtime", "cuda_nvcc", "cuda_cccl", "cublas", "nccl"):
+                core_dirs.append(s)
+            else:
+                other_dirs.append(s)
+        seen: set[str] = set()
+        out: list[str] = []
+        for d in sorted(cu_dirs, reverse=True) + core_dirs + other_dirs:
+            if d not in seen:
+                seen.add(d)
+                out.append(d)
+        return out
+    except OSError:
+        return []
+
+
+def verify_turbo_python_headers(ft_bin: str | None = None) -> tuple[bool, list[str]]:
+    """Verify Python.h and pyconfig.h availability for JIT CUDA/Triton compilation."""
+    if IS_WINDOWS or os.name == "nt":
+        return True, []
+    import sysconfig
+    py_inc_ver = f"python{sys.version_info.major}.{sys.version_info.minor}"
+    candidates: list[Path] = []
+    inc_cfg = sysconfig.get_path("include")
+    if inc_cfg:
+        candidates.append(Path(inc_cfg))
+    bases = [Path(sys.base_prefix), Path(sys.executable).resolve().parent.parent]
+    if ft_bin:
+        try:
+            bases.append(Path(ft_bin).resolve().parent.parent)
+        except OSError:
+            pass
+    for base in bases:
+        candidates.append(base / "include" / py_inc_ver)
+    candidates.append(Path("/usr/include") / py_inc_ver)
+    arch = platform.machine().lower()
+    if arch in ("x86_64", "amd64"):
+        candidates.append(Path(f"/usr/include/x86_64-linux-gnu/{py_inc_ver}"))
+    elif arch in ("aarch64", "arm64"):
+        candidates.append(Path(f"/usr/include/aarch64-linux-gnu/{py_inc_ver}"))
+
+    inc_dirs: list[str] = []
+    has_python_h = False
+    has_pyconfig_h = False
+    for d in candidates:
+        try:
+            if not d.is_dir():
+                continue
+            s = str(d)
+            if (d / "Python.h").is_file():
+                has_python_h = True
+                if s not in inc_dirs:
+                    inc_dirs.append(s)
+            if (d / "pyconfig.h").is_file():
+                has_pyconfig_h = True
+                if s not in inc_dirs:
+                    inc_dirs.append(s)
+            elif any(d.glob("*/pyconfig.h")):
+                has_pyconfig_h = True
+                if s not in inc_dirs:
+                    inc_dirs.append(s)
+        except OSError:
+            continue
+    return (has_python_h and has_pyconfig_h), inc_dirs
 
 
 _STRATA_RELEASE = "0.1.84"
@@ -987,13 +1224,19 @@ _STRATA_ARCHIVES = {'linux': {'control': ('strata-control-0.1.84-linux-x86_64.ta
                        '31dba1e9187041191e783fcfb5c0c9c1e65d96351fcad913d6f6f0851fc609c7'),
            'engine': ('strata-engine-0.1.84-linux-x86_64-cuda-cuda12.tar.gz',
                       865142529,
-                      '222fa2d30899b44011e771a5b18c25b0f146fb2fe61e1be1a4e1830a04ff8620')},
+                      '222fa2d30899b44011e771a5b18c25b0f146fb2fe61e1be1a4e1830a04ff8620'),
+           'q4_lite': ('strata-q4-lite-0.1.84-linux-x86_64-cuda-cuda12.tar.gz',
+                       875716206,
+                       '2721617be69dc37159d8b0f6603126d2e87aea475c5521e9f6cdb6787a589e16')},
  'windows': {'control': ('strata-control-0.1.84-windows-x86_64.zip',
                          63855273,
                          'f3e80c9286b5d9af1a75a136d7ce0e29d2d913447e06875acd6c6c782b18e826'),
              'engine': ('strata-engine-0.1.84-windows-x86_64-cuda-cuda12.tar.gz',
                         796672299,
-                        '3ba08df873a650918499527719ae262a6207fe8896b120d956f7eb32b4582d09')}}
+                        '3ba08df873a650918499527719ae262a6207fe8896b120d956f7eb32b4582d09'),
+             'q4_lite': ('strata-q4-lite-0.1.84-windows-x86_64-cuda-cuda12.tar.gz',
+                         807132095,
+                         '631f1f608f57cdbea499b60b0834585b893b69b6308ff5ac1a97f42b17783d4f')}}
 
 def _addon_sources(name: str, origin: str) -> tuple[str, ...]:
     """Only used after resolving an embedded, size and SHA-256 pinned asset."""
@@ -1099,6 +1342,63 @@ def dedicated_ready(path: str | None) -> bool:
     return True
 
 
+_KT_CANONICAL_ARCHS: frozenset[str] = frozenset({
+    "qwen2moe", "qwen3moe", "qwen35moe", "deepseek2", "deepseek3", "glm4_moe",
+})
+_KT_SCHEMA_CACHE: dict[str, tuple[int | str, set[str]]] = {}
+
+
+def _kt_schema_from_text(blob: str) -> set[str]:
+    low = (blob or "").lower()
+    found: set[str] = set()
+    mapping = (
+        ("qwen2moe", ("qwen2moe", "qwen2_moe", "qwen2-moe")),
+        ("qwen3moe", ("qwen3moe", "qwen3_moe", "qwen3-moe")),
+        ("qwen35moe", ("qwen35moe", "qwen35_moe", "qwen3_5_moe", "qwen3.5")),
+        ("deepseek2", ("deepseek2", "deepseek_v2", "deepseek-v2")),
+        ("deepseek3", ("deepseek3", "deepseek_v3", "deepseek-v3")),
+        ("glm4_moe", ("glm4_moe", "glm4moe", "glm-4-moe", "glm4-moe")),
+    )
+    for canon, pats in mapping:
+        if any(p in low for p in pats):
+            found.add(canon)
+    return found
+
+
+def probe_kt_schema(path: str | None) -> set[str]:
+    """Inspect installed cosmic_universe (KT) schema for supported MoE architectures."""
+    if not path or not os.path.isfile(path):
+        return set()
+    try:
+        rev: int | str = Path(path).stat().st_mtime_ns
+    except OSError:
+        rev = 0
+    cached = _KT_SCHEMA_CACHE.get(path)
+    if cached and cached[0] == rev:
+        return set(cached[1])
+    found: set[str] = set()
+    try:
+        kt_path = Path(path).resolve()
+        venv_root = kt_path.parent.parent
+        for site in venv_root.glob("lib/python*/site-packages/ktransformers"):
+            if not site.is_dir():
+                continue
+            for py_file in list(site.glob("models/*.py"))[:40] + list(site.glob("optimize/optimize_rules/*.yaml"))[:40]:
+                try:
+                    found |= _kt_schema_from_text(py_file.name + " " + py_file.read_text(encoding="utf-8", errors="ignore")[:8192])
+                except OSError:
+                    continue
+    except OSError:
+        pass
+    if not found:
+        help_text = _dedicated_help((path,), rev)
+        found |= _kt_schema_from_text(help_text)
+    if not found and kt_server_ready(path):
+        found = set(_KT_CANONICAL_ARCHS)
+    _KT_SCHEMA_CACHE[path] = (rev, set(found))
+    return found
+
+
 def kt_server_ready(path: str | None) -> bool:
     """The existing adapter speaks the legacy HTTP server protocol, not kt run."""
     if not path or not dedicated_ready(path):
@@ -1118,21 +1418,29 @@ def _install_cosmic_compress_dedicated(dest_dir: Path, hw: dict[str, Any], engin
     with _COMPRESS_LOCK, tempfile.TemporaryDirectory(prefix=".compress-", dir=dest_dir.parent) as tmp:
         current = str(dest_dir / "control/strata.py")
         if dedicated_ready(current) and not dedicated_update_info(engine_id, current)["update_available"]:
+            _clear_stale_strata_lock(dest_dir)
+            if not _has_strata_shape_engine(dest_dir, "q4_lite"):
+                _ensure_strata_shape_engine_unlocked(dest_dir, "q4_lite", engine_id=engine_id)
             return current
         root = Path(tmp) / "next"
         ctrl = root / "control"
         engine = root / "components" / "engine" / _STRATA_RELEASE
-        for part, folder, start, width in [("control", ctrl, 8, 13), ("engine", engine, 21, 65)]:
+        q4_lite = root / "components" / "shapes" / "q4_lite" / "engine" / f"{_STRATA_RELEASE}-{key}-x86_64-cuda-cuda12"
+        parts = [
+            ("control", ctrl, 8, 10, "控制器"),
+            ("engine", engine, 18, 36, "通用 CUDA 12 引擎"),
+            ("q4_lite", q4_lite, 54, 36, "Qwen4-35B 专用加速引擎"),
+        ]
+        for part, folder, start, width, label in parts:
             name, size, sha = _STRATA_ARCHIVES[key][part]
             archive = Path(tmp) / name
-            label = "控制器" if part == "control" else "CUDA 12 引擎"
             sources = _addon_sources(name, _STRATA_ORIGIN)
             for url in sources:
                 host = urllib.parse.urlsplit(url).hostname
                 try:
-                    def progress(n: int, total: int) -> None:
-                        _update_state(engine_id, progress=start + int(width * n / size),
-                                      message=f"{label} · {n/1048576:.1f} / {size/1048576:.1f} MiB")
+                    def progress(n: int, total: int, _start: int = start, _width: int = width, _label: str = label, _size: int = size) -> None:
+                        _update_state(engine_id, progress=_start + int(_width * n / _size),
+                                      message=f"{_label} · {n/1048576:.1f} / {_size/1048576:.1f} MiB")
                     _update_state(engine_id, progress=start, message=f"正在下载{label}…")
                     _download_stream(url, archive, timeout_s=75, progress_cb=progress, core_size=size,
                                      pinned_github_release=url == sources[-1])
@@ -1186,6 +1494,381 @@ def _install_cosmic_compress_dedicated(dest_dir: Path, hw: dict[str, Any], engin
         if previous.exists():
             _update_state(engine_id, append_log=f"旧版已备份到 {previous.name}")
     return str(dest_dir / "control/strata.py")
+
+
+def _clear_stale_strata_lock(compress_root: Path) -> None:
+    """Safely remove orphaned Strata update lock files only when no live process holds an flock."""
+    if IS_WINDOWS:
+        return
+    try:
+        import fcntl
+    except ImportError:
+        return
+    comp_dir = compress_root / "components"
+    if not comp_dir.is_dir():
+        return
+    for name in ("update.lock", ".update.lock"):
+        lock_file = comp_dir / name
+        if not lock_file.is_file() or lock_file.is_symlink():
+            continue
+        try:
+            with lock_file.open("r+b") as fh:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                try:
+                    lock_file.unlink(missing_ok=True)
+                finally:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            # Actively held by a live Strata process or unreadable; never disturb it.
+            continue
+
+
+def _has_strata_shape_engine(compress_root: Path, shape: str = "q4_lite") -> bool:
+    shape_engine_dir = compress_root / "components" / "shapes" / shape / "engine"
+    exe_name = "strata.exe" if IS_WINDOWS else "strata"
+    if not shape_engine_dir.is_dir():
+        return False
+    for m in shape_engine_dir.glob("*/engine-component.json"):
+        if m.is_file() and (m.parent / exe_name).is_file():
+            return True
+    return False
+
+
+def _offline_archive_path(filename: str) -> Path | None:
+    raw = (os.environ.get("COSMIC_RUNTIME_ARCHIVE_DIR") or "").strip()
+    if not raw:
+        return None
+    cand = Path(raw) / filename
+    if cand.is_file() and not cand.is_symlink():
+        return cand
+    return None
+
+
+def _ensure_strata_shape_engine_unlocked(compress_root: Path, shape: str = "q4_lite", *, engine_id: str | None = None) -> bool:
+    key = "windows" if IS_WINDOWS else "linux"
+    archive_spec = _STRATA_ARCHIVES.get(key, {}).get(shape)
+    if not archive_spec:
+        return False
+    exe_name = "strata.exe" if IS_WINDOWS else "strata"
+    if _has_strata_shape_engine(compress_root, shape):
+        return True
+    shape_engine_dir = compress_root / "components" / "shapes" / shape / "engine"
+    name, size, sha = archive_spec
+    target_dir = shape_engine_dir / f"{_STRATA_RELEASE}-{key}-x86_64-cuda-cuda12"
+    required_free = max(int(size * 2.2), 64 * 1024**2) if size >= 10 * 1024**2 else max(int(size * 3), 1024**2)
+    try:
+        free_bytes = shutil.disk_usage(compress_root).free
+    except OSError:
+        free_bytes = 0
+    if free_bytes < required_free:
+        return False
+    shape_engine_dir.mkdir(parents=True, exist_ok=True)
+    sources = _addon_sources(name, _STRATA_ORIGIN)
+    offline_src = _offline_archive_path(name)
+    with tempfile.TemporaryDirectory(prefix=f".{shape}-", dir=shape_engine_dir) as tmp:
+        archive = Path(tmp) / name
+        staged = Path(tmp) / "extracted"
+
+        def _extract_verified() -> bool:
+            with archive.open("rb") as fh:
+                _verify_core_archive(fh, size, sha)
+                if engine_id:
+                    _update_state(engine_id, progress=94, message="正在解压均衡模式专用加速引擎…")
+                staged.mkdir(parents=True, exist_ok=True)
+                with tarfile.open(fileobj=fh, mode="r:gz") as z:
+                    z.extractall(staged, filter="data")
+            if not (staged / "engine-component.json").is_file() or not (staged / exe_name).is_file():
+                shutil.rmtree(staged, ignore_errors=True)
+                return False
+            if target_dir.exists():
+                shutil.rmtree(target_dir, ignore_errors=True)
+            staged.rename(target_dir)
+            return True
+
+        if offline_src is not None:
+            try:
+                if engine_id:
+                    _update_state(engine_id, progress=75, message="正在使用离线镜像包补齐均衡模式加速组件…")
+                shutil.copyfile(offline_src, archive)
+                if _extract_verified():
+                    return True
+            except (OSError, RuntimeError, tarfile.TarError):
+                shutil.rmtree(staged, ignore_errors=True)
+                archive.unlink(missing_ok=True)
+
+        for url in sources:
+            try:
+                def _prog(n: int, total: int, _size: int = size) -> None:
+                    if engine_id:
+                        _update_state(
+                            engine_id,
+                            progress=55 + int(38 * n / max(_size, 1)),
+                            message=f"正在补齐均衡模式加速组件 · {n / 1048576:.1f} / {_size / 1048576:.1f} MiB",
+                        )
+
+                if engine_id:
+                    _update_state(engine_id, progress=55, message="正在补齐均衡模式专用加速引擎…")
+                _download_stream(
+                    url, archive, timeout_s=5, progress_cb=_prog if engine_id else None,
+                    core_size=size, pinned_github_release=url == sources[-1],
+                )
+                if _extract_verified():
+                    return True
+            except (OSError, RuntimeError, tarfile.TarError):
+                shutil.rmtree(staged, ignore_errors=True)
+                archive.unlink(missing_ok=True)
+                continue
+    return False
+
+
+def detect_strata_fast_abort(output_lines: list[str], returncode: int | None = None) -> str | None:
+    """Detect Strata EngineMissing / AnotherUpdateRunning / status=error for <3s fast abort."""
+    blob = "\n".join(output_lines[-40:]).lower()
+    if not blob and returncode is None:
+        return None
+    if "another update is already running" in blob or "anotherupdaterunning" in blob:
+        return "检测到后台组件更新锁冲突，已自动终止等待并清理锁文件，请重试加载。"
+    if (
+        "enginemissing" in blob
+        or "engine_component_missing" in blob
+        or "couldn't find an engine" in blob
+        or "can't start it yet" in blob
+        or returncode == 5
+    ):
+        return "均衡模式所需推理组件缺失或未就绪，请前往「引擎与硬件」重新部署均衡模式后重试。"
+    for line in reversed(output_lines[-15:]):
+        s = line.strip()
+        if s.startswith("{"):
+            try:
+                obj = json.loads(s)
+                if isinstance(obj, dict) and (str(obj.get("status") or "").lower() == "error" or obj.get("error")):
+                    return "均衡模式启动自检返回异常，已快速终止等待，请检查引擎安装状态与显卡兼容性。"
+            except ValueError:
+                pass
+        elif "status=error" in s.lower() or "status: error" in s.lower():
+            return "均衡模式启动自检返回错误状态，已快速终止等待，请检查引擎安装状态。"
+    return None
+
+
+def preflight_strata_runtime(
+    st_bin: str | None,
+    model: dict[str, Any] | None = None,
+    *,
+    timeout_s: float = 8.0,
+) -> tuple[bool, str]:
+    """Run resolve(backend='cuda', full=True) preflight within <=10s with lock recovery and STRATA_UPDATE_CHECK=0."""
+    if not st_bin or IS_MACOS or not os.path.isfile(st_bin):
+        return True, ""
+    st_path = Path(st_bin)
+    if st_path.name.lower() != "strata.py":
+        return True, ""
+    compress_root = st_path.parent.parent
+    _clear_stale_strata_lock(compress_root)
+    if model and str(model.get("architecture") or "").strip().lower() == "qwen4exp":
+        if not ensure_strata_shape_engine(st_bin, "q4_lite"):
+            return False, "缺少均衡模式 Qwen4-35B 专用加速组件且自动补齐失败，请检查网络连接或磁盘空间。"
+    ctrl_dir = compress_root / "control"
+    if not (ctrl_dir / "strata_control" / "engine_component.py").is_file():
+        return True, ""
+    py_exe = ctrl_dir / "python" / ("python.exe" if IS_WINDOWS else "bin/python3")
+    if not py_exe.is_file():
+        py_exe = Path(sys.executable)
+    env = {k: v for k, v in os.environ.items() if k not in ("PYTHONPATH", "PYTHONHOME")}
+    env.update(
+        STRATA_COMPONENTS_DIR=str(compress_root / "components"),
+        STRATA_UPDATE_CHECK="0",
+        PYTHONNOUSERSITE="1",
+    )
+    bounded_timeout = max(0.5, min(float(timeout_s), 10.0))
+    try:
+        res = subprocess.run(
+            [
+                str(py_exe),
+                "-B",
+                "-c",
+                (
+                    "from strata_control.engine_component import resolve; "
+                    "c = resolve(backend='cuda', full=True); "
+                    "exe = getattr(c, 'exe', c); "
+                    "val = exe() if callable(exe) else exe; "
+                    "assert val; "
+                    "print(val)"
+                ),
+            ],
+            cwd=str(ctrl_dir),
+            env=env,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=bounded_timeout,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except subprocess.TimeoutExpired:
+        return False, f"均衡模式运行组件自检超时（>{bounded_timeout:g}s），请前往「引擎与硬件」检查并修复均衡模式。"
+    except OSError as exc:
+        return False, f"均衡模式运行组件自检无法启动：{exc}"
+    if res.returncode != 0:
+        combined = ((res.stdout or "") + "\n" + (res.stderr or "")).splitlines()
+        abort_msg = detect_strata_fast_abort(combined, res.returncode)
+        return False, (abort_msg or "均衡模式运行组件自检未通过，请前往「引擎与硬件」重新部署均衡模式。")
+    if not (res.stdout or "").strip():
+        return False, "均衡模式运行组件自检未返回有效路径，请前往「引擎与硬件」重新部署均衡模式。"
+    return True, ""
+
+
+def _cpu_supports_avx2_or_avx512() -> bool:
+    if IS_WINDOWS or IS_MACOS:
+        return False
+    try:
+        cpuinfo = Path("/proc/cpuinfo")
+        if cpuinfo.is_file():
+            flags = cpuinfo.read_text(encoding="utf-8", errors="ignore").lower()
+            if any(tok in flags for tok in (" avx2", "\tavx2", " avx512f", "\tavx512f", "avx2", "avx512")):
+                return True
+            return False
+    except OSError:
+        pass
+    try:
+        res = subprocess.run(["lscpu"], capture_output=True, text=True, errors="replace", timeout=3)
+        low = (res.stdout or "").lower()
+        return ("avx2" in low) or ("avx512" in low)
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _install_cosmic_universe_dedicated(dest_dir: Path, hw: dict[str, Any], engine_id: str = "cosmic_universe") -> str:
+    """Install isolated Cosmic 压缩引擎 (ktransformers>=0.2.4,<0.4 + torch>=2.4) into universe venv on Linux x86_64."""
+    if IS_WINDOWS or IS_MACOS or platform.machine().lower() not in ("x86_64", "amd64"):
+        raise RuntimeError("Cosmic 压缩引擎独立内核仅支持 Linux x86-64")
+    if dest_dir.is_symlink():
+        raise RuntimeError("请检查压缩引擎安装目录。")
+    dest_dir.parent.mkdir(parents=True, exist_ok=True)
+    if shutil.disk_usage(dest_dir.parent).free < 4 * 1024**3:
+        raise RuntimeError("安装 Cosmic 压缩引擎至少需要 4 GiB 可用磁盘空间")
+
+    _update_state(engine_id, status="installing", progress=10, message="正在初始化 Cosmic 压缩引擎独立运行环境...", append_log="创建隔离 universe 运行环境")
+    uv_bin = shutil.which("uv") or str(Path.home() / ".local" / "bin" / "uv")
+    has_uv = bool(uv_bin and os.path.isfile(uv_bin))
+    py_bin = dest_dir / "bin" / "python3"
+    pip_env = _turbo_environment()
+
+    if not py_bin.is_file():
+        if has_uv:
+            subprocess.run([uv_bin, "venv", "--python", sys.executable, str(dest_dir)], env=pip_env, capture_output=True, text=True, timeout=90)
+        if not py_bin.is_file():
+            try:
+                venv.create(str(dest_dir), with_pip=True)
+            except Exception:
+                venv.create(str(dest_dir), with_pip=True, symlinks=False)
+    if not py_bin.is_file():
+        alt_py = dest_dir / "bin" / "python"
+        if alt_py.is_file():
+            py_bin = alt_py
+
+    torch_indexes = _pick_torch_index(hw)
+    _update_state(engine_id, progress=28, message="正在准备 Cosmic 压缩引擎 PyTorch 运行库...", append_log="安装 torch>=2.4 基础依赖")
+    torch_installed = False
+    for idx_url in [*torch_indexes, TSINGHUA_PYPI, "https://pypi.org/simple"]:
+        cmd = (
+            [uv_bin, "pip", "install", "--python", str(py_bin), "--index-url", idx_url, "--only-binary", ":all:", "torch>=2.4"]
+            if has_uv
+            else [str(py_bin), "-m", "pip", "install", "--no-cache-dir", "-i", idx_url, "--only-binary", ":all:", "torch>=2.4"]
+        )
+        res = subprocess.run(cmd, env=pip_env, capture_output=True, text=True, errors="replace", timeout=600)
+        if res.returncode == 0:
+            torch_installed = True
+            break
+    if not torch_installed:
+        raise RuntimeError("Cosmic 压缩引擎基础 PyTorch 运行库安装失败，请检查网络连接或 CUDA 驱动。")
+
+    _update_state(engine_id, progress=55, message="正在安装 Cosmic 压缩引擎核心组件 (优先预编译包)...", append_log="拉取预编译包")
+    kt_spec = "ktransformers>=0.2.4,<0.4"
+    kt_installed = False
+    offline_dir = (os.environ.get("COSMIC_RUNTIME_ARCHIVE_DIR") or "").strip()
+    if offline_dir and Path(offline_dir).is_dir():
+        offline_whls = sorted(Path(offline_dir).glob("ktransformers-*.whl"), reverse=True)
+        if offline_whls:
+            cmd = (
+                [uv_bin, "pip", "install", "--python", str(py_bin), "--find-links", offline_dir, str(offline_whls[0])]
+                if has_uv
+                else [str(py_bin), "-m", "pip", "install", "--no-cache-dir", "--find-links", offline_dir, str(offline_whls[0])]
+            )
+            res = subprocess.run(cmd, env=pip_env, capture_output=True, text=True, errors="replace", timeout=600)
+            kt_installed = res.returncode == 0
+
+    if not kt_installed:
+        for idx_url in (TSINGHUA_PYPI, "https://pypi.org/simple"):
+            cmd = (
+                [uv_bin, "pip", "install", "--python", str(py_bin), "--index-url", idx_url, "--only-binary", ":all:", kt_spec]
+                if has_uv
+                else [str(py_bin), "-m", "pip", "install", "--no-cache-dir", "-i", idx_url, "--only-binary", ":all:", kt_spec]
+            )
+            res = subprocess.run(cmd, env=pip_env, capture_output=True, text=True, errors="replace", timeout=600)
+            if res.returncode == 0:
+                kt_installed = True
+                break
+
+    if not kt_installed:
+        missing_tools = [t for t in ("cmake", "ninja") if not shutil.which(t)]
+        has_nvcc = bool(shutil.which("nvcc") or any(
+            (Path(os.environ[k]) / "bin/nvcc").is_file() for k in ("CUDA_HOME", "CUDA_PATH") if os.environ.get(k)
+        ))
+        if not has_nvcc:
+            missing_tools.append("nvcc")
+        if missing_tools:
+            raise RuntimeError(f"预编译包不可用，且本机缺少源码编译依赖：{', '.join(missing_tools)}。")
+        if not _cpu_supports_avx2_or_avx512():
+            raise RuntimeError("当前 CPU 不支持 AVX2 / AVX-512 指令集，无法编译 Cosmic 压缩引擎专核。")
+        _update_state(engine_id, progress=68, message="正在为当前 CPU/GPU 架构编译 Cosmic 压缩引擎专核（最长 10 分钟）...")
+        src_env = dict(pip_env)
+        src_env.setdefault("USE_NUMA", "1")
+        last_src_err = ""
+        for idx_url in (TSINGHUA_PYPI, "https://pypi.org/simple"):
+            cmd = (
+                [uv_bin, "pip", "install", "--python", str(py_bin), "--index-url", idx_url, kt_spec]
+                if has_uv
+                else [str(py_bin), "-m", "pip", "install", "--no-cache-dir", "-i", idx_url, kt_spec]
+            )
+            try:
+                res = subprocess.run(cmd, env=src_env, capture_output=True, text=True, errors="replace", timeout=600)
+            except subprocess.TimeoutExpired as exc:
+                raise RuntimeError("Cosmic 压缩引擎源码编译超时（>600s），请检查构建环境后重试。") from exc
+            if res.returncode == 0:
+                kt_installed = True
+                break
+            last_src_err = _scrub_runtime_log((res.stderr or res.stdout or f"exit {res.returncode}").strip()[-240:])
+        if not kt_installed:
+            raise RuntimeError(f"Cosmic 压缩引擎部署失败：{last_src_err}")
+
+    kt_bin = dest_dir / "bin" / "ktransformers"
+    if not kt_bin.is_file():
+        kt_bin.parent.mkdir(parents=True, exist_ok=True)
+        kt_bin.write_text(f'#!/bin/sh\nexec "{py_bin}" -m ktransformers.server.main "$@"\n', encoding="utf-8")
+        os.chmod(kt_bin, 0o755)
+    else:
+        os.chmod(kt_bin, 0o755)
+
+    _update_state(engine_id, progress=92, message="正在验证 Cosmic 压缩引擎服务入口与模型架构支持…")
+    probe = subprocess.run([str(kt_bin), "--help"], env=pip_env, capture_output=True, text=True, errors="replace", timeout=30)
+    if probe.returncode != 0:
+        raise RuntimeError("Cosmic 压缩引擎入口自检失败，请检查安装日志。")
+    _KT_SCHEMA_CACHE.pop(str(kt_bin), None)
+    return str(kt_bin)
+
+
+def ensure_strata_shape_engine(st_bin: str | None, shape: str = "q4_lite", *, engine_id: str | None = None) -> bool:
+    """Install a pinned Strata shape engine (e.g. q4_lite for Qwen4-35B-A3B) into an existing managed Strata dir if missing."""
+    if not st_bin or IS_MACOS or platform.machine().lower() not in ("amd64", "x86_64"):
+        return False
+    st_path = Path(st_bin)
+    if st_path.name.lower() != "strata.py":
+        return False
+    compress_root = st_path.parent.parent
+    _clear_stale_strata_lock(compress_root)
+    if _has_strata_shape_engine(compress_root, shape):
+        return True
+    with _COMPRESS_LOCK:
+        return _ensure_strata_shape_engine_unlocked(compress_root, shape, engine_id=engine_id)
 
 
 def _hyper_target_for_scope(hw: dict[str, Any]) -> str | None:
@@ -1244,7 +1927,7 @@ def probe_cosmic_hyper_status(cfg: CosmicConfig, hw: dict[str, Any], force: bool
         if not has_nvcc:
             missing_tools.append("nvcc")
         if target_family not in ("v100", "rtx5090", "dgx_spark"):
-            msg = "当前显卡不在单卡极限工具支持列表（仅限 V100 / RTX 5090 / DGX Spark）"
+            msg = "当前显卡不在极致模式专核支持列表（仅限 V100 / RTX 5090 / DGX Spark）"
         elif missing_tools:
             msg = f"未安装；若预编译包不可达需本机编译，缺少：{', '.join(missing_tools)}"
         else:
@@ -1277,7 +1960,7 @@ def probe_cosmic_hyper_status(cfg: CosmicConfig, hw: dict[str, Any], force: bool
         if not verified:
             err_msg = _scrub_runtime_log((r.stderr or r.stdout or f"exit {r.returncode}").strip()[-180:])
     except subprocess.TimeoutExpired:
-        err_msg = "单卡极限工具校验超时（>3s），可能缺少 CUDA 运行库或与当前驱动不兼容"
+        err_msg = "极致模式专核校验超时（>3s），可能缺少 CUDA 运行库或与当前驱动不兼容"
     except OSError as exc:
         err_msg = f"无法执行二进制：{exc}"
 
@@ -1298,7 +1981,7 @@ def probe_cosmic_hyper_status(cfg: CosmicConfig, hw: dict[str, Any], force: bool
 def _install_cosmic_hyper_dedicated(target_dir: Path, hw: dict[str, Any]) -> str:
     """Install Linux native Cosmic Hyper Core (V100 Volta NVFP4 build or RTX 5090 / DGX Spark sm_120 build)."""
     if platform.system().lower() != "linux":
-        raise RuntimeError("单卡极限工具仅支持 Linux 系统（V100 32G / RTX 5090 / DGX Spark）")
+        raise RuntimeError("极致模式专核仅支持 Linux 系统（V100 32G / RTX 5090 / DGX Spark）")
     target_family = _hyper_target_for_scope(hw)
     if target_family not in ("v100", "rtx5090", "dgx_spark") or hw.get("gpu_inventory_complete") is False:
         raise RuntimeError("未确认可用的专核目标显卡，请先检查驱动、显存和显卡分配。")
@@ -1308,7 +1991,7 @@ def _install_cosmic_hyper_dedicated(target_dir: Path, hw: dict[str, Any]) -> str
     _update_state(
         "cosmic_hyper",
         progress=18,
-        message=f"正在为 {'Tesla V100' if is_v100 else 'RTX 5090 / Blackwell'} 拉取单卡极限工具...",
+        message=f"正在为 {'Tesla V100' if is_v100 else 'RTX 5090 / Blackwell'} 拉取极致模式专核...",
         append_log=f"目标架构: {target_family}",
     )
     # 1. Try prebuilt Cosmic CDN archive first (strict 8s timeout so UI never hangs)
@@ -1341,7 +2024,7 @@ def _install_cosmic_hyper_dedicated(target_dir: Path, hw: dict[str, Any]) -> str
     if missing_tools:
         raise RuntimeError(
             f"预编译包暂不可达，且本机缺少源码编译依赖：{', '.join(missing_tools)}。"
-            "请先在上方「CUDA 计算环境」安装 CUDA Toolkit 与 cmake/ninja，或直接使用「极速档 / 均衡档」。"
+            "请先在上方「CUDA 计算环境」安装 CUDA Toolkit 与 cmake/ninja，或直接使用「速度模式 / 适中模式」。"
         )
 
     # 3. Fallback: native source build with CMake + Ninja + CUDA toolkit (bounded timeouts)
@@ -1351,7 +2034,7 @@ def _install_cosmic_hyper_dedicated(target_dir: Path, hw: dict[str, Any]) -> str
         cloned = False
         for prefix in GITHUB_MIRRORS:
             url = f"{prefix}https://github.com/{repo_slug}.git"
-            _update_state("cosmic_hyper", progress=35, message="正在同步单卡极限工具源码以本机原生编译...")
+            _update_state("cosmic_hyper", progress=35, message="正在同步极致模式专核源码以本机原生编译...")
             try:
                 res = subprocess.run(["git", "clone", "--depth", "1", url, str(src_dir)], capture_output=True, text=True, timeout=60)
                 if res.returncode == 0 and (src_dir / "CMakeLists.txt").is_file():
@@ -1361,7 +2044,7 @@ def _install_cosmic_hyper_dedicated(target_dir: Path, hw: dict[str, Any]) -> str
                 shutil.rmtree(src_dir, ignore_errors=True)
                 continue
         if not cloned:
-            raise RuntimeError("拉取单卡极限工具构建源超时或网络不可达，已快速终止，请检查网络后重试。")
+            raise RuntimeError("拉取极致模式专核构建源超时或网络不可达，已快速终止，请检查网络后重试。")
 
     _update_state("cosmic_hyper", progress=55, message="正在针对本机 GPU 架构执行原生 CUDA 编译（约 2–5 分钟）...")
     if is_v100:
@@ -1373,13 +2056,13 @@ def _install_cosmic_hyper_dedicated(target_dir: Path, hw: dict[str, Any]) -> str
         cfg_cmd = ["cmake", "--preset", preset]
     r1 = subprocess.run(cfg_cmd, cwd=str(src_dir), capture_output=True, text=True, timeout=180)
     if r1.returncode != 0:
-        raise RuntimeError(f"单卡极限工具环境配置失败（请确认已安装 CMake 3.28+、Ninja、C++20 与 CUDA Toolkit）：{_scrub_runtime_log((r1.stderr or r1.stdout)[-260:])}")
+        raise RuntimeError(f"极致模式专核环境配置失败（请确认已安装 CMake 3.28+、Ninja、C++20 与 CUDA Toolkit）：{_scrub_runtime_log((r1.stderr or r1.stdout)[-260:])}")
     r2 = subprocess.run(["cmake", "--build", str(build_dir), "-j"], cwd=str(src_dir), capture_output=True, text=True, timeout=900)
     if r2.returncode != 0:
-        raise RuntimeError(f"单卡极限工具编译失败：{_scrub_runtime_log((r2.stderr or r2.stdout)[-260:])}")
+        raise RuntimeError(f"极致模式专核编译失败：{_scrub_runtime_log((r2.stderr or r2.stdout)[-260:])}")
     built = build_dir / "apps" / "ninfer-serve"
     if not built.is_file():
-        raise RuntimeError("单卡极限工具编译产物未找到，请查看构建环境。")
+        raise RuntimeError("极致模式专核编译产物未找到，请查看构建环境。")
     apps_out = target_dir / "apps"
     apps_out.mkdir(parents=True, exist_ok=True)
     dst = apps_out / "ninfer-serve"
@@ -1454,14 +2137,23 @@ def _start_install(engine_id: str, cfg: CosmicConfig) -> dict[str, Any]:
         return {"ok": True, "state": get_install_states().get(norm_id)}
 
     if norm_id == "vllm" and bins.get("vllm_python") and os.path.isfile(bins["vllm_python"]):
-        _update_state(norm_id, status="completed", progress=100, message="原装 vLLM 运行环境已就绪")
+        _update_state(norm_id, status="completed", progress=100, message="并发模式（Cosmic 并发推理核）运行环境已就绪")
         return {"ok": True, "state": get_install_states().get(norm_id)}
 
     if norm_id == "standard" and gguf_core_ready(bins.get("llamacpp")):
-        _update_state(norm_id, status="completed", progress=100, message="原装 llama.cpp 已就绪，可直接加载模型")
+        _update_state(norm_id, status="completed", progress=100, message="兼容模式（Cosmic 原生推理核）已就绪，可直接加载模型")
         return {"ok": True, "state": get_install_states().get(norm_id)}
 
-    if norm_id in ("cosmic_turbo", "cosmic_compress", "cosmic_universe"):
+    if norm_id == "cosmic_universe" and not IS_WINDOWS and not IS_MACOS:
+        kt_bin = bins.get("kt")
+        kt_override = cfg.kt_bin or os.environ.get("COSMIC_UNIVERSE_BIN")
+        if kt_bin and kt_server_ready(kt_bin):
+            _update_state(norm_id, status="completed", progress=100, message="压缩模式（Cosmic 压缩引擎）已就绪")
+            return {"ok": True, "state": get_install_states().get(norm_id)}
+        if kt_override:
+            return {"ok": False, "message": "指定的压缩引擎组件不可用，请检查自定义路径。"}
+
+    if norm_id in ("cosmic_turbo", "cosmic_compress") or (norm_id == "cosmic_universe" and IS_WINDOWS):
         turbo = norm_id == "cosmic_turbo"
         binary = bins.get("freetoken" if turbo else "strata")
         info = dedicated_update_info(norm_id, binary)
@@ -1470,7 +2162,7 @@ def _start_install(engine_id: str, cfg: CosmicConfig) -> dict[str, Any]:
         override = (cfg.freetoken_bin or os.environ.get("COSMIC_TURBO_BIN") if turbo
                     else cfg.strata_bin or os.environ.get("COSMIC_COMPRESS_BIN"))
         if turbo and binary and turbo_compiler_missing(binary):
-            return {"ok": False, "message": "当前极速专核需要 CUDA 工具包中的 nvcc，请检查环境。"}
+            return {"ok": False, "message": "当前速度模式专核需要 CUDA 工具包中的 nvcc，请检查环境。"}
         if override and info["update_available"]:
             return {"ok": False, "message": "已指定运行路径，请先切回自动选用再更新。"}
         if binary and not info["update_available"] and dedicated_ready(binary):
@@ -1482,10 +2174,10 @@ def _start_install(engine_id: str, cfg: CosmicConfig) -> dict[str, Any]:
         if override:
             return {"ok": False, "message": "指定的推理组件不可用，请检查自定义路径。"}
         if turbo and IS_WINDOWS:
-            return {"ok": False, "message": "当前版本没有可直接安装的 Windows 极速专核，请选用已安装的原生引擎或适中模式。"}
+            return {"ok": False, "message": "当前版本没有可直接安装的 Windows 速度模式专核，请选用已安装的原生引擎或适中模式。"}
 
     if norm_id == "cosmic_hyper" and bins.get("cosmic_hyper") and os.path.isfile(bins["cosmic_hyper"]):
-        _update_state(norm_id, status="completed", progress=100, message="单卡极限工具已就绪")
+        _update_state(norm_id, status="completed", progress=100, message="极致模式（Cosmic 专核引擎）已就绪")
         return {"ok": True, "state": get_install_states().get(norm_id)}
 
     with _INSTALL_LOCK:
@@ -1501,24 +2193,28 @@ def _start_install(engine_id: str, cfg: CosmicConfig) -> dict[str, Any]:
             hw = get_hardware_snapshot(force=True)
             if norm_id == "standard":
                 _ensure_base_core_locked(root, "standard", cfg)
-                _update_state("standard", status="completed", progress=100, message="原装 llama.cpp 部署完成！", append_log="部署成功并校验通过")
+                _update_state("standard", status="completed", progress=100, message="兼容模式（Cosmic 原生推理核）部署完成！", append_log="部署成功并校验通过")
             elif norm_id == "cosmic_turbo":
                 _install_cosmic_turbo_dedicated(root / "turbo", hw)
-                _update_state("cosmic_turbo", status="completed", progress=100, message=f"极速专核 {_FT_RELEASE} 已通过启动检查", append_log="极速档专核校验通过")
+                _update_state("cosmic_turbo", status="completed", progress=100, message=f"速度模式（Cosmic 极速引擎 {_FT_RELEASE}）已通过启动检查", append_log="速度模式专核校验通过")
             elif norm_id == "cosmic_compress":
                 _install_cosmic_compress_dedicated(root / "compress", hw)
-                _update_state("cosmic_compress", status="completed", progress=100, message=f"压缩专核 {_STRATA_RELEASE} 已通过启动检查", append_log="均衡档专核校验通过")
+                _update_state("cosmic_compress", status="completed", progress=100, message=f"适中模式（Cosmic 均衡引擎 {_STRATA_RELEASE}）已通过启动检查", append_log="适中模式专核校验通过")
             elif norm_id == "vllm":
                 _install_python_engine("vllm", root / "vllm", ["vllm"], hw)
-                _update_state("vllm", status="completed", progress=100, message="原装 vLLM 部署完成！", append_log="部署成功")
+                _update_state("vllm", status="completed", progress=100, message="并发模式（Cosmic 并发推理核）部署完成！", append_log="部署成功")
             elif norm_id == "cosmic_universe":
-                _install_cosmic_compress_dedicated(root / "compress", hw, norm_id)
-                _update_state("cosmic_universe", status="completed", progress=100, message=f"Strata {_STRATA_RELEASE} 已通过启动检查", append_log="部署成功")
+                if IS_WINDOWS:
+                    _install_cosmic_compress_dedicated(root / "compress", hw, norm_id)
+                    _update_state("cosmic_universe", status="completed", progress=100, message="压缩模式（Cosmic 压缩引擎）已通过启动检查", append_log="部署成功")
+                else:
+                    _install_cosmic_universe_dedicated(root / "universe", hw, norm_id)
+                    _update_state("cosmic_universe", status="completed", progress=100, message="压缩模式（Cosmic 压缩引擎）已通过启动检查", append_log="压缩模式专核校验通过")
             elif norm_id == "cosmic_hyper":
                 if platform.system().lower() != "linux":
-                    raise RuntimeError("单卡极限工具仅支持 Linux 系统（V100 32G / RTX 5090 / DGX Spark）")
+                    raise RuntimeError("极致模式专核仅支持 Linux 系统（V100 32G / RTX 5090 / DGX Spark）")
                 _install_cosmic_hyper_dedicated(root / "hyper", hw)
-                _update_state("cosmic_hyper", status="completed", progress=100, message="单卡极限工具部署完成！", append_log="单卡极限工具校验通过")
+                _update_state("cosmic_hyper", status="completed", progress=100, message="极致模式（Cosmic 专核引擎）部署完成！", append_log="极致模式专核校验通过")
         except Exception as e:
             msg = _scrub_runtime_log(str(e))
             _update_state(norm_id, status="failed", progress=0, message=msg, append_log=f"部署中断: {msg}")

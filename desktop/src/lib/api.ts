@@ -1,4 +1,13 @@
-import type { DiagnosticSnapshot, DiagnosticJob, GpuTest, Scope, Volume } from "./hardwareDiagnostics";
+import type {
+  DiagnosticConflictData,
+  DiagnosticReportResult,
+  DiagnosticSnapshot,
+  DiagnosticTelemetrySnapshot,
+  DiagnosticJob,
+  GpuTest,
+  Scope,
+  Volume,
+} from "./hardwareDiagnostics";
 import type {
   AddonItem,
   AddonTask,
@@ -6,12 +15,14 @@ import type {
   AppUpdateCheckResult,
   AppUpdateStatus,
   BenchmarkResult,
+  BenchmarkSuiteResult,
   ChatFileExtractResult,
   ClearVramResult,
   OwnerChannelStatus,
   CosmicAccountStatus,
   CosmicHyperProbe,
   CosmicProfilePayload,
+  DownloadGroupSummary,
   DownloadTask,
   DriverCheckResult,
   EngineCustomConfig,
@@ -52,8 +63,11 @@ declare global {
     cosmic?: {
       apiBase: string;
       platform: string;
+      softwareUi?: boolean;
       systemLanguage?: string;
-      openLogin?: (url: string) => Promise<void>;
+      openLogin?: (url: string, mode?: "window" | "external") => Promise<void>;
+      closeLoginWindow?: () => Promise<void>;
+      openExternal?: (url: string) => Promise<void>;
       setTheme?: (theme: "dark" | "light") => void;
       getDesktopPrefs?: () => Promise<{ closeToTray: boolean; autoStart: boolean; supported: boolean }>;
       setDesktopPrefs?: (patch: { closeToTray?: boolean; autoStart?: boolean }) => Promise<{ closeToTray: boolean; autoStart: boolean; supported: boolean }>;
@@ -88,12 +102,13 @@ export function hubAvatarProxyUrl(url?: string): string {
   return `${getApiBase()}/api/hub/avatar?url=${encodeURIComponent(url)}`;
 }
 
-/** Keep implementation details in diagnostics and open-source notices. */
+/** Canonical customer-facing mode & engine labels. */
 export function formatRunMode(mode?: PerformanceModeId | null): string {
   switch (mode) {
-    case "max_speed": return "极速模式";
-    case "balanced": return "中档模式";
-    case "memory_tier": return "极致模式";
+    case "max_speed": return "速度模式";
+    case "balanced": return "适中模式";
+    case "memory_tier": return "压缩模式";
+    case "hyper_speed": return "极致模式";
     default: return "本地推理";
   }
 }
@@ -103,64 +118,109 @@ export function formatEngineLabel(engineId?: string | null, _edition?: AppEditio
   switch (engineId.toLowerCase()) {
     case "cosmic_turbo":
     case "cosmic_mlx":
-      return "极速模式";
+      return "速度模式 · Cosmic 极速引擎";
     case "cosmic_compress":
-      return "中档模式";
+      return "适中模式 · Cosmic 均衡引擎";
     case "cosmic_universe":
-      return "极致模式";
+      return "压缩模式 · Cosmic 压缩引擎";
     case "cosmic_hyper":
-      return "单卡极限工具";
+      return "极致模式 · Cosmic 专核引擎";
     case "vllm":
-      return "vLLM 官方推理";
+      return "并发模式 · Cosmic 并发推理核";
     case "standard":
-      return "llama.cpp 官方推理";
+      return "兼容模式 · Cosmic 原生推理核";
     default:
       return engineId;
   }
 }
 
+const QUICK_TIMEOUT_PATH = /^\/api\/(?:account\/|health\b)/;
+
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
   const url = getApiBase() + path;
   const method = (init?.method || "GET").toUpperCase();
+  const applyQuickTimeout = QUICK_TIMEOUT_PATH.test(path);
+  let timeoutController: AbortController | null = null;
+  let timeoutId: ReturnType<typeof setTimeout> | null = null;
+  let timedOut = false;
+  let onCallerAbort: (() => void) | null = null;
+
+  if (applyQuickTimeout) {
+    timeoutController = new AbortController();
+    if (init?.signal) {
+      if (init.signal.aborted) {
+        timeoutController.abort(init.signal.reason);
+      } else {
+        onCallerAbort = () => timeoutController?.abort(init.signal?.reason);
+        init.signal.addEventListener("abort", onCallerAbort, { once: true });
+      }
+    }
+    timeoutId = setTimeout(() => {
+      timedOut = true;
+      timeoutController?.abort(new Error("请求超时"));
+    }, 15_000);
+  }
+
   const fetchInit: RequestInit = {
     ...init,
+    signal: timeoutController ? timeoutController.signal : init?.signal,
     headers: { "Content-Type": "application/json", ...(init?.headers || {}) },
   };
   let res: Response;
   try {
-    res = await fetch(url, fetchInit);
-  } catch (err) {
-    // Auto-retry once on transient socket reset / Failed to fetch for idempotent GET requests
-    if (method === "GET" && !init?.signal?.aborted) {
-      await new Promise((r) => setTimeout(r, 350));
-      try {
-        res = await fetch(url, fetchInit);
-      } catch {
-        throw new Error("网络连接中断或服务响应超时，请稍后重试");
-      }
-    } else {
-      throw new Error(err instanceof Error && err.message !== "Failed to fetch" ? err.message : "网络连接中断或服务响应超时，请稍后重试");
-    }
-  }
-  if (!res.ok) {
-    let msg = `HTTP ${res.status}`;
-    let reason: string | undefined;
     try {
-      const err = await res.json();
-      msg = err.detail || err.message || msg;
-      if (typeof err.reason === "string") reason = err.reason;
+      res = await fetch(url, fetchInit);
+    } catch (err) {
+      if (timedOut) {
+        throw Object.assign(new Error("连接服务超时，请检查网络或本地网关后重试"), { status: 504, reason: "timeout" });
+      }
+      if (init?.signal?.aborted) {
+        throw err;
+      }
+      // Auto-retry once on transient socket reset / Failed to fetch for idempotent GET requests
+      if (method === "GET" && !fetchInit.signal?.aborted) {
+        await new Promise((r) => setTimeout(r, 350));
+        try {
+          res = await fetch(url, fetchInit);
+        } catch {
+          if (timedOut) {
+            throw Object.assign(new Error("连接服务超时，请检查网络或本地网关后重试"), { status: 504, reason: "timeout" });
+          }
+          throw new Error("网络连接中断或服务响应超时，请稍后重试");
+        }
+      } else {
+        throw new Error(err instanceof Error && err.message !== "Failed to fetch" ? err.message : "网络连接中断或服务响应超时，请稍后重试");
+      }
+    }
+    if (!res.ok) {
+      let msg = `HTTP ${res.status}`;
+      let reason: string | undefined;
+      let code: string | undefined;
+      let data: unknown;
+      try {
+        const err = await res.json();
+        data = err;
+        msg = err.detail || err.message || msg;
+        if (typeof err.reason === "string") reason = err.reason;
+        if (typeof err.code === "string") code = err.code;
+      } catch {
+        /* noop */
+      }
+      if (res.status === 401 && msg === "REMOTE_UNLOCK_REQUIRED" && typeof window !== "undefined") {
+        window.dispatchEvent(new Event("cosmic:remote-expired"));
+      }
+      throw Object.assign(new Error(msg), { status: res.status, reason, code, data });
+    }
+    try {
+      return await res.json() as T;
     } catch {
-      /* noop */
+      throw new Error("本机服务没有返回有效数据，请重启奇点工厂后重试。");
     }
-    if (res.status === 401 && msg === "REMOTE_UNLOCK_REQUIRED" && typeof window !== "undefined") {
-      window.dispatchEvent(new Event("cosmic:remote-expired"));
+  } finally {
+    if (timeoutId !== null) clearTimeout(timeoutId);
+    if (init?.signal && onCallerAbort) {
+      init.signal.removeEventListener("abort", onCallerAbort);
     }
-    throw Object.assign(new Error(msg), { status: res.status, reason });
-  }
-  try {
-    return await res.json() as T;
-  } catch {
-    throw new Error("本机服务没有返回有效数据，请重启奇点工厂后重试。");
   }
 }
 
@@ -171,13 +231,64 @@ export const api = {
     }),
   diagnosticStatus: (signal: AbortSignal) =>
     req<DiagnosticSnapshot>("/api/system/diagnostics", { signal, cache: "no-store" }),
-  startDiagnostic: (scope: Scope, volume: Volume, signal: AbortSignal) =>
-    req<DiagnosticJob>("/api/system/diagnostics", {
-      method: "POST", signal, body: JSON.stringify({ scope, volume }),
+  diagnosticLatest: (signal?: AbortSignal) =>
+    req<{ available: boolean; telemetry: DiagnosticTelemetrySnapshot | null }>("/api/system/diagnostics/latest", {
+      signal,
+      cache: "no-store",
     }),
-  startGpuDiagnostic: (scope: GpuTest, gpu_uuid: string, signal: AbortSignal) =>
+  diagnosticReport: (
+    payload?: { job_id?: string; slot_id?: string; auto_load_model_id?: string },
+    signal?: AbortSignal,
+  ) =>
+    req<DiagnosticReportResult>("/api/system/diagnostics/report", {
+      method: "POST",
+      signal,
+      body: JSON.stringify(payload || {}),
+    }),
+  startDiagnostic: (
+    scope: Scope,
+    volume: Volume,
+    signal: AbortSignal,
+    opts?: {
+      gpu_uuids?: string[];
+      gpu_tool?: string;
+      psu_duration_s?: number;
+      gpu_burn_duration_s?: number;
+      gpu_burn_isolated?: boolean;
+      force_isolate?: boolean;
+    },
+  ) =>
+    req<DiagnosticJob>("/api/system/diagnostics", {
+      method: "POST",
+      signal,
+      body: JSON.stringify({
+        scope,
+        volume,
+        ...(opts?.gpu_uuids && opts.gpu_uuids.length ? { gpu_uuids: opts.gpu_uuids } : {}),
+        ...(opts?.gpu_tool ? { gpu_tool: opts.gpu_tool } : {}),
+        ...(opts?.psu_duration_s ? { psu_duration_s: opts.psu_duration_s } : {}),
+        ...(opts?.gpu_burn_duration_s !== undefined ? { gpu_burn_duration_s: opts.gpu_burn_duration_s } : {}),
+        ...(opts?.gpu_burn_isolated !== undefined ? { gpu_burn_isolated: opts.gpu_burn_isolated } : {}),
+        ...(opts?.force_isolate !== undefined ? { force_isolate: opts.force_isolate } : {}),
+      }),
+    }),
+  startGpuDiagnostic: (
+    scope: GpuTest,
+    gpu_uuid: string,
+    signal: AbortSignal,
+    opts?: { gpu_burn_duration_s?: number; gpu_burn_isolated?: boolean; force_isolate?: boolean },
+  ) =>
     req<DiagnosticJob>("/api/system/diagnostics/gpu", {
-      method: "POST", signal, body: JSON.stringify({ scope, gpu_uuid, confirmation: "run-single-gpu-load" }),
+      method: "POST",
+      signal,
+      body: JSON.stringify({
+        scope,
+        gpu_uuid,
+        confirmation: "run-single-gpu-load",
+        ...(opts?.gpu_burn_duration_s !== undefined ? { gpu_burn_duration_s: opts.gpu_burn_duration_s } : {}),
+        ...(opts?.gpu_burn_isolated !== undefined ? { gpu_burn_isolated: opts.gpu_burn_isolated } : {}),
+        ...(opts?.force_isolate !== undefined ? { force_isolate: opts.force_isolate } : {}),
+      }),
     }),
   stopDiagnostic: (jobId: string, signal: AbortSignal) =>
     req<DiagnosticJob>(`/api/system/diagnostics/${encodeURIComponent(jobId)}/stop`, { method: "POST", signal }),
@@ -264,6 +375,16 @@ export const api = {
   setPrimarySlot: (slot_id: string) =>
     req<RuntimeStatus>("/api/runtime/set-primary", { method: "POST", body: JSON.stringify({ slot_id }) }),
   runtimeBenchmark: () => req<BenchmarkResult>("/api/runtime/benchmark", { method: "POST" }),
+  runtimeBenchmarkSuite: (payload: {
+    model_id: string;
+    engines?: string[];
+    gpu_ids?: string;
+    context_length?: number;
+    max_tokens?: number;
+    warmup_runs?: number;
+    include_lmstudio?: boolean;
+    debranded?: boolean;
+  }) => req<BenchmarkSuiteResult>("/api/runtime/benchmark/suite", { method: "POST", body: JSON.stringify(payload) }),
   hardwareSpeedMatrix: (modelId = "", contextLength = 32768) => {
     const qs = new URLSearchParams({ context_length: String(contextLength) });
     if (modelId) qs.set("model_id", modelId);
@@ -469,7 +590,7 @@ export const api = {
     }>(`/api/hub/search?${sp.toString()}`, { signal: opts?.signal });
   },
   hubQuickDownload: (source: "modelscope" | "github" | "huggingface", repo_id: string, preferred_file = "", avatar_url = "", reference_bytes?: number | null) =>
-    req<{ ok: boolean; source: string; repo_id: string; selected_files: HubFileItem[]; tasks: DownloadTask[] }>(
+    req<{ ok: boolean; source: string; repo_id: string; selected_files: HubFileItem[]; tasks: DownloadTask[]; group?: DownloadGroupSummary }>(
       "/api/hub/quick-download",
       { method: "POST", body: JSON.stringify({ source, repo_id, preferred_file, avatar_url, reference_bytes }) },
     ),
@@ -477,7 +598,17 @@ export const api = {
     req<{ source: string; repo_id: string; files: HubFileItem[]; total_files: number }>(
       `/api/hub/files?source=${source}&repo_id=${encodeURIComponent(repoId)}`,
     ),
-  downloads: () => req<{ tasks: DownloadTask[] }>("/api/downloads"),
+  downloads: () => req<{ tasks: DownloadTask[]; groups?: DownloadGroupSummary[] }>("/api/downloads"),
+  downloadGroups: () => req<{ groups: DownloadGroupSummary[] }>("/api/downloads/groups"),
+  startDownloadGroup: (payload: {
+    source: string;
+    repo_id: string;
+    files: { name?: string; path?: string; url?: string; download_url?: string; size_bytes?: number; sha256?: string; alternate_urls?: string[] }[];
+    avatar_url?: string;
+    group_id?: string;
+  }) => req<DownloadGroupSummary>("/api/downloads/groups", { method: "POST", body: JSON.stringify(payload) }),
+  retryDownloadGroup: (groupId: string) =>
+    req<DownloadGroupSummary>(`/api/downloads/groups/${encodeURIComponent(groupId)}/retry`, { method: "POST" }),
   startDownload: (payload: {
     source: string;
     repo_id: string;

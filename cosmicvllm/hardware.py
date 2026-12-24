@@ -357,6 +357,9 @@ def _resolve_nvidia_smi() -> str | None:
 # Driver versions use different column names. Only cache the negotiated
 # format for a short time and never reuse an old utilization or thermal flag.
 _SMI_DIALECT: tuple[str, int, float] | None = None
+_CUDA_VER_CACHE: dict[str, Any] = {"key": None, "ver": None}
+_DISK_CACHE_LOCK = threading.Lock()
+_DISK_CACHE: dict[str, Any] = {"ts": 0.0, "key": None, "data": None}
 
 
 def _query_gpu_table(binary: str, fields: list[str]) -> str:
@@ -414,7 +417,7 @@ def query_gpus(force: bool = False) -> tuple[list[dict[str, Any]], str | None]:
         if not force:
             if now < _NVSMI_COOLDOWN_UNTIL:
                 return [], None
-            if 0 < _LAST_GPU_CACHE["ts"] and now - _LAST_GPU_CACHE["ts"] < 1.5:
+            if 0 < _LAST_GPU_CACHE["ts"] and now - _LAST_GPU_CACHE["ts"] < 4.0:
                 return list(_LAST_GPU_CACHE["gpus"]), _LAST_GPU_CACHE["cuda_ver"]
         _LAST_GPU_CACHE.update(ts=0.0, gpus=[], cuda_ver=None)
         _NVSMI_DEGRADED = False
@@ -439,21 +442,27 @@ def query_gpus(force: bool = False) -> tuple[list[dict[str, Any]], str | None]:
             _NVSMI_COOLDOWN_UNTIL = time.time() + 30.0
             return [], None
 
-        cuda_ver: str | None = None
-        try:
-            hdr = subprocess.check_output(
-                [nvsmi], encoding="utf-8", errors="replace", timeout=5,
-                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-            )
-            m = re.search(r"CUDA\s+(?:UMD\s+)?Version:\s*([0-9.]+)", hdr)
-            if m:
-                cuda_ver = m.group(1)
-        except subprocess.TimeoutExpired:
-            _NVSMI_DEGRADED = True
-            _NVSMI_COOLDOWN_UNTIL = time.time() + 30.0
-        except (subprocess.CalledProcessError, OSError):
-            _NVSMI_DEGRADED = True
         gpus = _parse_gpu_rows(out, len(fields))
+        drv_key = (nvsmi, gpus[0]["driver_version"]) if gpus and gpus[0].get("driver_version") else None
+        cuda_ver: str | None = None
+        if not force and drv_key is not None and _CUDA_VER_CACHE["key"] == drv_key and _CUDA_VER_CACHE["ver"]:
+            cuda_ver = _CUDA_VER_CACHE["ver"]
+        else:
+            try:
+                hdr = subprocess.check_output(
+                    [nvsmi], encoding="utf-8", errors="replace", timeout=5,
+                    creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+                )
+                m = re.search(r"CUDA\s+(?:UMD\s+)?Version:\s*([0-9.]+)", hdr)
+                if m:
+                    cuda_ver = m.group(1)
+            except subprocess.TimeoutExpired:
+                _NVSMI_DEGRADED = True
+                _NVSMI_COOLDOWN_UNTIL = time.time() + 30.0
+            except (subprocess.CalledProcessError, OSError):
+                _NVSMI_DEGRADED = True
+            if drv_key is not None and cuda_ver:
+                _CUDA_VER_CACHE.update(key=drv_key, ver=cuda_ver)
         if (not gpus or len(gpus) != len(out.strip().splitlines())
                 or len({g["driver_version"] for g in gpus}) > 1):
             _NVSMI_DEGRADED = True
@@ -1297,13 +1306,26 @@ def query_disks(paths: list[str]) -> list[dict[str, Any]]:
     return out
 
 
+def _query_disks_cached(paths: list[str], force: bool = False) -> list[dict[str, Any]]:
+    key = tuple(paths)
+    now = time.time()
+    if not force:
+        with _DISK_CACHE_LOCK:
+            if _DISK_CACHE["data"] is not None and _DISK_CACHE["key"] == key and (now - _DISK_CACHE["ts"]) < 30.0:
+                return list(_DISK_CACHE["data"])
+    disks = query_disks(paths)
+    with _DISK_CACHE_LOCK:
+        _DISK_CACHE.update(ts=now, key=key, data=list(disks))
+    return disks
+
+
 def get_hardware_snapshot(extra_paths: list[str] | None = None, force: bool = False) -> dict[str, Any]:
     with _SNAPSHOT_LOCK:
         return _read_snapshot(extra_paths, force)
 
 
 def _read_snapshot(extra_paths: list[str] | None, force: bool) -> dict[str, Any]:
-    if not force and _CACHE["data"] is not None and time.time() - _CACHE["ts"] < 1.5:
+    if not force and _CACHE["data"] is not None and time.time() - _CACHE["ts"] < 4.0:
         return _CACHE["data"]
 
     gpus, cuda_ver = query_gpus(force=force)
@@ -1398,7 +1420,7 @@ def _read_snapshot(extra_paths: list[str] | None, force: bool) -> dict[str, Any]
         "used_vram_gib": used_vram_gib,
         "ram": ram,
         "unified_budget_gib": round(ram["total_gib"], 1) if is_apple else round(total_vram_gib + ram["total_gib"], 1),
-        "disks": query_disks(disk_paths),
+        "disks": _query_disks_cached(disk_paths, force=force),
         "timestamp": now,
     }
     _CACHE["ts"] = now

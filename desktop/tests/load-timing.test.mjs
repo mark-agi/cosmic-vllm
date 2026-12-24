@@ -18,9 +18,11 @@ test("do not display a deadline as time to readiness", () => {
   assert.equal(remainingLabel({load_remaining_s:496,load_eta_source:'cold'}),'预计还需 8 分 20 秒');
 });
 test("display actual drivers for shared modes", () => {
-  assert.equal(backendName("universe_core"),"KTransformers");
-  assert.equal(backendName("compress_core"),"Strata");
-  assert.equal(backendName("turbo_core"),"FreeToken");
-  assert.equal(backendName("cosmic_apple_mlx"),"MLX");
-  assert.equal(backendName("unknown"),"");
+  assert.equal(backendName("universe_core"), "Cosmic 压缩引擎");
+  assert.equal(backendName("compress_core"), "Cosmic 均衡引擎");
+  assert.equal(backendName("turbo_core"), "Cosmic 极速引擎");
+  assert.equal(backendName("cosmic_apple_mlx"), "Cosmic 苹果极速引擎");
+  assert.equal(backendName("native_cuda_core"), "Cosmic 原生推理核");
+  assert.equal(backendName("vllm_core"), "Cosmic 并发推理核");
+  assert.equal(backendName("unknown"), "");
 });

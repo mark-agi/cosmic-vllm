@@ -131,7 +131,9 @@ export const MediaStudioView: React.FC<Props> = ({ edition, tunnel, initialSubTa
       status?.engines.some((e) => e.installing) ||
       status?.models.some((m) => m.downloading) ||
       status?.tasks.some((t) => t.status === "queued" || t.status === "in_progress");
-    const timer = window.setInterval(fetchStatus, active ? 1600 : 5000);
+    const timer = window.setInterval(() => {
+      if (!document.hidden) void fetchStatus();
+    }, active ? 2200 : 8000);
     return () => window.clearInterval(timer);
   }, [status, fetchStatus]);
 

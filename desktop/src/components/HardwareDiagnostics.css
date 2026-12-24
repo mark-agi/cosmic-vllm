@@ -44,6 +44,70 @@
 .hd .hd-toolbar > .btn { min-width: 92px; }
 .hd .hd-hint { gap: 4px 16px; flex-wrap: wrap; margin-top: 10px; color: var(--ink-secondary); font-size: 12px; line-height: 1.65; }
 .hd .hd-hint select { background: var(--surface-panel-alt); color: var(--ink); padding: 3px 4px; margin-left: 6px; }
+.hd .hd-gpu-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+  margin-top: 12px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--line);
+}
+.hd .hd-gpu-label { font-size: 12px; color: var(--ink-secondary); font-weight: 600; }
+.hd .hd-gpu-chips { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; }
+.hd .hd-gpu-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--surface-panel-alt);
+  font-size: 12px;
+  cursor: pointer;
+  user-select: none;
+}
+.hd .hd-gpu-chip.active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+.hd .hd-gpu-chip em { font-style: normal; color: var(--ink-muted); font-family: var(--font-mono); }
+.hd .hd-chip-btn {
+  font: inherit;
+  font-size: 11.5px;
+  color: var(--accent);
+  background: transparent;
+  border: 1px dashed var(--line-strong);
+  border-radius: 7px;
+  padding: 4px 8px;
+  cursor: pointer;
+}
+.hd .hd-tools-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 10px;
+}
+.hd .hd-tool-pill {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+  padding: 6px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: var(--surface-subtle);
+  font-size: 12px;
+}
+.hd .hd-tool-pill .btn-xs {
+  padding: 3px 8px;
+  font-size: 11.5px;
+  min-height: 24px;
+  gap: 4px;
+}
+.hd .hd-tool-note { font-size: 11.5px; color: var(--ink-muted); }
 .hd .hd-error { color: var(--danger); padding: 10px 0; }
 .hd .hd-run { gap: 8px 14px; flex-wrap: wrap; margin-top: 14px; border-top: 1px solid var(--line); padding-top: 14px; }
 .hd .hd-summary { color: var(--ink); gap: 7px; text-align: left; }
@@ -84,6 +148,176 @@
 .hd [data-state=waiting] .hd-badge { color: var(--ink-secondary); }
 .hd .hd-detail { display: grid; gap: 4px; margin: 0 0 10px 33px; padding: 10px 12px; border-left: 2px solid var(--hd-color); color: var(--ink-secondary); font-size: 12px; line-height: 1.6; user-select: text; overflow-wrap: anywhere; }
 .hd .hd-detail strong { color: var(--ink); }
+.hd .hd-stages-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 12px;
+}
+.hd .hd-stage-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--hd-soft, var(--surface-subtle));
+  color: var(--ink-secondary);
+  font-size: 12px;
+}
+.hd .hd-stage-pill[data-state=passed],
+.hd .hd-stage-pill[data-state=active],
+.hd .hd-stage-pill[data-state=warning],
+.hd .hd-stage-pill[data-state=failed] {
+  border-color: var(--hd-color);
+  color: var(--ink);
+}
+.hd .hd-stage-idx {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  opacity: 0.72;
+}
+.hd .hd-burn-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  margin-top: 4px;
+}
+.hd .hd-inline-ctrl {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+}
+.hd .hd-inline-ctrl input[type=number] {
+  width: 72px;
+  padding: 4px 7px;
+  border-radius: 7px;
+  border: 1px solid var(--line-strong);
+  background: var(--surface-panel-alt);
+  color: var(--ink);
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+.hd .hd-inline-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  cursor: pointer;
+}
+.hd .hd-conflict-box {
+  margin-top: 12px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--warn);
+  background: var(--warn-soft);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 12.5px;
+}
+.hd .hd-conflict-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--warn);
+}
+.hd .hd-conflict-box p { margin: 0; color: var(--ink); }
+.hd .hd-conflict-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  font-size: 12px;
+  color: var(--ink-secondary);
+  font-family: var(--font-mono);
+}
+.hd .hd-conflict-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.hd .hd-ai-panel {
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.hd .hd-ai-header {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+}
+.hd .hd-ai-title-wrap {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.hd .hd-local-badge {
+  font-size: 11.5px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: var(--ok-soft);
+  color: var(--ok);
+  border: 1px solid var(--ok);
+  font-weight: 550;
+}
+.hd .hd-ai-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.hd .hd-ai-hint {
+  margin: 0;
+  font-size: 12px;
+  color: var(--ink-secondary);
+}
+.hd .hd-model-required {
+  padding: 10px 12px;
+  border-radius: 9px;
+  border: 1px solid var(--warn);
+  background: var(--warn-soft);
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  font-size: 12.5px;
+}
+.hd .hd-model-required p { margin: 0; color: var(--ink); }
+.hd .hd-ai-output {
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--surface-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.hd .hd-ai-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+  font-size: 12px;
+  color: var(--ink-secondary);
+}
+.hd .hd-ai-markdown {
+  margin: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: var(--font-sans, inherit);
+  font-size: 12.5px;
+  line-height: 1.65;
+  color: var(--ink);
+  user-select: text;
+}
 .hd :is(button, select, summary):focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 @container (max-width: 625px) {
   .hd .hd-modes { order: 3; width: 100%; }

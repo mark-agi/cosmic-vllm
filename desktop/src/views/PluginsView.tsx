@@ -97,7 +97,26 @@ export const PluginsView: React.FC<Props> = ({
   const [gpuTest, setGpuTest] = useState<GpuTest | null>(null);
   const [activeTask, setActiveTask] = useState<AddonTask | null>(null);
   useEffect(() => {
-    const task = plugins?.tasks?.find(t => ["volta_revive", "gpu_burn", "dcgm"].includes(t.addon_id) && t.status === "running");
+    const task = plugins?.tasks?.find(
+      (t) =>
+        t.status === "running" &&
+        [
+          "volta_revive",
+          "gpu_burn",
+          "dcgm",
+          "nvidia_driver",
+          "cuda_toolkit",
+          "todesk",
+          "tailscale",
+          "cosmic",
+          "chatgpt",
+          "codex",
+          "cc_switch",
+          "claude_code",
+          "antigravity",
+          "open_codex",
+        ].includes(t.addon_id),
+    );
     if (task) setActiveTask(current => current?.id === task.id || current?.status === "running" ? current : task);
   }, [plugins?.tasks]);
   const [toast, setToast] = useState<{ ok: boolean; message: string } | null>(null);
@@ -121,7 +140,7 @@ export const PluginsView: React.FC<Props> = ({
   const gpuCheck = useGpuCheck(inventoryKey, discreteGpus, selectedGpus.join(","), "standard");
 
   // Sudo prompt state
-  const [sudoPrompt, setSudoPrompt] = useState<{ addon: AddonItem; planId?: string } | null>(null);
+  const [sudoPrompt, setSudoPrompt] = useState<{ addon: AddonItem; planId?: string; isCompanion?: boolean } | null>(null);
   const sudoPromptAddon = sudoPrompt?.addon;
   const [sudoPassword, setSudoPassword] = useState("");
   const [sudoBusy, setSudoBusy] = useState(false);
@@ -215,7 +234,9 @@ export const PluginsView: React.FC<Props> = ({
     && e.install_state?.status === "installing");
   useEffect(() => {
     if (!otherEngineBusy) return;
-    const t = window.setInterval(() => refreshRef.current(), 1800);
+    const t = window.setInterval(() => {
+      if (!document.hidden) refreshRef.current();
+    }, 2500);
     return () => window.clearInterval(t);
   }, [otherEngineBusy]);
 
@@ -329,10 +350,14 @@ export const PluginsView: React.FC<Props> = ({
 
   const openOffer = (addon: AddonItem) => {
     if (addon.id === "volta_revive" && addon.can_install && addon.plan_id) {
-      if (window.confirm("安装 Volta Forever 0.1.7？\n将从 GitHub 和 NVIDIA 下载约 1 GB，包含受 NVIDIA 许可约束的运行库。请预留 3 GiB 空间。仅安装到当前用户目录，不修改驱动。"))
+      if (window.confirm("安装 Cosmic Volta 兼容加速 0.1.7？\n将从官方与 NVIDIA 下载约 1 GB 运行库。请预留 3 GiB 空间。仅安装到当前用户目录，不修改驱动。"))
         void handleInstallAddon(addon, "", addon.plan_id);
     } else if (addon.id === "gpu_unlock") {
-      window.open("https://github.com/Zagitta/gpu-unlock#how-to-install", "_blank", "noopener,noreferrer");
+      if (addon.can_install) {
+        void handleInstallAddon(addon, "", addon.plan_id);
+      } else {
+        window.open("https://github.com/Zagitta/gpu-unlock#how-to-install", "_blank", "noopener,noreferrer");
+      }
     }
   };
 
@@ -346,12 +371,16 @@ export const PluginsView: React.FC<Props> = ({
   const submitSudoInstall = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!sudoPrompt || !sudoPassword || sudoBusy) return;
-    const { addon, planId } = sudoPrompt;
+    const { addon, planId, isCompanion } = sudoPrompt;
     const p = sudoPassword;
     closeSudoPrompt();
     setSudoBusy(true);
     try {
-      await handleInstallAddon(addon, p, planId);
+      if (isCompanion) {
+        await handleInstallCompanion(addon.id, addon.download_url || "", p, addon.name);
+      } else {
+        await handleInstallAddon(addon, p, planId);
+      }
     } finally {
       setSudoBusy(false);
     }
@@ -464,11 +493,31 @@ export const PluginsView: React.FC<Props> = ({
     });
   };
 
-  const handleInstallCompanion = async (toolId: string, downloadUrl: string) => {
+  const handleInstallCompanion = async (toolId: string, downloadUrl: string, pwd = "", toolName?: string) => {
     setInstallingToolId(toolId);
     setToast(null);
     try {
-      const res = await api.installCompanionTool(toolId, edition);
+      const res = await api.installCompanionTool(toolId, edition, pwd);
+      if (res.needs_sudo_password) {
+        setSudoPrompt({
+          isCompanion: true,
+          addon: {
+            id: toolId,
+            name: toolName || toolId,
+            category: "companion",
+            installed: false,
+            available_on_edition: true,
+            can_install: true,
+            linux_only: false,
+            action_label: "安装",
+            command: "",
+            summary: "",
+            download_url: downloadUrl,
+          },
+        });
+        setSudoPassword("");
+        return;
+      }
       if (res.task) {
         setActiveTask(res.task);
       }
@@ -554,67 +603,22 @@ export const PluginsView: React.FC<Props> = ({
         </section>
       )}
 
-      {!!gpuToolsList?.length && (
-        <section className="glass-card gpu-tools" aria-label="显卡检测插件">
-          <h2>显卡工具</h2>
-          {gpuToolsList.map(addon => {
-            const Icon = addon.id === "gpu_burn" ? IconBolt : addon.id === "gpu_unlock" ? IconLock : IconShield;
-            const busy = installingAddonId === addon.id ||
-              (activeTask?.addon_id === addon.id && activeTask.status === "running");
-            const blocked = installingAddonId !== null || activeTask?.status === "running";
-            const gpuKey = addon.id === "gpu_burn" || addon.id === "dcgm" ? addon.id : null;
-            const installable = addon.can_install && addon.plan_id && !addon.installed;
-            return (
-              <div key={addon.id} className="gpu-tool">
-                <span className="gpu-tool-icon"><Icon size={17} /></span>
-                <div className="gpu-tool-info">
-                  <strong>{addon.name}</strong>
-                  <p>{addon.summary}</p>
-                  {addon.setup_hint && <details className="gpu-help">
-                    <summary>{addon.installed ? "服务检查说明" : "安装准备"}</summary>
-                    <p>{addon.setup_hint}</p>
-                    {(addon.setup_url === cudaSetupGuide || addon.setup_url === GPU_TOOL_DOCS.dcgm) &&
-                      <a href={addon.setup_url} target="_blank" rel="noopener noreferrer">NVIDIA 官方配置指南 ↗</a>}
-                  </details>}
-                </div>
-                <div className="gpu-tool-actions">
-                  {GPU_TOOL_DOCS[addon.id] && (
-                    <a className="btn btn-sm" target="_blank" rel="noopener noreferrer"
-                      aria-label={addon.name + " 安装说明"} href={GPU_TOOL_DOCS[addon.id]}>
-                      {installable || addon.installed ? "说明" : "查看要求"} <IconArrowUpRight size={12} />
-                    </a>
-                  )}
-                  {addon.installed ? (
-                    <>
-                      <span className={gpuKey && !addon.diagnostic_ready ? "tag" : "tag ok"}>
-                        {addon.diagnostic_ready ? <><IconCheck size={12} /> 可运行</> : "已安装"}
-                      </span>
-                      {gpuKey && addon.check_plan_id && <button type="button" className="btn btn-sm"
-                        aria-label={"检查可用性 " + addon.name} disabled={blocked}
-                        onClick={() => void handleInstallAddon(addon, "", addon.check_plan_id)}>
-                        <IconRefresh size={13} /> {busy ? "检查中" : "检查可用性"}
-                      </button>}
-                      {gpuKey && addon.diagnostic_ready && <button className="btn btn-sm btn-primary"
-                        type="button" disabled={blocked} onClick={() => setGpuTest(gpuKey)}>
-                        {gpuKey === "gpu_burn" ? "压力短测" : "显卡诊断"}
-                      </button>}
-                    </>
-                  ) : installable ? (
-                    <button type="button" className="btn btn-sm btn-primary" aria-label={"安装 " + addon.name}
-                      disabled={installingAddonId !== null || activeTask?.status === "running"}
-                      onClick={() => void handleInstallAddon(addon, "", addon.plan_id)}>
-                      <IconDownload size={13} /> {busy ? "安装中" : addon.action_label || "安装"}
-                    </button>
-                  ) : addon.id === "gpu_unlock" && <span className="tag">暂不适用</span>}
-                </div>
-              </div>
-            );
-          })}
-        </section>
-      )}
-
       {(edition === "windows" || edition === "linux") && <HardwareDiagnostics
-        cards={discreteGpus} dismissGpu={() => setGpuTest(null)}
+        cards={discreteGpus}
+        edition={edition}
+        gpuTools={gpuToolsList?.filter(a => a.id === "dcgm" || a.id === "gpu_burn") || []}
+        addonBusy={installingAddonId !== null || activeTask?.status === "running"}
+        installingAddonId={
+          installingAddonId ||
+          (activeTask?.status === "running"
+            ? activeTask.addon_id === "dcgm" && (activeTask.title || "").includes("修复")
+              ? "dcgm_repair"
+              : activeTask.addon_id
+            : null)
+        }
+        onInstallAddon={(addon, planId) => void handleInstallAddon(addon, "", planId)}
+        onRepairDcgm={() => void handleInstallAddon({ id: "dcgm_repair", name: "NVIDIA DCGM 一键修复" } as AddonItem, "")}
+        dismissGpu={() => setGpuTest(null)}
         gpuTest={gpuToolsList?.some(a => a.id === gpuTest && a.diagnostic_ready) ? gpuTest : null} />}
 
       {activeTask && (
@@ -1015,7 +1019,7 @@ export const PluginsView: React.FC<Props> = ({
               </div>
               {edition === "linux" && voltaAddon && !voltaAddon.recommendation && (
                 <div style={{ fontSize: 12, color: "var(--ink-secondary)" }}>
-                  Volta Forever · {voltaAddon.summary}
+                  Cosmic Volta 兼容加速 · {voltaAddon.summary}
                 </div>
               )}
               {v100Info?.warning && (
@@ -1040,7 +1044,7 @@ export const PluginsView: React.FC<Props> = ({
                   disabled={v100Busy || !v100Info?.has_volta}
                   onChange={() => void handleToggleV100Eager()}
                 />
-                <span>使用即时执行模式（vLLM）</span>
+                <span>使用即时执行模式（并发核）</span>
               </label>
             </div>
           )}
@@ -1137,58 +1141,88 @@ export const PluginsView: React.FC<Props> = ({
       <section style={{ display: "flex", flexDirection: "column", gap: 10 }}>
         <div className="section-heading">
           <h2 className="section-title">常用软件与扩展</h2>
-          <span className="tag indigo">奇点智能体 · CC Switch · ChatGPT · 视频/微调</span>
+          <span className="tag indigo">诊断压测 · 远控组网 · 奇点工具矩阵（11 项）</span>
         </div>
 
         {(plugins?.companion_tools?.length || 0) > 0 && (
           <div className="grid-3">
-            {(plugins?.companion_tools || []).map((tool) => {
-              const busyTool = installingToolId === tool.id;
-              return (
-                <div
-                  key={tool.id}
-                  onMouseMove={handleCardPointerMove}
-                  className="glass-card interactive-tile hw-card-anim"
-                  style={{ display: "flex", flexDirection: "column", gap: 8 }}
-                >
-                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-                    <span style={{ fontWeight: 700, fontSize: 13.5 }}>{tool.name}</span>
-                    <span className={`tag ${tool.installed ? "ok" : ""}`}>
-                      {tool.installed ? "已安装" : "可选工具"}
-                    </span>
-                  </div>
-                  <div style={{ fontSize: 11.5, color: "var(--ink-secondary)", lineHeight: 1.45 }}>
-                    {tool.summary}
-                  </div>
-                  {tool.id === "todesk" && edition === "linux" ? (
-                    <div className="gpu-todesk-links">
-                      <a className="btn btn-sm btn-primary" href={TODESK_LINUX_PAGE}
-                        target="_blank" rel="noopener noreferrer">
-                        <IconArrowUpRight size={12} /> ToDesk 官方下载
-                      </a>
-                      <button className="btn btn-sm" type="button" onClick={() => void copyToDeskLink()}>
-                        {toDeskCopy === "ok" ? "已复制" : "复制链接"}
-                      </button>
-                      {toDeskCopy === "manual" && <input aria-label="ToDesk 下载链接" readOnly
-                        value={TODESK_LINUX_PAGE} onFocus={event => event.currentTarget.select()} />}
+            {(plugins?.companion_tools || [])
+              .filter((tool) => !tool.legacy_alias)
+              .map((tool) => {
+                const busyTool = installingToolId === tool.id || (activeTask?.addon_id === tool.id && activeTask.status === "running");
+                const unsupported = tool.platform_supported === false;
+                const badgeClass = tool.installed ? "ok" : unsupported ? "warn" : "";
+                const badgeText = tool.status_label || (tool.installed ? "已安装" : unsupported ? "暂不支持" : "未安装");
+                return (
+                  <div
+                    key={tool.id}
+                    onMouseMove={handleCardPointerMove}
+                    className="glass-card interactive-tile hw-card-anim"
+                    style={{ display: "flex", flexDirection: "column", gap: 8 }}
+                  >
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                      <span style={{ fontWeight: 700, fontSize: 13.5 }}>{tool.name}</span>
+                      <span className={`tag ${badgeClass}`}>
+                        {badgeText}
+                      </span>
                     </div>
-                  ) : (
-                  <div style={{ marginTop: "auto", paddingTop: 2 }}>
-                    <button
-                      type="button"
-                      className={`btn btn-sm ${tool.installed ? "" : "btn-primary"}`}
-                      style={{ width: "100%" }}
-                      disabled={busyTool}
-                      onClick={() => void handleInstallCompanion(tool.id, tool.download_url)}
-                    >
-                      <IconDownload size={12} />
-                      {busyTool ? "处理中…" : tool.installed ? "打开官方页 / 更新" : tool.action_label}
-                    </button>
+                    <div style={{ fontSize: 11.5, color: "var(--ink-secondary)", lineHeight: 1.45 }}>
+                      {tool.summary}
+                    </div>
+                    {tool.version && (
+                      <div style={{ fontSize: 11, fontFamily: "var(--font-mono)", color: "var(--ink-muted)" }}>
+                        版本: {tool.version}
+                      </div>
+                    )}
+                    {tool.id === "todesk" && edition === "linux" && !tool.can_auto_install ? (
+                      <div className="gpu-todesk-links">
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-primary"
+                          onClick={() => {
+                            if (window.cosmic?.openExternal) {
+                              void window.cosmic.openExternal(TODESK_LINUX_PAGE);
+                            } else {
+                              window.open(TODESK_LINUX_PAGE, "_blank", "noopener,noreferrer");
+                            }
+                          }}
+                        >
+                          <IconArrowUpRight size={12} /> ToDesk 官方下载
+                        </button>
+                        <button className="btn btn-sm" type="button" onClick={() => void copyToDeskLink()}>
+                          {toDeskCopy === "ok" ? "已复制" : "复制链接"}
+                        </button>
+                        {toDeskCopy === "manual" && <input aria-label="ToDesk 下载链接" readOnly
+                          value={TODESK_LINUX_PAGE} onFocus={event => event.currentTarget.select()} />}
+                      </div>
+                    ) : (
+                      <div style={{ marginTop: "auto", paddingTop: 2, display: "flex", gap: 6, flexWrap: "wrap" }}>
+                        <button
+                          type="button"
+                          className={`btn btn-sm ${tool.installed || unsupported ? "" : "btn-primary"}`}
+                          style={{ flex: 1 }}
+                          disabled={busyTool || unsupported}
+                          onClick={() => void handleInstallCompanion(tool.id, tool.download_url, "", tool.name)}
+                        >
+                          <IconDownload size={12} />
+                          {busyTool
+                            ? "处理中…"
+                            : unsupported
+                              ? "当前平台不支持"
+                              : tool.installed
+                                ? "已安装 / 更新"
+                                : tool.action_label}
+                        </button>
+                        {tool.id === "todesk" && edition === "linux" && (
+                          <button className="btn btn-sm" type="button" onClick={() => void copyToDeskLink()}>
+                            {toDeskCopy === "ok" ? "已复制" : "官方页"}
+                          </button>
+                        )}
+                      </div>
+                    )}
                   </div>
-                  )}
-                </div>
-              );
-            })}
+                );
+              })}
           </div>
         )}
 
@@ -1251,7 +1285,9 @@ export const PluginsView: React.FC<Props> = ({
                 ? `确认安装 ${plan?.spec}。完成后需手动重启电脑。`
                 : sudoPromptAddon.id === "gpu_unlock_rollback"
                   ? "授权后将备份启动设置，重启后停用 GPU Unlock。"
-                  : `授权后将自动配置官方软件源并安装 ${sudoPromptAddon.name}（密码仅用于本次授权，不保存）。`}
+                  : sudoPromptAddon.id === "dcgm_repair"
+                    ? "授权后将重启 NVIDIA DCGM 服务并开启所有显卡的持久模式（nvidia-smi -pm 1，密码仅用于本次授权，不保存）。"
+                    : `授权后将自动配置官方软件源并安装 ${sudoPromptAddon.name}（密码仅用于本次授权，不保存）。`}
             </p>
             <input
               type="password"
@@ -1267,7 +1303,13 @@ export const PluginsView: React.FC<Props> = ({
                 取消
               </button>
               <button type="submit" className="btn btn-primary" disabled={sudoBusy || !sudoPassword}>
-                {sudoBusy ? "授权中…" : sudoPromptAddon.id === "gpu_unlock_rollback" ? "确认停用" : "确认安装"}
+                {sudoBusy
+                  ? "授权中…"
+                  : sudoPromptAddon.id === "gpu_unlock_rollback"
+                    ? "确认停用"
+                    : sudoPromptAddon.id === "dcgm_repair"
+                      ? "确认修复"
+                      : "确认安装"}
               </button>
             </div>
           </form>

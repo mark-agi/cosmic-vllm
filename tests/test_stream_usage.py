@@ -76,7 +76,9 @@ def test_stream_is_passed_through_and_metered_once(tmp_path, scenario):
     events.append({"choices":[{"delta":{},"finish_reason":"stop"}]})
     wire="".join(f"data: {json.dumps(e)}\n\n" for e in events)+"data: [DONE]\n\n"
     response=httpx.Response(200, content=wire.encode(), headers={"content-type":"text/event-stream"})
-    with TestClient(create_app(data_dir=tmp_path),client=("127.0.0.1",50000)) as client, \
+    with patch("cosmicvllm.api.get_hardware_snapshot", return_value={}), \
+        patch("cosmicvllm.api.sync_local_vllm_usage_to_cloud", return_value=None), \
+        TestClient(create_app(data_dir=tmp_path),client=("127.0.0.1",50000)) as client, \
         patch("cosmicvllm.api.RuntimeSupervisor.resolve_slot",return_value=slot), \
         patch.object(httpx.AsyncClient,"send",new=AsyncMock(return_value=response)):
         r=client.post("/v1/chat/completions",json={"model":"fixture","stream":True,

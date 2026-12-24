@@ -153,12 +153,12 @@ def test_req2_three_tiers_two_baselines_and_fast_hyper_probe(tmp_path: Path):
         plugins_g = [e for e in data["engines"] if e.get("group") == "hardware_plugin"]
 
         assert [e["id"] for e in tiers] == ["cosmic_turbo", "cosmic_compress", "cosmic_universe"]
-        assert tiers[0]["name"] == "极速模式"
-        assert tiers[1]["name"] == "中档模式"
-        assert tiers[2]["name"] == "极致模式"
+        assert tiers[0]["name"] == "速度模式"
+        assert tiers[1]["name"] == "适中模式"
+        assert tiers[2]["name"] == "压缩模式"
         assert [e["id"] for e in baselines] == ["standard", "vllm"]
-        assert baselines[0]["name"] == "llama.cpp 官方推理"
-        assert baselines[1]["name"] == "vLLM 官方推理"
+        assert baselines[0]["name"] == "兼容模式"
+        assert baselines[1]["name"] == "并发模式"
         assert [e["id"] for e in plugins_g] == ["cosmic_hyper"]
 
         # Confusing old labels must never appear
@@ -188,8 +188,10 @@ def test_req3_strict_gpu_only_no_silent_cpu_fallback(tmp_path: Path):
     from cosmicvllm.config import CosmicConfig
     from cosmicvllm.engines.adapters import GPU_REQUIRED_ERROR, resolve_launch_spec
 
+    import struct
+    gguf_hdr = struct.pack("<4sIQQ", b"GGUF", 3, 1, 0)
     gguf = tmp_path / "Qwen3-8B-Q4_K_M.gguf"
-    gguf.write_bytes(b"GGUF" + b"\x00" * 1024)
+    gguf.write_bytes(gguf_hdr + b"\x00" * 1024)
     fake_bin = tmp_path / "llama-server"
     fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
     fake_bin.chmod(0o755)
@@ -254,11 +256,13 @@ def test_req3_strict_gpu_only_no_silent_cpu_fallback(tmp_path: Path):
 def test_req4_library_index_persistence_whole_machine_scan_and_ollama(tmp_path: Path):
     from cosmicvllm.library import add_library_path, load_library_index, scan_library_with_index, scan_machine_models
 
+    import struct
+    gguf_hdr = struct.pack("<4sIQQ", b"GGUF", 3, 1, 0)
     # Create a model outside default dirs (simulating D:\AI_Models + Ollama blob cache)
     ext_dir = tmp_path / "external_drive_models"
     ext_dir.mkdir()
     gguf_file = ext_dir / "DeepSeek-R1-Distill-Qwen-14B-Q4_K_M.gguf"
-    gguf_file.write_bytes(b"GGUF" + b"\x00" * 4096)
+    gguf_file.write_bytes(gguf_hdr + b"\x00" * 4096)
 
     # Create a mock safetensors directory
     st_dir = ext_dir / "Qwen3-32B-FP8"
@@ -273,7 +277,7 @@ def test_req4_library_index_persistence_whole_machine_scan_and_ollama(tmp_path: 
     blob_dir = ollama_root / "blobs"
     blob_dir.mkdir(parents=True)
     digest = "sha256:abcdef1234567890"
-    (blob_dir / "sha256-abcdef1234567890").write_bytes(b"GGUF" + b"\x00" * 8192)
+    (blob_dir / "sha256-abcdef1234567890").write_bytes(gguf_hdr + b"\x00" * 8192)
     (manifest_dir / "8b").write_text(
         json.dumps({"layers": [{"mediaType": "application/vnd.ollama.image.model", "digest": digest}]}),
         encoding="utf-8",
@@ -318,7 +322,7 @@ def test_req4_library_index_persistence_whole_machine_scan_and_ollama(tmp_path: 
     # Test /api/library/add-path persists a new custom folder across restarts
     custom_dir = tmp_path / "user_custom_models"
     custom_dir.mkdir()
-    (custom_dir / "GLM-4-9B-Q5_K_M.gguf").write_bytes(b"GGUF" + b"\x00" * 2048)
+    (custom_dir / "GLM-4-9B-Q5_K_M.gguf").write_bytes(gguf_hdr + b"\x00" * 2048)
     r_add = client2.post("/api/library/add-path", json={"path": str(custom_dir)})
     assert r_add.status_code == 200
     assert any("GLM-4-9B" in m["name"] for m in r_add.json()["models"])
@@ -627,7 +631,7 @@ def test_req7_telemetry_processes_clear_vram_and_uninstall_runtime(tmp_path: Pat
         by_pid = {p["pid"]: p for p in pdata["processes"]}
         assert by_pid[42420]["killable"] is False
         assert by_pid[42420]["cmdline"] == ""
-        assert by_pid[42420]["category"] == "vllm"
+        assert by_pid[42420]["category"] == "本地并发推理核"
         assert by_pid[42421]["protected"] is True
         assert by_pid[42421]["killable"] is False
         assert by_pid[my_pid]["protected"] is True

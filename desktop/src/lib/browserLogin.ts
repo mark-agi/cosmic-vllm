@@ -5,6 +5,7 @@ import { isLoginState, runLogin, type Site, type LoginStage } from "./loginSessi
 const rememberedSite = "cosmic.vllm.authorized-site";
 
 export function preferredLoginSite(detectedSite?: Site | null): Site {
+  if (detectedSite === "cn" || detectedSite === "global") return detectedSite;
   try {
     const saved = localStorage.getItem(rememberedSite);
     if (saved === "cn" || saved === "global") return saved;
@@ -14,7 +15,6 @@ export function preferredLoginSite(detectedSite?: Site | null): Site {
   if (/(^|-)cn($|-)/.test(language) || /^(zh|zh-hans)$/.test(language)) {
     return "cn";
   }
-  if (detectedSite === "cn" || detectedSite === "global") return detectedSite;
   return "global";
 }
 
@@ -41,16 +41,54 @@ export function resumeLocalLogin() {
   } catch { /* The in-memory server timeout still applies. */ }
 }
 
-// Native clients use the OS browser. A browser served from the same loopback
-// server navigates in place, with a fixed same-origin return after the exchange.
-export async function loginInBrowser(site: Site, signal: AbortSignal, switching = false, options?: { automatic: boolean; stage: (stage: LoginStage) => void }): Promise<boolean> {
+function cleanDesktopIpcError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err || "");
+  return raw.replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/i, "").trim();
+}
+
+export async function reopenLoginUrl(url: string, mode: "window" | "external" = "window"): Promise<void> {
+  if (!url) return;
+  if (window.cosmic?.openLogin) {
+    try {
+      await window.cosmic.openLogin(url, mode);
+      return;
+    } catch (err) {
+      if (mode === "external" && window.cosmic.openExternal) {
+        await window.cosmic.openExternal(url);
+        return;
+      }
+      const msg = cleanDesktopIpcError(err);
+      throw new Error(msg || (isChinese ? "登录窗口打开失败，请复制链接在浏览器中打开。" : "Could not open the sign-in window. Copy the link and open it in your browser."));
+    }
+  }
+  if (window.cosmic?.openExternal) {
+    await window.cosmic.openExternal(url);
+    return;
+  }
+  window.open(url, "_blank", "noopener,noreferrer");
+}
+
+// Native desktop opens a focused dedicated sign-in window (with external-browser fallback).
+// A browser served from the same loopback server navigates in place, with a fixed same-origin return.
+export async function loginInBrowser(
+  site: Site,
+  signal: AbortSignal,
+  switching = false,
+  options?: {
+    automatic?: boolean;
+    stage?: (stage: LoginStage) => void;
+    onAuthUrl?: (url: string, site: Site) => void;
+    mode?: "window" | "external";
+  },
+): Promise<boolean> {
   if (signal.aborted) return false;
   const desktop = window.cosmic?.openLogin;
   const browser = loopbackBrowser();
-  const cannotOpen = () => new Error(isChinese ? "无法打开默认浏览器，请确认系统的浏览器设置。" : "Check your default browser and try again.");
+  const cannotOpen = () => new Error(isChinese ? "无法弹出登录窗口，请尝试在默认浏览器中打开或复制登录链接。" : "Could not open the sign-in window. Try opening in your browser or copying the link.");
   if (!desktop && !browser) throw cannotOpen();
   const selected = await runLogin(api, {
-    site, signal, switching, automatic: options?.automatic === true, stage: options?.stage, chinese: isChinese,
+    site, signal, switching, automatic: options?.automatic === true, stage: options?.stage,
+    onAuthUrl: options?.onAuthUrl, chinese: isChinese,
     closed: () => false,
     navigate: browser ? (url, state) => {
       try { sessionStorage.setItem(pendingBrowserLogin, state); } catch { /* No persistent secret is required. */ }
@@ -59,11 +97,16 @@ export async function loginInBrowser(site: Site, signal: AbortSignal, switching 
     } : undefined,
     async open(url) {
       if (!desktop) throw cannotOpen();
-      try { await desktop(url); }
-      catch { throw cannotOpen(); }
+      try {
+        await desktop(url, options?.mode);
+      } catch (err) {
+        const msg = cleanDesktopIpcError(err);
+        throw new Error(msg || cannotOpen().message);
+      }
     },
   });
   if (!selected || selected === "navigating" || signal.aborted) return false;
+  void window.cosmic?.closeLoginWindow?.().catch(() => {});
   rememberSite(selected);
   return true;
 }

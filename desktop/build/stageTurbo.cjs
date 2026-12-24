@@ -13,7 +13,7 @@ function stageTurbo(appOutDir) {
   if (!fs.realpathSync(path.dirname(output)).startsWith(root + path.sep)) throw Error("Invalid resources path");
   const src = path.join(__dirname, "linux-wheels", file);
   const data = fs.readFileSync(src);
-  if (createHash("sha256").update(data).digest("hex") !== sha) throw Error("FreeToken package digest mismatch");
+  if (createHash("sha256").update(data).digest("hex") !== sha) throw Error("Cosmic Turbo runtime package digest mismatch");
   fs.mkdirSync(output, {recursive:true});
   if (fs.realpathSync(output) !== output) throw Error("Invalid wheel destination");
   const dst = path.join(output, file);

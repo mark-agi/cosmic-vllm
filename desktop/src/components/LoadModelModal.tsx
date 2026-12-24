@@ -48,33 +48,39 @@ const GPU_BLOCKED_MSG = "未检测到可用 GPU 加速环境，已阻止回退�
 
 const ENGINE_META: Record<string, { label: string; badge: string; desc: string; mode: PerformanceModeId }> = {
   cosmic_turbo: {
-    label: "极速模式",
-    badge: "持续生成优先",
+    label: "速度模式",
+    badge: "Cosmic 极速引擎",
     desc: "适合长文生成，短问答请对比首字用时",
     mode: "max_speed",
   },
   cosmic_compress: {
-    label: "中档模式",
-    badge: "专家缓存",
+    label: "适中模式",
+    badge: "Cosmic 均衡引擎",
     desc: "按需缓存常用专家，在显存与主存间分配权重",
     mode: "balanced",
   },
   cosmic_universe: {
-    label: "极致模式",
-    badge: "节省显存",
+    label: "压缩模式",
+    badge: "Cosmic 压缩引擎",
     desc: "适用于显存装不下的模型，速度取决于内存与传输带宽",
     mode: "memory_tier",
   },
+  cosmic_hyper: {
+    label: "极致模式",
+    badge: "Cosmic 专核引擎",
+    desc: "针对特定 GPU 架构调优的单卡极速核",
+    mode: "hyper_speed",
+  },
   standard: {
-    label: "llama.cpp 官方推理",
-    badge: "官方原生引擎",
-    desc: "官方 llama.cpp GGUF 引擎，支持全手动调参",
+    label: "兼容模式 · Cosmic 原生推理核",
+    badge: "兼容内核",
+    desc: "Cosmic 原生推理核，支持全手动调参",
     mode: "balanced",
   },
   vllm: {
-    label: "vLLM 官方推理",
-    badge: "官方高并发引擎",
-    desc: "官方 vLLM 引擎，支持 Safetensors 与多卡 TP/PP",
+    label: "并发模式 · Cosmic 并发推理核",
+    badge: "并发内核",
+    desc: "Cosmic 并发推理核，支持 Safetensors 与多卡并行",
     mode: "balanced",
   },
 };
@@ -112,7 +118,7 @@ export const LoadModelModal: React.FC<Props> = ({
   const [showLogs, setShowLogs] = useState(false);
   const [loadLogs, setLoadLogs] = useState<string[]>([]);
 
-  // Power-user Config state for 原装 llama.cpp & 原装 vLLM
+  // Power-user Config state for 兼容模式 & 并发模式
   const [stdNgl, setStdNgl] = useState<string>("99");
   const [stdNcmoe, setStdNcmoe] = useState<string>("");
   const [stdKv, setStdKv] = useState<string>("q4_0");
@@ -515,14 +521,15 @@ export const LoadModelModal: React.FC<Props> = ({
     const meta = ENGINE_META[eng.id] || { label: eng.name, badge: "", desc: eng.role, mode: "balanced" as PerformanceModeId };
     const estimate = plan?.mode_estimates?.[eng.id];
     const reason = disabledReason(eng) || (estimate?.available === false ? "当前配置不支持" : "");
-    const backend = backendName(active ? plan?.backend_driver : estimate?.backend_driver);
-    const shortChat = edition === "windows" && backend === "Strata" && eng.id === "cosmic_compress" &&
+    const driver = active ? plan?.backend_driver : estimate?.backend_driver;
+    const backend = backendName(driver);
+    const shortChat = edition === "windows" && driver === "compress_core" && eng.id === "cosmic_compress" &&
       /qwen3[.]6[-_ ]35b/i.test(selectedModel?.name || "");
-    const details = backend === "Strata" && eng.id === "cosmic_universe"
+    const details = driver === "compress_core" && eng.id === "cosmic_universe"
       ? "请求按 512 个 token 分块预填充，实际取决于核心版本"
       : shortChat ? "短问答优先试用，关注首字等待时间"
-      : backend === "KTransformers" ? "使用 CPU 与 GPU 分担混合专家模型"
-      : backend === "MLX" ? "使用 Apple 芯片与统一内存" : meta.desc;
+      : driver === "universe_core" ? "使用 CPU 与 GPU 分担混合专家模型"
+      : (driver === "cosmic_apple_mlx" || driver === "apple_mlx_core" || driver === "native_metal_core") ? "使用 Apple 芯片与统一内存" : meta.desc;
     const disabled = Boolean(reason);
 
     return (
@@ -889,7 +896,7 @@ export const LoadModelModal: React.FC<Props> = ({
                   {tierEngines.map(renderEngineButton)}
                 </div>
 
-                <div style={{ fontSize: 11.5, fontWeight: 700, color: "var(--ink-muted)", marginTop: 2 }}>官方原生推理引擎</div>
+                <div style={{ fontSize: 11.5, fontWeight: 700, color: "var(--ink-muted)", marginTop: 2 }}>兼容与并发推理内核</div>
                 <div style={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: 8 }}>
                   {baselineEngines.map(renderEngineButton)}
                 </div>
@@ -941,9 +948,9 @@ export const LoadModelModal: React.FC<Props> = ({
                   {plan && !launchError && (
                     <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                       {plan.estimated_tps_range && <span className="tag ok" style={{ fontFamily: "var(--font-mono)" }}>预计 {plan.estimated_tps_range}</span>}
-                      <span className="tag cyan">显存 {plan.vram_est_gib.toFixed(1)}/{plan.total_vram_gib.toFixed(0)}G</span>
-                      {!isApple && <span className="tag">内存 {plan.ram_est_gib.toFixed(1)}G</span>}
-                      <span className="tag">KV {plan.kv_managed_by_engine ? "由引擎管理" : "估算 " + plan.kv_type.toUpperCase()}</span>
+                      <span className="tag cyan">显存 {(plan.vram_est_gib ?? 0).toFixed(1)}/{(plan.total_vram_gib ?? 0).toFixed(0)}G</span>
+                      {!isApple && <span className="tag">内存 {(plan.ram_est_gib ?? 0).toFixed(1)}G</span>}
+                      <span className="tag">KV {plan.kv_managed_by_engine ? "由引擎管理" : "估算 " + (plan.kv_type || "q8_0").toUpperCase()}</span>
                       {plan.tensor_split && <span className="tag indigo">比例 {plan.tensor_split}</span>}
                     </div>
                   )}
@@ -963,7 +970,7 @@ export const LoadModelModal: React.FC<Props> = ({
                     (selectedModel?.has_mtp && plan?.backend_driver === "turbo_core")) && (
                     <label style={{ display: "flex", alignItems: "center", gap: 7, fontSize: 12, color: "var(--ink-secondary)", cursor: "pointer" }}>
                       <input type="checkbox" checked={speculative} onChange={(e) => setSpeculative(e.target.checked)} style={{ accentColor: "var(--accent)" }} />
-                      <span>{plan?.backend_driver === "compress_core" ? "由 Strata 自动选择投机解码"
+                      <span>{plan?.backend_driver === "compress_core" ? "由 Cosmic 均衡引擎自动选择加速解码"
                         : plan?.backend_driver === "cosmic_apple_mlx" ? "请求投机解码" : "启用 MTP 多词预测"}</span>
                     </label>
                   )}
@@ -986,12 +993,12 @@ export const LoadModelModal: React.FC<Props> = ({
                 </div>
               )}
 
-              {/* Power-user Config (原装 llama.cpp / 原装 vLLM) */}
+              {/* Power-user Config (兼容模式 / 并发模式) */}
               {!isTierEngine && (
                 <div className="glass-card" style={{ padding: "12px 14px", display: "flex", flexDirection: "column", gap: 9 }}>
                   <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, fontWeight: 700 }}>
                     <IconSliders size={13} />
-                    <span>{selectedEngine === "vllm" ? "vLLM 官方推理参数" : "llama.cpp 官方推理参数"}</span>
+                    <span>{selectedEngine === "vllm" ? "并发模式 · Cosmic 并发推理核参数" : "兼容模式 · Cosmic 原生推理核参数"}</span>
                   </div>
 
                   {selectedEngine === "standard" ? (

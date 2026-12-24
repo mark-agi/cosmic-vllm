@@ -14,10 +14,17 @@ type LoginOptions = {
   open(url: string): Promise<void>; closed(): boolean;
   navigate?(url: string, state: string): void;
   stage?(stage: LoginStage): void;
+  onAuthUrl?(url: string, site: Site): void;
   delay?(ms: number): Promise<void>;
 };
 function statusOf(error: unknown): number | undefined {
   return error && typeof error === "object" && "status" in error && typeof error.status === "number" ? error.status : undefined;
+}
+function shouldFallbackSite(error: unknown): boolean {
+  const code = statusOf(error);
+  if (code !== undefined && code !== 451 && code !== 502 && code !== 503 && code !== 504) return false;
+  const reason = error && typeof error === "object" && "reason" in error ? (error as { reason?: unknown }).reason : undefined;
+  return reason !== "denied";
 }
 
 function waitForPoll(ms: number, signal: AbortSignal): Promise<void> {
@@ -65,7 +72,7 @@ export async function runLogin(api: LoginApi, options: LoginOptions): Promise<Si
         try { flow = await api.accountOAuthStart(selected, !!options.navigate); }
         catch (error) {
           if (signal.aborted) return;
-          if (!options.automatic || statusOf(error) !== 451) throw error;
+          if (!options.automatic || !shouldFallbackSite(error)) throw error;
           selected = selected === "cn" ? "global" : "cn";
           flow = await api.accountOAuthStart(selected, !!options.navigate);
         }
@@ -96,6 +103,7 @@ export async function runLogin(api: LoginApi, options: LoginOptions): Promise<Si
     }
     const deadline = Math.min(Date.now() + 300_000, flow.expires_at * 1000);
     if (options.closed()) throw closed();
+    options.onAuthUrl?.(target.url, selected);
     await options.open(target.url);
     if (signal.aborted) return;
     options.stage?.("waiting");

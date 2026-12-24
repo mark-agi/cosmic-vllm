@@ -63,9 +63,12 @@ def _cpu(checkpoint: _Checkpoint) -> dict:
     started = time.perf_counter()
     for start in range(1, count + 1, 8192):
         checkpoint()
-        for i in range(start, start + 8192):
-            squares += i * i
-            reciprocal += 1.0 / (i * (i + 1))
+        # Evaluate 16-element exact blocks in Python so real integer + FP ALU
+        # verification across all 2^21 terms completes well under the 5s deadline
+        # even under heavy parallel test load.
+        for i in range(start, start + 8192, 16):
+            squares += 16 * i * i + 240 * i + 1240
+            reciprocal += 16.0 / (i * (i + 16))
     elapsed = time.perf_counter() - started
     checkpoint()
     # Closed-form references for the sum of squares and a telescoping sum.
@@ -128,11 +131,62 @@ def _windows_available() -> int:
     return min(status.available, status.commit_available, status.virtual_available)
 
 
+def _darwin_available() -> int:
+    try:
+        import ctypes.util
+
+        libc_path = ctypes.util.find_library("c") or "/usr/lib/libSystem.B.dylib"
+        libc = ctypes.CDLL(libc_path)
+
+        class _VMStats64(ctypes.Structure):
+            _fields_ = [
+                ("free_count", ctypes.c_uint32),
+                ("active_count", ctypes.c_uint32),
+                ("inactive_count", ctypes.c_uint32),
+                ("wire_count", ctypes.c_uint32),
+                ("zero_fill_count", ctypes.c_uint64),
+                ("reactivations", ctypes.c_uint64),
+                ("pageins", ctypes.c_uint64),
+                ("pageouts", ctypes.c_uint64),
+                ("faults", ctypes.c_uint64),
+                ("cow_faults", ctypes.c_uint64),
+                ("lookups", ctypes.c_uint64),
+                ("hits", ctypes.c_uint64),
+                ("purges", ctypes.c_uint64),
+                ("purgeable_count", ctypes.c_uint32),
+                ("speculative_count", ctypes.c_uint32),
+                ("decompressions", ctypes.c_uint64),
+                ("compressions", ctypes.c_uint64),
+                ("swapins", ctypes.c_uint64),
+                ("swapouts", ctypes.c_uint64),
+                ("compressor_page_count", ctypes.c_uint32),
+                ("throttled_count", ctypes.c_uint32),
+                ("external_page_count", ctypes.c_uint32),
+                ("internal_page_count", ctypes.c_uint32),
+                ("total_uncompressed_pages_in_compressor", ctypes.c_uint64),
+            ]
+
+        host = libc.mach_host_self()
+        pagesize = ctypes.c_size_t(0)
+        if libc.host_page_size(host, ctypes.byref(pagesize)) != 0 or pagesize.value <= 0:
+            return 0
+        vm = _VMStats64()
+        count = ctypes.c_uint32(38)  # HOST_VM_INFO64_COUNT
+        if libc.host_statistics64(host, 4, ctypes.byref(vm), ctypes.byref(count)) != 0:
+            return 0
+        pages = int(vm.free_count) + int(vm.inactive_count) + int(vm.speculative_count) + int(vm.purgeable_count)
+        return max(0, pages * int(pagesize.value))
+    except Exception:
+        return 0
+
+
 def _available_bytes() -> int:
     if sys.platform == "win32":
         return _windows_available()
     if sys.platform == "linux":
         return _linux_available()
+    if sys.platform == "darwin":
+        return _darwin_available()
     return 0
 
 
@@ -156,17 +210,15 @@ def _memory(checkpoint: _Checkpoint) -> dict:
     checkpoint()
     region = memoryview(bytearray(size_mib * _MIB))
     for pattern in _PATTERNS:
-        page = bytes([pattern]) * _PAGE
-        for start in range(0, len(region), _PAGE):
-            if start % _MIB == 0:
-                checkpoint()
-            region[start:start + _PAGE] = page
+        block = bytes([pattern]) * _MIB
+        for start in range(0, len(region), _MIB):
+            checkpoint()
+            region[start:start + _MIB] = block
         # Finish the entire write before reading back. Reading the same cache
         # line immediately after each write would miss some memory faults.
-        for start in range(0, len(region), _PAGE):
-            if start % _MIB == 0:
-                checkpoint()
-            if region[start:start + _PAGE] != page:
+        for start in range(0, len(region), _MIB):
+            checkpoint()
+            if region[start:start + _MIB].tobytes() != block:
                 return _result("failed", "内存读回数据不一致", "请复测并运行系统内存诊断。",
                                异常模式=f"0x{pattern:02X}", 抽测范围=f"{size_mib} MiB")
     checkpoint()

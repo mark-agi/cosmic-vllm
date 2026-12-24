@@ -28,7 +28,7 @@ GPU_PROFILES: dict[str, dict[str, Any]] = {
     "rtx_5070ti_16g": {"name": "RTX 5070 Ti 16G", "group": "消费级 / 魔改大显存", "vram_gib": 16, "bw_gbs": 896, "tflops": 220, "gpu_unlock": False, "note": "Blackwell 架构原生已全速解锁，无需 GPU Unlock"},
     "rtx_5080_16g": {"name": "RTX 5080 16G", "group": "消费级 / 魔改大显存", "vram_gib": 16, "bw_gbs": 960, "tflops": 270, "gpu_unlock": False, "note": "Blackwell 架构原生已全速解锁，无需 GPU Unlock"},
     "rtx_5090dv2_24g": {"name": "RTX 5090D v2 24G", "group": "消费级 / 魔改大显存", "vram_gib": 24, "bw_gbs": 1344, "tflops": 360, "gpu_unlock": False, "note": "Blackwell 架构原生支持 FP4/BF16，无需 GPU Unlock"},
-    "rtx_5090_32g": {"name": "RTX 5090 32G", "group": "消费级 / 魔改大显存", "vram_gib": 32, "bw_gbs": 1792, "tflops": 419, "gpu_unlock": False, "hyper_core": True, "note": "Blackwell 架构原生全速 + 支持 Linux 单卡极限专核"},
+    "rtx_5090_32g": {"name": "RTX 5090 32G", "group": "消费级 / 魔改大显存", "vram_gib": 32, "bw_gbs": 1792, "tflops": 419, "gpu_unlock": False, "hyper_core": True, "note": "Blackwell 架构原生全速 + 支持 Linux 极致模式专核"},
     # --- Enterprise & Data Center GPUs ---
     "tesla_t4_16g": {"name": "Tesla T4 16G", "group": "数据中心 / 企业级", "vram_gib": 16, "bw_gbs": 320, "tflops": 65, "gpu_unlock": False, "note": "Turing 数据中心卡，推荐 FP16 / INT8 推理"},
     "tesla_p100_16g": {"name": "Tesla P100 16G", "group": "数据中心 / 企业级", "vram_gib": 16, "bw_gbs": 732, "tflops": 21, "gpu_unlock": False, "note": "Pascal 架构不支持 BF16，推荐 FP16"},
@@ -53,14 +53,14 @@ GPU_PROFILES: dict[str, dict[str, Any]] = {
     "b200_192g": {"name": "NVIDIA B200 192G", "group": "数据中心 / 企业级", "vram_gib": 192, "bw_gbs": 8000, "tflops": 2250, "gpu_unlock": False},
     # --- Apple Silicon Unified Memory (macOS arm64 · Metal) ---
     "apple_m1_8g": {"name": "Apple M1 8G 统一内存", "group": "Apple Silicon (统一内存)", "vram_gib": 8, "bw_gbs": 68, "tflops": 2.6, "gpu_unlock": False, "unified_memory": True, "note": "CPU 和 GPU 共享统一内存，实际速度受核心数和后台负载影响"},
-    "apple_m1_16g": {"name": "Apple M1 16G 统一内存", "group": "Apple Silicon (统一内存)", "vram_gib": 16, "bw_gbs": 68, "tflops": 2.6, "gpu_unlock": False, "unified_memory": True, "note": "Apple M1 · 68 GB/s 带宽 · 支持 Cosmic 苹果极速模式"},
+    "apple_m1_16g": {"name": "Apple M1 16G 统一内存", "group": "Apple Silicon (统一内存)", "vram_gib": 16, "bw_gbs": 68, "tflops": 2.6, "gpu_unlock": False, "unified_memory": True, "note": "Apple M1 · 68 GB/s 带宽 · 支持 Cosmic 苹果速度模式"},
     "apple_m2_8g": {"name": "Apple M2 8G 统一内存", "group": "Apple Silicon (统一内存)", "vram_gib": 8, "bw_gbs": 100, "tflops": 3.6, "gpu_unlock": False, "unified_memory": True, "note": "CPU 和 GPU 共享统一内存，实际速度受核心数和后台负载影响"},
     "apple_m2_16g": {"name": "Apple M2 16G 统一内存", "group": "Apple Silicon (统一内存)", "vram_gib": 16, "bw_gbs": 100, "tflops": 3.6, "gpu_unlock": False, "unified_memory": True, "note": "CPU 和 GPU 共享统一内存，实际速度受核心数和后台负载影响"},
-    "apple_m2_24g": {"name": "Apple M2 24G 统一内存", "group": "Apple Silicon (统一内存)", "vram_gib": 24, "bw_gbs": 100, "tflops": 3.6, "gpu_unlock": False, "unified_memory": True, "note": "Apple M2 · 100 GB/s 带宽 · 支持 Cosmic 苹果极速模式"},
+    "apple_m2_24g": {"name": "Apple M2 24G 统一内存", "group": "Apple Silicon (统一内存)", "vram_gib": 24, "bw_gbs": 100, "tflops": 3.6, "gpu_unlock": False, "unified_memory": True, "note": "Apple M2 · 100 GB/s 带宽 · 支持 Cosmic 苹果速度模式"},
     "apple_m3_8g": {"name": "Apple M3 8G 统一内存", "group": "Apple Silicon (统一内存)", "vram_gib": 8, "bw_gbs": 100, "tflops": 4.1, "gpu_unlock": False, "unified_memory": True, "note": "CPU 和 GPU 共享统一内存，实际速度受核心数和后台负载影响"},
     "apple_m3_16g": {"name": "Apple M3 16G 统一内存", "group": "Apple Silicon (统一内存)", "vram_gib": 16, "bw_gbs": 100, "tflops": 4.1, "gpu_unlock": False, "unified_memory": True, "note": "CPU 和 GPU 共享统一内存，实际速度受核心数和后台负载影响"},
-    "apple_m3_24g": {"name": "Apple M3 24G 统一内存", "group": "Apple Silicon (统一内存)", "vram_gib": 24, "bw_gbs": 100, "tflops": 4.1, "gpu_unlock": False, "unified_memory": True, "note": "Apple M3 · 100 GB/s 带宽 · 支持 Cosmic 苹果极速模式"},
-    "apple_m4_16g": {"name": "Apple M4 16G 统一内存", "group": "Apple Silicon (统一内存)", "vram_gib": 16, "bw_gbs": 120, "tflops": 4.6, "gpu_unlock": False, "unified_memory": True, "note": "Apple M4 · 120 GB/s 带宽 · 推荐 1.5B–8B 4-bit 苹果极速模式"},
+    "apple_m3_24g": {"name": "Apple M3 24G 统一内存", "group": "Apple Silicon (统一内存)", "vram_gib": 24, "bw_gbs": 100, "tflops": 4.1, "gpu_unlock": False, "unified_memory": True, "note": "Apple M3 · 100 GB/s 带宽 · 支持 Cosmic 苹果速度模式"},
+    "apple_m4_16g": {"name": "Apple M4 16G 统一内存", "group": "Apple Silicon (统一内存)", "vram_gib": 16, "bw_gbs": 120, "tflops": 4.6, "gpu_unlock": False, "unified_memory": True, "note": "Apple M4 · 120 GB/s 带宽 · 推荐 1.5B–8B 4-bit 苹果速度模式"},
     "apple_m4_32g": {"name": "Apple M4 32G 统一内存", "group": "Apple Silicon (统一内存)", "vram_gib": 32, "bw_gbs": 120, "tflops": 4.6, "gpu_unlock": False, "unified_memory": True, "note": "CPU 和 GPU 共享统一内存，实际速度受核心数和后台负载影响"},
     "apple_m4_24g": {"name": "Apple M4 24G 统一内存", "group": "Apple Silicon (统一内存)", "vram_gib": 24, "bw_gbs": 120, "tflops": 4.6, "gpu_unlock": False, "unified_memory": True, "note": "Apple M4 24G · 120 GB/s 带宽 · 流畅运行 8B–30B 4-bit 稀疏模型"},
     "apple_m4_pro_48g": {"name": "Apple M4 Pro 48G 统一内存", "group": "Apple Silicon (统一内存)", "vram_gib": 48, "bw_gbs": 273, "tflops": 9.2, "gpu_unlock": False, "unified_memory": True, "note": "273 GB/s 高带宽统一内存 · 35B MoE 极速满血推理"},
@@ -77,16 +77,60 @@ QUANT_MULTIPLIERS: dict[str, dict[str, Any]] = {
     "fp16": {"label": "FP16 原生无损 (16-bit)", "bytes_per_param": 2.04, "kv_bytes_per_tok_factor": 1.00},
 }
 
-# Inference engine modes exposed to the Calculator UI
+# Inference engine modes exposed to the Calculator UI (Frozen Canonical Taxonomy)
 INFERENCE_MODES: dict[str, dict[str, Any]] = {
-    "auto": {"label": "智能推荐 (自动匹配)", "short": "智能推荐", "note": "按容量估算，实际能否加载还需检查模型格式与引擎兼容性"},
-    "cosmic_turbo": {"label": "超极速模式", "short": "超极速模式", "note": "优先持续生成，首字用时需实测"},
-    "cosmic_compress": {"label": "适中模式", "short": "适中模式", "note": "优先短问答和专家缓存，实际精度取决于后端"},
-    "cosmic_universe": {"label": "超级压缩模式", "short": "超级压缩模式", "note": "降低预填充批量，实际节省量视模型而定"},
-    "standard": {"label": "llama.cpp 官方推理", "short": "llama.cpp 官方", "note": "原生 GGUF 自动分层对照"},
-    "vllm": {"label": "vLLM 官方推理", "short": "vLLM 官方", "note": "官方高并发引擎对照，支持多卡张量并行 TP"},
-    "cosmic_hyper": {"label": "单卡极限工具 (V100/5090)", "short": "单卡极限", "note": "Linux 工具箱可选单卡硬件加速工具"},
+    "auto": {"label": "智能推荐 (自动匹配)", "short": "智能推荐", "display_name": "Cosmic 智能调度", "note": "按容量估算，实际能否加载还需检查模型格式与引擎兼容性"},
+    "cosmic_turbo": {"label": "速度模式", "short": "速度模式", "display_name": "Cosmic 极速引擎", "note": "全显存高速解码 + 投机加速与连续批处理"},
+    "cosmic_compress": {"label": "适中模式", "short": "适中模式", "display_name": "Cosmic 均衡引擎", "note": "动态热专家缓存 + KV 压缩，兼顾显存与交互速度"},
+    "cosmic_universe": {"label": "压缩模式", "short": "压缩模式", "display_name": "Cosmic 压缩引擎", "note": "极限显存/内存协同分层与大参数 MoE 加速"},
+    "cosmic_hyper": {"label": "极致模式", "short": "极致模式", "display_name": "Cosmic 专核引擎", "note": "Linux 架构专调单卡超高速专核 (V100 / SM120)"},
+    "standard": {"label": "兼容模式", "short": "兼容模式", "display_name": "Cosmic 原生推理核", "note": "开放全手动分层/KV 参数与基准对照"},
+    "vllm": {"label": "并发模式", "short": "并发模式", "display_name": "Cosmic 并发推理核", "note": "高并发全显存 Safetensors 多卡张量/流水线并行"},
 }
+
+INFERENCE_MODE_ALIASES: dict[str, str] = {
+    "auto": "auto",
+    "智能推荐": "auto",
+    "cosmic_turbo": "cosmic_turbo",
+    "max_speed": "cosmic_turbo",
+    "速度模式": "cosmic_turbo",
+    "极速模式": "cosmic_turbo",
+    "超极速模式": "cosmic_turbo",
+    "freetoken": "cosmic_turbo",
+    "cosmic_compress": "cosmic_compress",
+    "balanced": "cosmic_compress",
+    "适中模式": "cosmic_compress",
+    "中档模式": "cosmic_compress",
+    "strata": "cosmic_compress",
+    "cosmic_universe": "cosmic_universe",
+    "memory_tier": "cosmic_universe",
+    "压缩模式": "cosmic_universe",
+    "超级压缩模式": "cosmic_universe",
+    "ktransformers": "cosmic_universe",
+    "kt": "cosmic_universe",
+    "cosmic_hyper": "cosmic_hyper",
+    "hyper_speed": "cosmic_hyper",
+    "极致模式": "cosmic_hyper",
+    "单卡极限": "cosmic_hyper",
+    "单卡极限工具": "cosmic_hyper",
+    "ninfer": "cosmic_hyper",
+    "ninfer-v100": "cosmic_hyper",
+    "standard": "standard",
+    "兼容模式": "standard",
+    "llamacpp": "standard",
+    "llama.cpp": "standard",
+    "vllm": "vllm",
+    "并发模式": "vllm",
+}
+
+
+def normalize_inference_mode(raw: str | None) -> str:
+    if not raw:
+        return "auto"
+    key = str(raw).strip().lower()
+    if key in INFERENCE_MODES:
+        return key
+    return INFERENCE_MODE_ALIASES.get(key, INFERENCE_MODE_ALIASES.get(str(raw).strip(), "auto"))
 
 # Strictly ascending model parameter catalog from 0.5B all the way to 3000B
 # Paired Dense + MoE coverage across parameter tiers for side-by-side comparison
@@ -220,9 +264,7 @@ def estimate_hardware_performance(
     arch_f = str(arch_filter or "all").strip().lower()
     if arch_f not in ("all", "dense", "moe"):
         arch_f = "all"
-    mode_req = str(inference_mode or "auto").strip().lower()
-    if mode_req not in INFERENCE_MODES:
-        mode_req = "auto"
+    mode_req = normalize_inference_mode(inference_mode)
 
     ram_bw = _ram_bandwidth_gbs(ram_gen, ch_int)
     ram_eff_base = max(6.0, round(ram_bw * 0.78, 1))
@@ -384,13 +426,13 @@ def estimate_hardware_performance(
                 if profile == "standard":
                     eff_gpu_bw = vram_bw * (0.62 if not is_moe else 0.54)
                     t_kernel = (0.0046 if is_base_apple else 0.0030) if not is_moe else (0.0058 if is_base_apple else 0.0038)
-                    mode_label = "llama.cpp 官方推理"
+                    mode_label = "兼容模式"
                 else:
-                    # Apple ecosystem best mode (unifies MLX + auto KV compression + continuous batching)
+                    # Apple ecosystem best mode (auto KV compression + continuous batching)
                     q_bw_eff = 0.76 if q_key == "q4" else (0.72 if q_key == "q8" else 0.68)
                     eff_gpu_bw = vram_bw * (q_bw_eff if not is_moe else 0.65)
                     t_kernel = (0.0038 if is_base_apple else 0.0024) if not is_moe else (0.0048 if is_base_apple else 0.0032)
-                    mode_label = "超极速模式"
+                    mode_label = "速度模式"
                 t_weights = active_read_gb / max(eff_gpu_bw, 20.0)
                 t_kv = kv_read_gb / max(vram_bw * 0.68, 20.0) + attn_pen
                 single_tps = (1.0 / max(t_weights + t_kv + t_kernel, 0.0024)) * desktop_margin
@@ -414,34 +456,32 @@ def estimate_hardware_performance(
                 single_tps = (1.0 / max(t_weights + t_kv + t_kernel, 0.0020)) * full_vram_spec
 
                 if profile == "cosmic_compress":
-                    # On Volta sm_70, FP32-BLAS safe compression path runs ~0.78x of pure-VRAM llama.cpp; ~0.97x on Ampere/Ada
+                    # On Volta sm_70, FP32-BLAS safe compression path runs ~0.78x of pure-VRAM native; ~0.97x on Ampere/Ada
                     single_tps *= (0.78 if gpu.get("volta_revive") else 0.97)
                     mode_label = "适中模式"
                 elif profile == "cosmic_hyper":
                     if gpu.get("hyper_core") and not is_unified:
-                        # Calibrated against community V100-32G ninfer-v100 single-stream measurements (~65-100 tok/s on 27B NVFP4)
                         hyper_gain = 1.78 if (not is_moe and q_key in ("q2", "q4") and params_b <= 36) else (1.18 if is_moe else 1.15)
                         single_tps *= hyper_gain
-                        mode_label = "单卡极限工具"
+                        mode_label = "极致模式"
                     else:
                         single_tps *= 1.05
-                        mode_label = "单卡极限工具 (需 V100 32G / 5090)"
+                        mode_label = "极致模式 (需 V100 32G / 5090)"
                 elif profile == "cosmic_universe":
                     single_tps *= 0.95
-                    mode_label = "超级压缩模式"
+                    mode_label = "压缩模式"
                 elif profile == "standard":
-                    mode_label = "llama.cpp 官方推理"
+                    mode_label = "兼容模式"
                 elif profile == "vllm":
-                    # Calibrated on real V100-16G: vLLM + Volta layer (XFORMERS + FP16 + enforce-eager, no Marlin INT4) runs ~0.50x of Q4 llama.cpp
                     single_tps *= (0.50 if gpu.get("volta_revive") else 1.04)
-                    mode_label = "vLLM 官方推理"
+                    mode_label = "并发模式"
                 elif profile == "cosmic_turbo":
                     # Volta sm_70 lacks native Ada/Ampere MTP CUDA-graph turbo kernel; cap pure-VRAM MTP uplift realistically
                     if gpu.get("volta_revive") and full_vram_spec > 1.0:
                         single_tps /= full_vram_spec
-                    mode_label = "超极速模式"
+                    mode_label = "速度模式"
                 else:
-                    mode_label = "vLLM 官方推理" if (req_conc >= 4 and not gpu.get("volta_revive")) else "超极速模式"
+                    mode_label = "并发模式" if (req_conc >= 4 and not gpu.get("volta_revive")) else "速度模式"
 
             prefill_tps = (total_tflops * (24.0 if is_unified else 12.2) * (1.0 if not is_moe else 1.40)) / max(active_gib / 15.0, 0.35)
             if profile == "vllm":
@@ -497,7 +537,7 @@ def estimate_hardware_performance(
                 kv_bw = (vram_bw * 0.48) if vram_kv_alloc >= kv_per_stream_gib else ram_eff
                 t_kv = (kv_read_gib * 0.70 * GIB_TO_GB) / max(kv_bw, 6.0) + attn_pen
                 single_tps = 1.0 / max(t_gpu + t_miss + t_pcie + t_kv + 0.0085, 0.0030)
-                mode_label = "llama.cpp 官方推理 (静态分层)"
+                mode_label = "兼容模式 (静态分层)"
             elif eff_mode_moe in ("cosmic_compress", "cosmic_universe"):
                 static_hit = min(0.95, 0.08 + 0.85 * (cov ** 0.72))
                 # High active-param giant MoE (e.g. 235B-A22B, 671B-A37B) touches more distinct experts per token -> slightly lower LRU locality
@@ -529,7 +569,7 @@ def estimate_hardware_performance(
                 raw_tps = 1.0 / max(t_gpu + t_miss + t_pcie + t_kv + 0.0033, 0.0022)
                 eff_spec = 1.0 + (spec["spec_mult"] - 1.0) * (0.44 + 0.72 * (hit ** 1.05))
                 single_tps = raw_tps * eff_spec
-                mode_label = "超极速模式"
+                mode_label = "极致模式" if eff_mode_moe == "cosmic_hyper" else "速度模式"
 
             prefill_tps = (total_tflops * 7.8) * (0.38 + 0.62 * hit) * pcie_prefill_factor / (1.0 + 0.0018 * max(0, ctx_k - 16))
             max_conc = max(1, min(64, int(math.floor(kv_total_pool_budget / kv_per_stream_gib))))
@@ -552,14 +592,18 @@ def estimate_hardware_performance(
                 mode_label = "适中模式"
             elif profile == "cosmic_turbo":
                 single_tps *= 1.02
-                mode_label = "超极速模式"
+                mode_label = "速度模式"
             elif profile == "cosmic_universe":
-                mode_label = "超级压缩模式"
+                mode_label = "压缩模式"
             elif profile == "standard":
                 single_tps *= 0.94
-                mode_label = "llama.cpp 官方推理"
+                mode_label = "兼容模式"
+            elif profile == "cosmic_hyper":
+                mode_label = "极致模式"
+            elif profile == "vllm":
+                mode_label = "并发模式"
             else:
-                mode_label = "适中模式" if size_gib > usable_vram else "超极速模式"
+                mode_label = "适中模式" if size_gib > usable_vram else "速度模式"
             prefill_tps = total_tflops * (5.2 if size_gib <= usable_vram else 3.8 * gpu_frac) * pcie_prefill_factor / (1.0 + 0.0022 * max(0, ctx_k - 16))
             max_conc = max(1, min(32, int(math.floor(kv_total_pool_budget / kv_per_stream_gib))))
             loadable_ctx_k = min(spec["max_ctx_k"], max(2, int(kv_total_pool_budget / max(kv_per_1k_gib, 0.005))))
@@ -745,8 +789,8 @@ def estimate_hardware_performance(
             if c_cur["status"] == "insufficient":
                 if mode_req == "vllm":
                     verdict = (
-                        f"原装 vLLM 要求权重+KV 完整装入显存/统一内存（需 {round(c_size + c_cur['kv_cache_gib'], 1)} GiB > 可用 {round(usable_vram, 1)} GiB）。"
-                        f"当前纯装最高约 {max_vram_only_b:g}B；切换巨模档/均衡档可利用系统内存混跑最高约 {max_pool_b:g}B。"
+                        f"并发模式（Cosmic 并发推理核）要求权重+KV 完整装入显存/统一内存（需 {round(c_size + c_cur['kv_cache_gib'], 1)} GiB > 可用 {round(usable_vram, 1)} GiB）。"
+                        f"当前纯装最高约 {max_vram_only_b:g}B；切换压缩模式/适中模式可利用系统内存混跑最高约 {max_pool_b:g}B。"
                     )
                 else:
                     verdict = (
@@ -859,6 +903,6 @@ def estimate_hardware_performance(
                 for k, v in GPU_PROFILES.items()
             ],
             "quants": [{"id": k, "label": v["label"]} for k, v in QUANT_MULTIPLIERS.items()],
-            "modes": [{"id": k, "label": v["label"], "short": v["short"], "note": v["note"]} for k, v in INFERENCE_MODES.items()],
+            "modes": [{"id": k, "label": v["label"], "short": v["short"], "display_name": v["display_name"], "note": v["note"]} for k, v in INFERENCE_MODES.items()],
         },
     }

@@ -149,23 +149,28 @@ def test_windows_ft_local_only(managed, monkeypatch):
     assert "Windows" in info["message"]
 
 
-@pytest.mark.parametrize("mode", ["cosmic_compress", "cosmic_universe"])
-def test_strata_reinstall_on_old_managed_release_only(managed, monkeypatch, mode):
+def test_strata_reinstall_on_old_managed_release_only(managed, monkeypatch):
     root = managed / "compress"
     controller = strata(root, "0.1.59")
     assert rt.dedicated_ready(str(controller))
     immediate(monkeypatch)
     called = []
     monkeypatch.setattr(rt, "_install_cosmic_compress_dedicated", lambda *args: called.append(args))
-    assert rt.dedicated_update_info(mode, str(controller))["update_available"]
-    rt.install_engine_async(mode, config.CosmicConfig())
+    assert rt.dedicated_update_info("cosmic_compress", str(controller))["update_available"]
+    rt.install_engine_async("cosmic_compress", config.CosmicConfig())
     assert called and called[0][0] == root
     for version in (rt._STRATA_RELEASE, "0.1.100"):
         strata(root, version)
-        info = rt.dedicated_update_info(mode, str(controller))
+        info = rt.dedicated_update_info("cosmic_compress", str(controller))
         assert info["installed_version"] == version and not info["update_available"]
-        assert rt.install_engine_async(mode, config.CosmicConfig())["state"]["status"] == "completed"
+        assert rt.install_engine_async("cosmic_compress", config.CosmicConfig())["state"]["status"] == "completed"
     assert len(called) == 1
+
+    # Linux cosmic_universe uses independent _install_cosmic_universe_dedicated
+    uni_calls = []
+    monkeypatch.setattr(rt, "_install_cosmic_universe_dedicated", lambda *args: uni_calls.append(args))
+    r_uni = rt.install_engine_async("cosmic_universe", config.CosmicConfig())
+    assert r_uni["state"]["status"] == "completed" and uni_calls and uni_calls[0][0] == managed / "universe"
 
 
 def test_bad_strata_metadata_does_not_break_listing(managed):

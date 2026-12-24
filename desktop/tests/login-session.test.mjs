@@ -32,22 +32,46 @@ for (const site of ["cn","global"]) {
     trial.control.abort();
     assert.ok(!trial.seen.includes("cancel"));
   });
-  test(site+" retries once on a regional refusal before opening a fresh login",async()=>{
-    const alternate=site==="cn"?"global":"cn";
-    const t = fixture({async accountOAuthStart(candidate) {
-      t.seen.push(candidate); if(candidate===site)throw fault(451);return ticket(candidate);
-    }},{site});
-    assert.equal(await t.login(),alternate);
-    assert.deepEqual(t.seen,["connecting",site,alternate,"open:"+hosts[alternate],"waiting","check"]);
-  });
+  for (const status of [451, 502, 503, 504, undefined]) {
+    test(site + " retries once on status " + status + " before opening a fresh login", async () => {
+      const alternate = site === "cn" ? "global" : "cn";
+      const t = fixture({
+        async accountOAuthStart(candidate) {
+          t.seen.push(candidate);
+          if (candidate === site) throw fault(status);
+          return ticket(candidate);
+        },
+      }, { site });
+      assert.equal(await t.login(), alternate);
+      assert.deepEqual(t.seen, ["connecting", site, alternate, "open:" + hosts[alternate], "waiting", "check"]);
+    });
+  }
 }
-for (const status of [400,401,403,404,408,429,500,502,503,504,undefined]) {
+for (const status of [400,401,403,404,408,429,500]) {
   test("no site switch for status "+status,async()=>{
     const t=fixture({async accountOAuthStart(site){t.seen.push(site);throw fault(status);}});
-    await assert.rejects(t.login(),e=>!e.message.includes("expose") && (status!==504||/timed out/.test(e.message)));
+    await assert.rejects(t.login(),e=>!e.message.includes("expose"));
     assert.deepEqual(t.seen,["connecting","cn"]);
   });
 }
+test("no site switch on explicit denial (502 denied)", async () => {
+  const t = fixture({ async accountOAuthStart(site) { t.seen.push(site); throw fault(502, "denied"); } });
+  await assert.rejects(t.login(), /declined/);
+  assert.deepEqual(t.seen, ["connecting", "cn"]);
+});
+test("falls back once and reports timeout when both sites fail with 504", async () => {
+  const t = fixture({ async accountOAuthStart(site) { t.seen.push(site); throw fault(504); } });
+  await assert.rejects(t.login(), /timed out/);
+  assert.deepEqual(t.seen, ["connecting", "cn", "global"]);
+});
+test("emits onAuthUrl before opening login window", async () => {
+  const emitted = [];
+  const t = fixture({}, { onAuthUrl: (url, site) => emitted.push([site, url]) });
+  assert.equal(await t.login(), "cn");
+  assert.equal(emitted.length, 1);
+  assert.equal(emitted[0][0], "cn");
+  assert.ok(emitted[0][1].startsWith(hosts.cn + "/sign-in?"));
+});
 for (const switching of [true,false]) {
   test("manual account operation keeps selected site "+switching,async()=>{
     const fail=async site=>{t.seen.push(site);throw fault(451);};

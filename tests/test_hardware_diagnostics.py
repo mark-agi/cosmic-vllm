@@ -40,7 +40,13 @@ def wait_for(fetch, expected="completed"):
 
 @pytest.fixture
 def probes(monkeypatch):
+    from cosmicvllm import gpu_checks, psu_stress
     monkeypatch.setattr(jobs, "platform", SimpleNamespace(system=lambda: "Linux"))
+    psu_mock = Mock(return_value=report())
+    gpu_mock = Mock(return_value=report("skipped"))
+    monkeypatch.setattr(psu_stress, "psu_stress_check", psu_mock)
+    monkeypatch.setattr(gpu_checks, "run_check", gpu_mock)
+    monkeypatch.setattr(gpu_checks, "run_multi_gpu_check", gpu_mock)
     fake = SimpleNamespace(
         cpu_check=Mock(return_value=report()), memory_check=Mock(return_value=report()),
         disk_check=Mock(return_value=report()), _local_directory=Mock(return_value=True),
@@ -48,6 +54,8 @@ def probes(monkeypatch):
     )
     for name, value in vars(fake).items():
         monkeypatch.setattr(jobs, name, value)
+    fake.psu_stress_check = psu_mock
+    fake.gpu_check = gpu_mock
     return fake
 
 
@@ -142,15 +150,19 @@ def test_restore_during_and_after_run_coalesces_health_and_uses_configured_folde
     second = local(app)
     try:
         assert entered.wait(2)
-        assert start["steps"] == ["cpu", "memory", "health", "disk", "board"]
-        assert start["state"] == "running" and start["current"] == "cpu"
+        assert start["steps"] == ["dcgm", "gpu_burn", "memory", "cpu", "psu", "health", "disk", "board"]
+        assert start["state"] == "running" and start["current"] in ("dcgm", "cpu")
         assert second.get(URL).json()["id"] == start["id"]
         assert second.post(URL, json={"scope": "disk"}).status_code == 409
     finally:
         release.set()
     finished = wait_for(lambda: second.get(URL).json())
     assert [r["key"] for r in finished["results"]] == start["steps"]
-    assert all(r["elapsed_ms"] >= 0 and r["status"] == "passed" for r in finished["results"])
+    assert all(
+        r["elapsed_ms"] >= 0
+        and (r["status"] == "skipped" if r["key"] in ("dcgm", "gpu_burn") else r["status"] == "passed")
+        for r in finished["results"]
+    )
     probes.read_health.assert_called_once_with()
     assert probes.disk_check.call_args.args[1] == (tmp_path / "models" if volume == "models" else tmp_path)
     saved = local(app).get(URL)
@@ -176,8 +188,8 @@ def test_stop_is_idempotent_while_stopping_stale_id_cannot_interrupt_next_job(ap
     finally:
         release.set()
     done = wait_for(lambda: client.get(URL).json(), "cancelled")
-    assert done["results"] == []
-    assert not probes.disk_check.called and not probes.memory_check.called
+    assert all(r["key"] in ("dcgm", "gpu_burn", "memory") for r in done["results"])
+    assert not probes.psu_stress_check.called and not probes.disk_check.called
     probes.read_health.assert_called_once_with()
     assert client.post(URL, json={"scope": "memory"}).status_code == 200
     assert wait_for(lambda: client.get(URL).json())["steps"] == ["memory"]
@@ -222,13 +234,13 @@ def test_one_winner_for_competing_starts_and_shutdown_stops_followup_steps(tmp_p
         winner, = [i for i, job in enumerate(starts) if job]
         starts[winner]["steps"].clear()
         snapshot = instance.snapshot(winner)
-        assert snapshot["steps"][0] == "cpu"
+        assert snapshot["steps"][0] == "dcgm"
         assert instance.snapshot((winner + 1) % count) == {"state": "idle"}
         instance.close()
     finally:
         release.set()
     wait_for(lambda: instance.snapshot(winner), "cancelled")
-    assert probes.cpu_check.call_count == 1 and not probes.memory_check.called
+    assert probes.cpu_check.call_count == 1 and not probes.psu_stress_check.called and not probes.disk_check.called
 
 
 @pytest.mark.parametrize("status", ["warning", "failed"])
@@ -272,7 +284,9 @@ def test_probe_error_is_sanitized_and_does_not_end_others(app, probes):
     assert client.post(URL, json={}).status_code == 200
     saved = wait_for(lambda: client.get(URL).json())
     assert "sensitive-local-folder" not in str(saved)
-    assert [row["status"] for row in saved["results"]] == ["passed", "skipped", "passed", "passed", "passed"]
+    assert [row["status"] for row in saved["results"]] == [
+        "skipped", "skipped", "skipped", "passed", "passed", "passed", "passed", "passed"
+    ]
 
 
 def test_start_error_sanitized_and_retryable(app, monkeypatch, probes):
@@ -289,7 +303,7 @@ def test_start_error_sanitized_and_retryable(app, monkeypatch, probes):
 
 
 def test_unsupported_os_returns_controlled_response(app, probes, monkeypatch):
-    monkeypatch.setattr(jobs.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(jobs.platform, "system", lambda: "FreeBSD")
     client = local(app)
     assert client.post(URL, json={}).status_code == 400
     assert client.get(URL).json() == {"state": "idle"}

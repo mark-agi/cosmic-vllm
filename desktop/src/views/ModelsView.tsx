@@ -3,8 +3,8 @@ import { LoadTiming } from "../components/LoadTiming";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import gsap from "gsap";
 import { useGSAP } from "@gsap/react";
-import { api, formatEngineLabel } from "../lib/api";
-import type { AppEdition, HardwareSnapshot, LocalModel, MachineScanResult, MediaModelItem, MediaStudioStatus, RuntimeStatus } from "../types";
+import { api, fmtBytes, formatEngineLabel } from "../lib/api";
+import type { AppEdition, DownloadTask, HardwareSnapshot, LocalModel, MachineScanResult, MediaModelItem, MediaStudioStatus, RuntimeStatus } from "../types";
 import {
   IconArrowUpRight,
   IconAvatar,
@@ -32,7 +32,9 @@ interface Props {
   modelDirs: string[];
   hardware: HardwareSnapshot | null;
   runtime: RuntimeStatus | null;
+  downloads?: DownloadTask[];
   onRefresh: () => void;
+  onRefreshDownloads?: () => void;
   onLoadModelClick: (modelId: string) => void;
   onEject: () => void;
   onOpenMediaTab?: (subTab: "image" | "video" | "speech" | "avatar" | "engines") => void;
@@ -52,7 +54,9 @@ export const ModelsView: React.FC<Props> = ({
   modelDirs,
   hardware,
   runtime,
+  downloads = [],
   onRefresh,
+  onRefreshDownloads,
   onLoadModelClick,
   onEject,
   onOpenMediaTab,
@@ -62,6 +66,7 @@ export const ModelsView: React.FC<Props> = ({
   const [query, setQuery] = useState("");
   const [modality, setModality] = useState<VaultModality>("all");
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [retryingGroupKey, setRetryingGroupKey] = useState<string | null>(null);
   const [error, setError] = useState("");
   const [mediaSt, setMediaSt] = useState<MediaStudioStatus | null>(null);
   const [mediaBusyId, setMediaBusyId] = useState<string | null>(null);
@@ -145,10 +150,10 @@ export const ModelsView: React.FC<Props> = ({
     if (!q) return models;
     return models.filter(
       (m) =>
-        m.name.toLowerCase().includes(q) ||
-        m.quant.toLowerCase().includes(q) ||
-        m.params.toLowerCase().includes(q) ||
-        m.format.toLowerCase().includes(q),
+        (m.name || "").toLowerCase().includes(q) ||
+        (m.quant || "").toLowerCase().includes(q) ||
+        (m.params || "").toLowerCase().includes(q) ||
+        (m.format || "").toLowerCase().includes(q),
     );
   }, [models, query]);
 
@@ -207,8 +212,8 @@ export const ModelsView: React.FC<Props> = ({
           {hardware && (
             <span className="tag cyan" style={{ height: 32, padding: "0 12px" }}>
               {edition === "macos" || hardware.is_apple_silicon
-                ? `统一内存 ${hardware.ram.total_gib.toFixed(0)}G`
-                : `显存 ${assignedVramGiB(hardware).toFixed(0)}G · 内存 ${hardware.ram.total_gib.toFixed(0)}G`}
+                ? `统一内存 ${(hardware.ram?.total_gib ?? 0).toFixed(0)}G`
+                : `显存 ${assignedVramGiB(hardware).toFixed(0)}G · 内存 ${(hardware.ram?.total_gib ?? 0).toFixed(0)}G`}
             </span>
           )}
           <button type="button" className="btn btn-primary" disabled={machineScanning} onClick={handleMachineScan}>
@@ -339,6 +344,112 @@ export const ModelsView: React.FC<Props> = ({
         {error && <div className="tag danger" style={{ alignSelf: "flex-start" }}>{error}</div>}
       </div>
 
+      {/* Unified Multi-Shard Download Progress & Single-Click Retry Banner */}
+      {(() => {
+        const grouped = new Map<string, { key: string; groupId: string; title: string; tasks: DownloadTask[] }>();
+        for (const t of downloads) {
+          if (t.status === "completed") continue;
+          const key = t.group_id ? `group:${t.group_id}` : `repo:${t.source || "hub"}:${t.repo_id || t.filename || t.id}`;
+          if (!grouped.has(key)) {
+            grouped.set(key, {
+              key,
+              groupId: t.group_id || "",
+              title: t.repo_id || t.filename,
+              tasks: [],
+            });
+          }
+          grouped.get(key)!.tasks.push(t);
+        }
+        const activeGroups = Array.from(grouped.values());
+        if (activeGroups.length === 0) return null;
+        return (
+          <div className="glass-card" style={{ padding: "12px 16px", display: "flex", flexDirection: "column", gap: 10 }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+              <span style={{ fontSize: 13, fontWeight: 600 }}>进行中 / 待重试下载组（{activeGroups.length}）</span>
+              {onNavigateDiscover && (
+                <button type="button" className="btn btn-sm" onClick={() => onNavigateDiscover()}>
+                  <IconDiscover size={13} /> 查看详情
+                </button>
+              )}
+            </div>
+            {activeGroups.map((g) => {
+              const total = g.tasks.length;
+              const done = g.tasks.filter((t) => t.status === "completed").length;
+              const totalBytes = g.tasks.reduce((acc, t) => acc + Math.max(0, t.total_bytes || 0), 0);
+              const dlBytes = g.tasks.reduce((acc, t) => acc + Math.max(0, t.downloaded_bytes || 0), 0);
+              const pct = totalBytes > 0
+                ? Math.min(100, Math.round((dlBytes / totalBytes) * 100))
+                : Math.round(g.tasks.reduce((acc, t) => acc + (t.progress_pct || 0), 0) / Math.max(1, total));
+              const hasRetryable = g.tasks.some((t) => ["failed", "paused", "cancelled"].includes(t.status));
+              const busy = retryingGroupKey === g.key;
+              return (
+                <div
+                  key={g.key}
+                  style={{
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 6,
+                    padding: "8px 10px",
+                    borderRadius: 10,
+                    background: "var(--surface-subtle)",
+                    border: "1px solid var(--line)",
+                  }}
+                >
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                    <span style={{ fontSize: 12.5, fontWeight: 600 }}>{g.title}</span>
+                    <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                      <span className="tag" style={{ fontFamily: "var(--font-mono)" }}>
+                        {done}/{total} 分片 · {pct}%{totalBytes > 0 ? ` · ${fmtBytes(dlBytes)}/${fmtBytes(totalBytes)}` : ""}
+                      </span>
+                      {hasRetryable && (
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-primary"
+                          disabled={busy}
+                          onClick={() => {
+                            setRetryingGroupKey(g.key);
+                            void (async () => {
+                              try {
+                                if (g.groupId) {
+                                  await api.retryDownloadGroup(g.groupId);
+                                } else {
+                                  await Promise.all(
+                                    g.tasks
+                                      .filter((t) => ["failed", "paused", "cancelled"].includes(t.status))
+                                      .map((t) => api.retryDownload(t.id).catch(() => {})),
+                                  );
+                                }
+                                (onRefreshDownloads ?? onRefresh)();
+                              } catch (e) {
+                                setError(e instanceof Error ? e.message : String(e));
+                              } finally {
+                                setRetryingGroupKey(null);
+                              }
+                            })();
+                          }}
+                        >
+                          <IconRefresh size={12} /> {busy ? "重试中…" : "一键重试"}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  <div style={{ height: 4, borderRadius: 999, background: "rgba(128,128,128,0.18)", overflow: "hidden" }}>
+                    <div
+                      style={{
+                        width: `${pct}%`,
+                        height: "100%",
+                        background: hasRetryable ? "var(--warn)" : "var(--cyan-500, #0ea5e9)",
+                        transition: "width 0.25s ease",
+                      }}
+                    />
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        );
+      })()}
+
       {/* Unified Clean Empty State — Zero Undownloaded Recommendations */}
       {!showLlmCards && !showMediaCards && (
         <div
@@ -413,12 +524,13 @@ export const ModelsView: React.FC<Props> = ({
             const missing = expected - m.shards;
             const isLoaded = runtime?.status === "ready" && runtime.model?.id === m.id;
             const isLoadingThis = runtime?.status === "loading" && runtime.model?.id === m.id;
+            const fitType = m.fit?.fit || "";
             const fitClass =
-              m.fit.fit === "full_vram" || m.fit.fit === "vram_full"
+              fitType === "full_vram" || fitType === "vram_full"
                 ? "ok"
-                : m.fit.fit === "hybrid_ok" || m.fit.fit === "unified_pool"
+                : fitType === "hybrid_ok" || fitType === "unified_pool"
                   ? "cyan"
-                  : m.fit.fit === "overflow" || m.fit.fit === "tight"
+                  : fitType === "overflow" || fitType === "tight"
                     ? "warn"
                     : "";
 
@@ -466,9 +578,9 @@ export const ModelsView: React.FC<Props> = ({
                   </div>
                   {incomplete ? (
                     <span className="tag warn">{missing > 0 ? "缺 " + missing + " 片" : "分片不完整"}</span>
-                  ) : (
+                  ) : m.fit?.badge ? (
                     <span className={`tag ${fitClass}`}>{m.fit.badge}</span>
-                  )}
+                  ) : null}
                 </div>
 
                 {/* Objective Spec Strip — Zero noisy marketing tags */}
@@ -486,7 +598,7 @@ export const ModelsView: React.FC<Props> = ({
                   <div>
                     <div style={{ fontSize: 10.5, color: "var(--ink-muted)" }}>{incomplete ? "已下载" : "体积"}</div>
                     <div style={{ fontFamily: "var(--font-mono)", fontWeight: 700, fontSize: 12.5 }}>
-                      {m.size_gib.toFixed(1)}G
+                      {(m.size_gib ?? 0).toFixed(1)}G
                     </div>
                   </div>
                   <div>
@@ -520,7 +632,7 @@ export const ModelsView: React.FC<Props> = ({
                 </div>
 
                 <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
-                  <span className="tag">{m.format.toUpperCase()}</span>
+                  <span className="tag">{(m.format || "gguf").toUpperCase()}</span>
                   {m.params && <span className="tag">{m.params}</span>}
                   {m.block_count && (
                     <span className="tag indigo">

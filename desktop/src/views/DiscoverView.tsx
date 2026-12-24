@@ -51,6 +51,7 @@ type DiscoverModality = "all" | "llm" | "image" | "video" | "speech" | "digital_
 
 interface DownloadGroup {
   key: string;
+  groupId?: string;
   source: string;
   repoId: string;
   title: string;
@@ -257,8 +258,8 @@ export const DiscoverView: React.FC<Props> = ({ edition, downloads, repairModel,
     const busy = mediaSt?.models.some((m) => m.downloading);
     if (!busy) return;
     const t = window.setInterval(() => {
-      api.mediaStatus(edition).then((st) => setMediaSt(st)).catch(() => {});
-    }, 2000);
+      if (!document.hidden) api.mediaStatus(edition).then((st) => setMediaSt(st)).catch(() => {});
+    }, 3000);
     return () => window.clearInterval(t);
   }, [mediaSt, edition]);
 
@@ -451,7 +452,9 @@ export const DiscoverView: React.FC<Props> = ({ edition, downloads, repairModel,
       const split = SPLIT_GGUF.exec(t.filename);
       const variant = t.blocked_reason || isDraft(t.filename) || (!split && isDraft((t.url || "").split("?")[0])) ? "aux"
         : split ? split[1] + ":" + split[3] : /\.gguf$/i.test(t.filename) ? t.filename : "other";
-      const key = [t.source || "hub", t.repo_id || t.filename || t.id, variant].join("::");
+      const key = t.group_id
+        ? `group::${t.group_id}`
+        : [t.source || "hub", t.repo_id || t.filename || t.id, variant].join("::");
       if (!map.has(key)) map.set(key, []);
       map.get(key)!.push(t);
     }
@@ -516,6 +519,7 @@ export const DiscoverView: React.FC<Props> = ({ edition, downloads, repairModel,
 
       groups.push({
         key,
+        groupId: first.group_id || tasks.find((t) => t.group_id)?.group_id || "",
         source: first.source || "modelscope",
         repoId,
         title,
@@ -558,8 +562,12 @@ export const DiscoverView: React.FC<Props> = ({ edition, downloads, repairModel,
         const targets = group.tasks.filter((t) => ["queued", "downloading", "verifying"].includes(t.status));
         await Promise.all(targets.map((t) => api.cancelDownload(t.id).catch(() => {})));
       } else if (action === "retry") {
-        const targets = group.tasks.filter((t) => ["failed", "paused", "cancelled"].includes(t.status));
-        await Promise.all(targets.map((t) => api.retryDownload(t.id).catch(() => {})));
+        if (group.groupId) {
+          await api.retryDownloadGroup(group.groupId);
+        } else {
+          const targets = group.tasks.filter((t) => ["failed", "paused", "cancelled"].includes(t.status));
+          await Promise.all(targets.map((t) => api.retryDownload(t.id).catch(() => {})));
+        }
       } else {
         await Promise.all(group.tasks.map((t) => api.deleteDownload(t.id).catch(() => {})));
       }
@@ -900,7 +908,7 @@ export const DiscoverView: React.FC<Props> = ({ edition, downloads, repairModel,
                       </div>
                       <div style={{ ...caption, ...inline }} title={[item.fit?.badge, fmtUpdatedAt(item.updated_at), item.stars ? fmtCount(item.stars) + " 赞" : ""].filter(Boolean).join(" · ")}>
                         <IconDatabase size={14} />
-                        {[item.params_label, item.is_apple_native ? "MLX" : item.is_gguf ? "GGUF" : !item.params_label && "模型", item.is_moe && "MoE"].filter(Boolean).join(" · ")}
+                        {[item.params_label, item.is_apple_native ? "Cosmic 苹果核" : item.is_gguf ? "GGUF" : !item.params_label && "模型", item.is_moe && "MoE"].filter(Boolean).join(" · ")}
                         {item.downloads > 0 && <span style={{ ...inline, gap: 4, marginLeft: "auto" }} aria-label={"下载量 " + item.downloads}>
                           <IconDownload size={12}/>{fmtCount(item.downloads)}
                         </span>}

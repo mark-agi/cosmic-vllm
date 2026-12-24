@@ -268,3 +268,69 @@ def test_direct_login_is_exact_even_if_legacy_link_is_valid(site, origin):
                 agi.replace("#", "&site=" + site + "#"), agi.replace("/connect", "/x/../connect")):
         with pytest.raises(ValueError):
             _verified_login_url(site, dict(raw, agi_url=bad), CALLBACK)
+
+
+def test_oauth_start_does_not_deadlock_status_or_cancel(tmp_path):
+    """_begin_login must not hold _authorization_lock while start_cosmicapi_oauth performs network I/O."""
+    import threading
+    from cosmicvllm.api import _manual_update
+
+    c = local_login(tmp_path)
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow_start(site, port):
+        started.set()
+        assert release.wait(timeout=5.0)
+        return {
+            "auth_url": CN + "/sign-in?" + urlencode({"mode": "login", "redirect": TARGET}),
+            "state": STATE,
+            "site": site,
+            "origin": CN,
+            "expires_at": time.time() + 300,
+        }
+
+    result_box = {}
+
+    def run_start():
+        result_box["resp"] = c.post("/api/account/oauth/start", json={"site": "cn"})
+
+    with patch("cosmicvllm.api.start_cosmicapi_oauth", side_effect=slow_start):
+        t = threading.Thread(target=run_start)
+        t.start()
+        assert started.wait(timeout=3.0)
+        # Must respond immediately without blocking on slow_start
+        t0 = time.monotonic()
+        st = c.post("/api/account/oauth/status", json={"state": STATE})
+        elapsed = time.monotonic() - t0
+        assert st.status_code == 200
+        assert st.json() == {"status": "expired"}
+        assert elapsed < 1.0, f"oauth/status blocked for {elapsed:.2f}s while oauth/start was in flight"
+        release.set()
+        t.join(timeout=5.0)
+        assert result_box["resp"].status_code == 200
+        assert c.post("/api/account/oauth/status", json={"state": STATE}).json() == {"status": "pending"}
+
+    # Verify _manual_update accepts both CosmicFactory-* (primary) and legacy CosmicVLLM-* filenames
+    digest = "a" * 64
+    for ed, key, kind, fn in (
+        ("windows", "win32-x64", "nsis", "CosmicFactory-Windows-9.9.9-x64-Setup.exe"),
+        ("windows", "win32-x64", "nsis", "CosmicVLLM-Windows-9.9.9-x64-Setup.exe"),
+        ("macos", "darwin-arm64", "dmg", "CosmicFactory-macOS-9.9.9-arm64.dmg"),
+        ("macos", "darwin-arm64", "dmg", "CosmicVLLM-macOS-9.9.9-arm64.dmg"),
+    ):
+        manifest = {
+            "manualDownloads": {
+                key: {
+                    "manualOnly": True,
+                    "automaticInstall": False,
+                    "version": "9.9.9",
+                    "kind": kind,
+                    "filename": fn,
+                    "sha256": digest,
+                    "url": f"https://cosmicagi.cn/downloads/updates/{fn}",
+                }
+            }
+        }
+        parsed = _manual_update(manifest, ed)
+        assert parsed is not None and parsed["filename"] == fn

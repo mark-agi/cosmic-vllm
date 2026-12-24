@@ -77,7 +77,8 @@ export const CalculatorView: React.FC<Props> = ({ hardware, edition, onRefreshDo
   const syncFromLocalHardware = () => {
     if (!hardware) return;
     const allowed = inferenceCards(hardware);
-    const {primary, extra, skipped} = calculatorCards(allowed, hardware.ram.total_gib);
+    const ramTotalGib = hardware.ram?.total_gib ?? 0;
+    const {primary, extra, skipped} = calculatorCards(allowed, ramTotalGib);
     setExtra(extra);
     if (primary) {
       setGpuModel(primary.gpu_model);
@@ -97,7 +98,7 @@ export const CalculatorView: React.FC<Props> = ({ hardware, edition, onRefreshDo
       (primary?.gpu_model.startsWith("apple_") ? "统一内存仅计一次" : "内存通道和盘型需核对")
         + (hardware.disks?.length ? "，按单盘最大空闲空间估算" : ""),
     ].filter(Boolean).join(" · "));
-    setRamGbStr(String(Math.max(8, Math.round(hardware.ram.total_gib))));
+    setRamGbStr(String(Math.max(8, Math.round(ramTotalGib))));
   };
 
   // Keep manual edits when telemetry refreshes.
@@ -503,18 +504,19 @@ export const CalculatorView: React.FC<Props> = ({ hardware, edition, onRefreshDo
               {(isAppleSelected
                 ? ([
                     { id: "auto", label: "智能推荐" },
-                    { id: "cosmic_turbo", label: "极速模式" },
-                    { id: "cosmic_compress", label: "中档模式" },
-                    { id: "cosmic_universe", label: "极致模式" },
-                    { id: "standard", label: "llama.cpp 官方推理" },
+                    { id: "cosmic_turbo", label: "速度模式 · Cosmic 极速引擎" },
+                    { id: "cosmic_compress", label: "适中模式 · Cosmic 均衡引擎" },
+                    { id: "cosmic_universe", label: "压缩模式 · Cosmic 压缩引擎" },
+                    { id: "standard", label: "兼容模式 · Cosmic 原生推理核" },
                   ] as const)
                 : ([
                     { id: "auto", label: "智能推荐" },
-                    { id: "cosmic_turbo", label: "极速模式" },
-                    { id: "cosmic_compress", label: "中档模式" },
-                    { id: "cosmic_universe", label: "极致模式" },
-                    { id: "standard", label: "llama.cpp 官方推理" },
-                    { id: "vllm", label: "vLLM 官方推理" },
+                    { id: "cosmic_turbo", label: "速度模式 · Cosmic 极速引擎" },
+                    { id: "cosmic_compress", label: "适中模式 · Cosmic 均衡引擎" },
+                    { id: "cosmic_universe", label: "压缩模式 · Cosmic 压缩引擎" },
+                    { id: "cosmic_hyper", label: "极致模式 · Cosmic 专核引擎" },
+                    { id: "standard", label: "兼容模式 · Cosmic 原生推理核" },
+                    { id: "vllm", label: "并发模式 · Cosmic 并发推理核" },
                   ] as const)
               ).map((m) => (
                 <button

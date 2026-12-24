@@ -37,9 +37,38 @@ export function timingDetail(r: Timing): string {
 }
 
 const backendNames: Record<string, string> = {
-  turbo_core: "FreeToken", compress_core: "Strata", universe_core: "KTransformers",
-  cosmic_apple_mlx: "MLX", native_cuda_core: "llama.cpp", vllm_core: "vLLM", hyper_core: "ninfer",
+  turbo_core: "Cosmic 极速引擎",
+  compress_core: "Cosmic 均衡引擎",
+  universe_core: "Cosmic 压缩引擎",
+  cosmic_apple_mlx: "Cosmic 苹果极速引擎",
+  apple_mlx_core: "Cosmic 苹果极速引擎",
+  native_metal_core: "Cosmic 苹果极速引擎",
+  native_cuda_core: "Cosmic 原生推理核",
+  vllm_core: "Cosmic 并发推理核",
+  hyper_core: "Cosmic 专核引擎",
 };
+
+const CUSTOMER_TEXT_RULES: Array<[RegExp, string]> = [
+  [/\bcosmic\s+vllm\b/gi, "Cosmic Factory"],
+  [/multi[-_]?turboquant|\bturboquant\b/gi, "Cosmic KV 压缩"],
+  [/\bdflash2?\b/gi, "辅助预测权重"],
+  [/\bvolta[-_\s]+forever\b/gi, "Cosmic Volta 兼容加速"],
+  [/\brapid[-_]?mlx\b|\bvllm[-_]?mlx\b|\bomlx\b|\bmlx[-_]?lm\b|\bmlx\b/gi, "Cosmic 苹果极速引擎"],
+  [/\bfreetoken\b|\bfree\s+token\b/gi, "Cosmic 极速引擎"],
+  [/\bstrata(?:[-_](?:control|q\d+(?:[-_]lite)?))?(?:\.py|\.cmd)?\b/gi, "Cosmic 均衡引擎"],
+  [/\bktransformers\b|\bkt[-_]kernel\b/gi, "Cosmic 压缩引擎"],
+  [/\bninfer(?:[-_]v100)?\b/gi, "Cosmic 专核引擎"],
+  [/llama\.cpp|llama-server(?:\.exe)?|llama-cli(?:\.exe)?|\bik_llama\b|\bggml\b/gi, "Cosmic 原生推理核"],
+  [/(?<![a-z0-9_.])vllm(?:[_-]core)?(?:\.exe)?(?![a-z0-9_])(?!-tunnel)/gi, "Cosmic 并发推理核"],
+];
+
+export function scrubCustomerText(text?: string | null): string {
+  let out = String(text || "");
+  for (const [pat, rep] of CUSTOMER_TEXT_RULES) {
+    out = out.replace(pat, rep);
+  }
+  return out;
+}
 
 export function backendName(driver?: string | null): string {
   return driver && Object.prototype.hasOwnProperty.call(backendNames, driver) ? backendNames[driver] : "";

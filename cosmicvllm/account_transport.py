@@ -95,7 +95,7 @@ def post_login(url: str, *, json, headers, timeout, follow_redirects=False) -> h
         deadline = time.monotonic() + timeout
         try:
             return client.post(url, json=json, headers=headers,
-                               timeout=httpx.Timeout(timeout, connect=min(15.0, timeout)), follow_redirects=False)
+                               timeout=httpx.Timeout(timeout, connect=min(8.0, timeout)), follow_redirects=False)
         except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
             if _certificate_failure(exc):
                 raise

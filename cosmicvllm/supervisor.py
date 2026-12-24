@@ -18,21 +18,36 @@ from pathlib import Path
 
 from .config import CosmicConfig
 from .kernel_progress import KernelProgress, kernel_progress, needs_gguf_build
-from .load_timing import LoadHistory, LoadTiming, empty_cuda_cache, timing_key
+from .load_timing import (
+    DRIVER_DISPLAY_NAMES,
+    ENGINE_DISPLAY_NAMES,
+    MODE_DISPLAY_NAMES,
+    LoadHistory,
+    LoadTiming,
+    empty_cuda_cache,
+    format_engine_display,
+    scrub_customer_text,
+    timing_key,
+)
 from .parallel import auto_gpu_order, parse_selection
-from .engines.adapters import EngineLaunchSpec, engine_display_name, resolve_launch_spec
+from .engines.adapters import EngineLaunchSpec, resolve_launch_spec
 
 # Strict brand sanitizer so internal third-party engine names never leak to UI console logs
 _LOG_REDACTIONS: list[tuple[re.Pattern[str], str]] = [
-    (re.compile(r"freetoken", re.IGNORECASE), "cosmic-turbo"),
-    (re.compile(r"ktransformers|kt[_-]kernel", re.IGNORECASE), "cosmic-universe"),
-    (re.compile(r"strata[-_]q\d+", re.IGNORECASE), "cosmic-compress"),
-    (re.compile(r"strata", re.IGNORECASE), "cosmic-compress"),
-    (re.compile(r"rapid[-_]?mlx|vllm[-_]?mlx|\bomlx\b|mlx[-_]?lm", re.IGNORECASE), "cosmic-apple-core"),
-    (re.compile(r"llama[-_]?factory|ms[-_]?swift", re.IGNORECASE), "cosmic-finetune"),
-    (re.compile(r"turboquant", re.IGNORECASE), "cosmic-kv"),
-    (re.compile(r"ft\.exe", re.IGNORECASE), "cosmic-turbo-core"),
-    (re.compile(r"ft-venv-cu\d+", re.IGNORECASE), "cosmic-runtime"),
+    (re.compile(r"\bcosmic\s+vllm\b", re.IGNORECASE), "Cosmic Factory"),
+    (re.compile(r"原装\s*vllm|vllm\s*官方推理", re.IGNORECASE), "Cosmic 并发推理核"),
+    (re.compile(r"llama\.cpp\s*官方推理", re.IGNORECASE), "Cosmic 原生推理核"),
+    (re.compile(r"\bfreetoken\b|\bfree\s+token\b|\bft\.exe\b|\bft-venv-cu\d+\b", re.IGNORECASE), "cosmic-turbo"),
+    (re.compile(r"\bktransformers\b|\bkt[-_]kernel\b", re.IGNORECASE), "cosmic-universe"),
+    (re.compile(r"\bstrata(?:[-_](?:control|q\d+(?:[-_]lite)?))?(?:\.py|\.cmd)?\b", re.IGNORECASE), "cosmic-compress"),
+    (re.compile(r"\bninfer(?:[-_]v100)?\b", re.IGNORECASE), "cosmic-hyper"),
+    (re.compile(r"\bvolta[-_\s]+forever\b", re.IGNORECASE), "cosmic-volta"),
+    (re.compile(r"\brapid[-_]?mlx\b|\bvllm[-_]?mlx\b|\bomlx\b|\bmlx[-_]?lm\b|\bmlx\b", re.IGNORECASE), "cosmic-apple-core"),
+    (re.compile(r"llama\.cpp|\bllamacpp\b|llama[-_]server(?:\.exe)?|llama[-_]cli(?:\.exe)?|\bik_llama\b|\bggml\b", re.IGNORECASE), "cosmic-native-core"),
+    (re.compile(r"(?<![a-z0-9_.])vllm(?:[_-]core)?(?:\.exe)?(?![a-z0-9_])(?!-tunnel)", re.IGNORECASE), "cosmic-concurrent-core"),
+    (re.compile(r"\bllama[-_]?factory\b|\bms[-_]?swift\b", re.IGNORECASE), "cosmic-finetune"),
+    (re.compile(r"multi[-_]?turboquant|\bturboquant\b", re.IGNORECASE), "Cosmic KV 压缩"),
+    (re.compile(r"\bdflash2?\b", re.IGNORECASE), "辅助预测权重"),
     (re.compile(r"\x1b\[[0-9;]*m"), ""),
 ]
 
@@ -237,6 +252,17 @@ def diagnose_load_failure(
             "请核对所选显卡和并行数量。异构显卡可优先使用 GGUF 分层。"
         )
     elif any(k in blob for k in (
+        "g++: not found", "gcc: not found", "no such file or directory: 'g++'", "no such file or directory: 'gcc'",
+        "c++ compiler", "fatal error: python.h",
+    )):
+        advice = "缺少本机 C/C++ 编译环境（gcc/g++ 或 Python 头文件）。Linux 请执行 sudo apt install -y build-essential 后重试。"
+    elif ("nvcc " in blob and any(k in blob for k in ("libcudart", "would build kernels", "mismatch", "incompatible"))):
+        advice = "CUDA 编译器 (nvcc) 版本与推理运行时不匹配，系统将自动补齐匹配版 nvcc，请重试或升级系统 CUDA Toolkit。"
+    elif any(k in blob for k in ("couldn't find an engine", "can't start it yet")):
+        advice = "缺少该模型架构对应的压缩加速组件，请前往「引擎与硬件」重新安装或修复适中模式后重试。"
+    elif "another update is already running" in blob:
+        advice = "检测到残留的后台组件更新锁，系统已尝试自动清理，请稍候片刻后重试加载。"
+    elif any(k in blob for k in (
         "no cuda-capable device", "libcuda.so", "libcudart", "cudart64",
         "cuda initialization", "nvml", "driver shutting down",
     )):
@@ -263,17 +289,21 @@ def diagnose_load_failure(
             break
     if not last_err and relevant:
         last_err = relevant[-1]
-    full_msg = f"{advice} | 最后日志：{last_err[:220]}" if last_err else advice
-    return full_msg, tail
+    clean_advice = scrub_customer_text(advice)
+    clean_last = scrub_customer_text(last_err[:220]) if last_err else ""
+    clean_tail = [scrub_customer_text(t) for t in tail]
+    full_msg = f"{clean_advice} | 最后日志：{clean_last}" if clean_last else clean_advice
+    return full_msg, clean_tail
 
 
 def _probe_http_health(base_url: str, details: dict | None = None) -> str:
-    """Return 'ok' (200 or 404/405 unsupported), 'loading' (503), or 'unreachable'."""
+    """Return 'ok' (200 or 404/405 unsupported), 'loading' (503), 'failed' (explicit engine error), or 'unreachable'."""
     try:
         with urllib.request.urlopen(f"{base_url}/health", timeout=2.0) as r:
             if r.status == 200:
                 # FreeToken can expose /v1/models and HTTP 200 while weights
-                # are still loading. Keep the process and ready-log checks too.
+                # are still loading, or HTTP 200 {"status": "error", "message": ...}
+                # when engine init fails without exiting uvicorn.
                 payload = r.read(8193).strip()
                 if payload.startswith(b"{"):
                     body = json.loads(payload)
@@ -282,8 +312,14 @@ def _probe_http_health(base_url: str, details: dict | None = None) -> str:
                     status = str(body.get("status") or "").lower()
                     if status in {"loading", "initializing", "starting", "warming_up"}:
                         return "loading"
-                    if body.get("error") or body.get("ready") is False or status in {
-                        "failed", "error", "unhealthy", "unavailable", "not_ready"
+                    if body.get("error") or status in {"failed", "error"}:
+                        if details is not None and isinstance(body, dict):
+                            err_msg = str(body.get("message") or body.get("error") or status or "").strip()
+                            if err_msg:
+                                details["fatal_error"] = err_msg[:400]
+                        return "unreachable"
+                    if body.get("ready") is False or status in {
+                        "unhealthy", "unavailable", "not_ready"
                     }:
                         return "unreachable"
                 return "ok"
@@ -310,6 +346,16 @@ def _has_fatal_log_error(logs: list[str]) -> bool:
         "runtimeerror: engine core initialization failed",
         "cuda error: no kernel image is available",
         "failed to load model",
+        "can't start it yet",
+        "couldn't find an engine",
+        "another update is already running",
+        "could not be downloaded",
+        "kernelselectionerror",
+        "fatal error: python.h",
+        "g++: not found",
+        "gcc: not found",
+        "would build kernels linking libcudart",
+        "traceback (most recent call last)",
     ))
 
 
@@ -421,7 +467,7 @@ class ModelSlot:
         self.logs: collections.deque[str] = collections.deque(maxlen=400)
         self.raw_ready_seen: bool = False
         self.load_progress_pct: int = 6
-        self.load_stage: str = f"正在启动 {engine_display_name(spec.engine_id)} 并校验权重文件…"
+        self.load_stage: str = f"正在启动 {format_engine_display(spec.engine_id, spec.internal_driver)} 并校验权重文件…"
         self.request: tuple = ()
         self.timing_key = ""
         self.build_timing_key = ""
@@ -435,7 +481,11 @@ class ModelSlot:
             if rc is not None and self.status in ("loading", "ready"):
                 self.status = "error"
                 self.verified_ready = False
-                msg, tail = diagnose_load_failure(list(self.logs), rc, engine_display_name(self.spec.engine_id))
+                msg, tail = diagnose_load_failure(
+                    list(self.logs),
+                    rc,
+                    format_engine_display(self.spec.engine_id, self.spec.internal_driver),
+                )
                 self.error = msg
                 self.error_tail = tail
                 self.load_stage = "推理核心异常退出"
@@ -443,16 +493,18 @@ class ModelSlot:
     def to_dict(self, is_primary: bool = False) -> dict[str, Any]:
         self.refresh_proc_health()
         eng_id = self.spec.engine_id
-        # Report the launched executable, even if the requested mode fell back.
-        backend = {
-            "native_cuda_core": "llama.cpp", "turbo_core": "FreeToken",
-            "compress_core": "Strata", "universe_core": "KTransformers",
-            "vllm_core": "vLLM", "cosmic_apple_mlx": "MLX", "hyper_core": "ninfer",
-        }.get(self.spec.internal_driver)
-        label = "Apple 目录推理" if backend == "MLX" and eng_id == "vllm" else engine_display_name(eng_id)
-        if backend and backend.lower() not in label.lower():
-            label += " · " + backend
+        backend_driver = self.spec.internal_driver
+        backend_display = format_engine_display(eng_id, backend_driver)
+        mode_label = MODE_DISPLAY_NAMES.get(eng_id, "")
+        if backend_driver in ("cosmic_apple_mlx", "apple_mlx_core", "native_metal_core"):
+            label = backend_display
+        elif mode_label and backend_display not in mode_label:
+            label = f"{mode_label} · {backend_display}"
+        else:
+            label = backend_display
         opts = dict(self.spec.resolved_options)
+        if "actual_backend" in opts:
+            opts["actual_backend"] = backend_display
         ctx_len = int(opts.get("context_length") or 0) or None
         now = time.time()
         elapsed = (
@@ -464,13 +516,15 @@ class ModelSlot:
             "slot_id": self.slot_id,
             "is_primary": is_primary,
             "status": self.status,
-            "error": self.error,
-            "error_tail": list(self.error_tail),
+            "error": scrub_customer_text(self.error) if self.error else "",
+            "error_tail": [scrub_customer_text(ln) for ln in self.error_tail],
             "verified_ready": self.verified_ready,
             "vram_allocated_gib": self.vram_allocated_gib,
             "engine_id": eng_id,
             "engine_label": label,
-            "backend_name": backend,
+            "backend_driver": backend_driver,
+            "backend_display": backend_display,
+            "backend_name": backend_display,
             "mode": self.mode,
             "port": self.spec.port,
             "gpu_ids": self.gpu_ids,
@@ -480,10 +534,10 @@ class ModelSlot:
             "served_model_id": self.served_model_id or str(self.model.get("name") or ""),
             "context_length": ctx_len,
             "options": opts,
-            "plan_summary": str(opts.get("plan_summary") or ""),
-            "plan_warning": str(opts.get("plan_warning") or ""),
+            "plan_summary": scrub_customer_text(str(opts.get("plan_summary") or "")),
+            "plan_warning": scrub_customer_text(str(opts.get("plan_warning") or "")),
             "load_progress_pct": 100 if self.status == "ready" else self.load_progress_pct,
-            "load_stage": "模型已真实加载并校验就绪" if self.status == "ready" else self.load_stage,
+            "load_stage": "模型已真实加载并校验就绪" if self.status == "ready" else scrub_customer_text(self.load_stage),
             "loaded_gib": self.loaded_gib,
             "target_gib": self.target_gib,
             "load_elapsed_s": elapsed,
@@ -499,6 +553,7 @@ def _terminate_slot_process(proc: subprocess.Popen | None, spec: EngineLaunchSpe
         try:
             subprocess.run(
                 spec.stop_command,
+                env=spec.env or None,
                 capture_output=True,
                 timeout=15,
                 creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
@@ -589,6 +644,9 @@ class RuntimeSupervisor:
                     "error": "",
                     "engine_id": None,
                     "engine_label": None,
+                    "backend_driver": None,
+                    "backend_display": None,
+                    "backend_name": None,
                     "mode": self._last_mode,
                     "backend_url": None,
                     "supports_anthropic_native": False,
@@ -659,10 +717,34 @@ class RuntimeSupervisor:
         if len(matches) > 1 and (len(ids) != 1 or not all(ids)):
             raise ValueError("存在多个同名模型，请指定模型库 ID 或实例。")
         primary = next((s for s in matches if s.get("is_primary")), matches[0])
-        backend = "Strata" if workload == "short" else "FreeToken"
         # Never switch to a smaller context than the model the caller selected.
-        return next((s for s in matches if s.get("backend_name") == backend
-                     and (s.get("context_length") or 0) >= (primary.get("context_length") or 0)), primary)
+        if workload == "short":
+            return next(
+                (
+                    s for s in matches
+                    if (
+                        s.get("backend_driver") == "compress_core"
+                        or s.get("backend_display") == "Cosmic 均衡引擎"
+                        or s.get("backend_name") in ("Strata", "Cosmic 均衡引擎")
+                        or s.get("engine_id") == "cosmic_compress"
+                    )
+                    and (s.get("context_length") or 0) >= (primary.get("context_length") or 0)
+                ),
+                primary,
+            )
+        return next(
+            (
+                s for s in matches
+                if (
+                    s.get("backend_driver") == "turbo_core"
+                    or s.get("backend_display") == "Cosmic 极速引擎"
+                    or s.get("backend_name") in ("FreeToken", "Cosmic 极速引擎")
+                    or s.get("engine_id") == "cosmic_turbo"
+                )
+                and (s.get("context_length") or 0) >= (primary.get("context_length") or 0)
+            ),
+            primary,
+        )
 
     def resolve_slot(self, requested_model: str | None = None) -> dict[str, Any] | None:
         """Route an incoming /v1/* request to the matching concurrent model slot (fallback to primary ready slot)."""
@@ -827,6 +909,31 @@ class RuntimeSupervisor:
             engine_config=engine_config,
             **({"allow_cpu_fallback": True} if allow_cpu_fallback else {}),
         )
+        # Auto-heal existing Linux FreeToken cu13 venvs missing bundled nvcc (even when host sets stale OS CUDA_HOME)
+        if spec.internal_driver == "turbo_core" and os.name != "nt":
+            from .runtimes import ensure_turbo_nvcc, has_bundled_turbo_nvcc
+            if not has_bundled_turbo_nvcc(spec.command[0]) and ensure_turbo_nvcc(spec.command[0], from_install=False):
+                spec = resolve_launch_spec(
+                    model=planned,
+                    cfg=cfg,
+                    port=port,
+                    mode=mode,
+                    engine_override=engine_override,
+                    context_length=context_length,
+                    kv_cache=kv_cache,
+                    speculative=speculative,
+                    engine_config=engine_config,
+                    **({"allow_cpu_fallback": True} if allow_cpu_fallback else {}),
+                )
+        # Auto-heal existing Strata 0.1.84 installs missing q4_lite shape engine needed for Qwen4-35B-A3B
+        if spec.internal_driver == "compress_core":
+            from .runtimes import _clear_stale_strata_lock, ensure_strata_shape_engine
+            st_bin = cfg.resolved_binaries().get("strata")
+            if st_bin and Path(st_bin).name.lower() == "strata.py":
+                _clear_stale_strata_lock(Path(st_bin).parent.parent)
+                if spec.resolved_options.get("family") == "qwen4-35b-a3b":
+                    if not ensure_strata_shape_engine(st_bin, "q4_lite"):
+                        raise RuntimeError("缺少 Qwen4-35B 专用加速组件 (q4_lite) 且自动补齐失败，请检查网络连接或预留至少 2 GiB 磁盘空间后重试。")
         auto_cuda = (ordered is not None and spec.internal_driver in ("native_cuda_core", "turbo_core", "vllm_core")
                      and spec.resolved_options.get("distributed_executor") != "ray"
                      and spec.resolved_options.get("n_gpu_layers") != 0
@@ -873,7 +980,8 @@ class RuntimeSupervisor:
             self._primary_slot_id = slot_id
 
         gpu_note = f" · GPU={clean_gpu_ids}" if clean_gpu_ids else ""
-        self._append_slot_log(slot, f"正在以 [{engine_display_name(spec.engine_id)}] 启动模型 -> {model['name']} (端口 {port}{gpu_note})")
+        eng_disp = format_engine_display(spec.engine_id, spec.internal_driver)
+        self._append_slot_log(slot, f"正在以 [{eng_disp}] 启动模型 -> {model['name']} (端口 {port}{gpu_note})")
         if spec.resolved_options.get("plan_summary"):
             self._append_slot_log(slot, f"自动显存/内存规划: {spec.resolved_options['plan_summary']}")
         self._append_slot_log(slot, f"运行参数: {spec.resolved_options}")
@@ -890,7 +998,8 @@ class RuntimeSupervisor:
                         and spec.resolved_options.get("split_weights")
                         and "CUDA_VISIBLE_DEVICES" not in child_env)
         # Strata accepts absolute hardware indices via --gpu; do not remap a second time.
-        if spec.internal_driver != "compress_core" and (clean_gpu_ids or auto_cuda or native_split):
+        # Also preserve single-card CUDA_VISIBLE_DEVICES pinned by adapters.py (e.g. non-shardable GGUF).
+        if spec.internal_driver != "compress_core" and "CUDA_VISIBLE_DEVICES" not in child_env and (clean_gpu_ids or auto_cuda or native_split):
             # NVML indices and CUDA enumeration need not agree on mixed GPUs.
             uuids = [g.get("gpu_uuid") for g in cards]
             child_env["CUDA_VISIBLE_DEVICES"] = (",".join(uuids) if uuids and all(uuids) else
@@ -910,7 +1019,7 @@ class RuntimeSupervisor:
         try:
             proc = subprocess.Popen(spec.command, **popen_kwargs)
         except (ValueError, OSError) as exc:
-            detail = f"{engine_display_name(spec.engine_id)} 进程无法启动，请检查安装与执行权限。{exc}"
+            detail = f"{format_engine_display(spec.engine_id, spec.internal_driver)} 进程无法启动，请检查安装与执行权限。{scrub_customer_text(str(exc))}"
             self._fail_slot(slot, None, override_msg=detail)
             raise RuntimeError(detail) from exc
         pump_t = threading.Thread(target=self._pump_logs, args=(slot, proc), daemon=True)
@@ -973,10 +1082,14 @@ class RuntimeSupervisor:
             if self._slots.get(slot.slot_id) is not slot:
                 return
             logs_copy = list(slot.logs)
-            msg, tail = diagnose_load_failure(logs_copy, returncode, engine_display_name(slot.spec.engine_id))
+            msg, tail = diagnose_load_failure(
+                logs_copy,
+                returncode,
+                format_engine_display(slot.spec.engine_id, slot.spec.internal_driver),
+            )
             slot.status = "error"
             slot.verified_ready = False
-            slot.error = override_msg or msg
+            slot.error = scrub_customer_text(override_msg) if override_msg else msg
             slot.error_tail = tail
             slot.load_stage = "模型加载失败，请查看诊断建议与日志"
 
@@ -984,6 +1097,7 @@ class RuntimeSupervisor:
         spec = slot.spec
         deadline = slot.started_at + slot.timing.timeout
         last_mem_poll = 0.0
+        exit0_since: float | None = None
         while time.time() < deadline:
             with self._lock:
                 if slot.slot_id not in self._slots or self._slots[slot.slot_id] is not slot:
@@ -994,15 +1108,27 @@ class RuntimeSupervisor:
                 recent_logs = list(slot.logs)
 
             # 1. Process crash check (NEVER claim ready if subprocess died)
-            if not spec.stop_command and proc.poll() is not None:
-                self._fail_slot(slot, proc.returncode)
+            rc_now = proc.poll()
+            if not spec.stop_command and rc_now is not None:
+                self._fail_slot(slot, rc_now)
                 return
-            if spec.stop_command and proc.poll() is not None and proc.returncode != 0:
-                self._fail_slot(slot, proc.returncode)
+            if spec.stop_command and rc_now is not None and rc_now != 0:
+                self._fail_slot(slot, rc_now)
                 return
-            if _has_fatal_log_error(recent_logs) and proc.poll() is not None:
-                self._fail_slot(slot, proc.returncode)
+            if spec.stop_command and (rc_now == 0 or recent_logs):
+                from .runtimes import detect_strata_fast_abort
+                fast_err = detect_strata_fast_abort(recent_logs, rc_now)
+                if fast_err:
+                    self._fail_slot(slot, rc_now, override_msg=fast_err)
+                    return
+            if _has_fatal_log_error(recent_logs) and rc_now is not None:
+                self._fail_slot(slot, rc_now)
                 return
+            if spec.stop_command and rc_now == 0:
+                if exit0_since is None:
+                    exit0_since = time.time()
+            else:
+                exit0_since = None
 
             now = time.time()
             is_apple_core = spec.internal_driver in ("cosmic_apple_mlx", "apple_mlx_core", "native_metal_core")
@@ -1045,6 +1171,16 @@ class RuntimeSupervisor:
                 served_id: str | None = None
                 details: dict[str, Any] = {}
                 health_state = _probe_http_health(spec.base_url, details)
+                if health_state == "unreachable" and details.get("fatal_error"):
+                    err_detail = str(details.get("fatal_error") or "").strip()
+                    if err_detail:
+                        self._append_slot_log(slot, f"引擎健康检查返回初始化失败: {err_detail}")
+                    _terminate_slot_process(proc, spec)
+                    self._fail_slot(slot, proc.poll())
+                    return
+                if health_state == "unreachable" and exit0_since is not None and (time.time() - exit0_since) >= 25.0:
+                    self._fail_slot(slot, 0)
+                    return
                 if health_state == "loading":
                     progress = (kernel_progress(spec.env.get("TVM_FFI_CACHE_DIR"), slot.started_at, time.time())
                                 if spec.internal_driver == "turbo_core" else None)
@@ -1092,7 +1228,7 @@ class RuntimeSupervisor:
                             return
                     self._history.remember(slot.timing_key, slot.ready_at - slot.started_at)
                     vram_note = f" · 显存 {vram_final:.1f}G" if vram_final > 0.05 else ""
-                    self._append_slot_log(slot, f"真实校验就绪！模型 {slot.served_model_id} 已挂载至 {engine_display_name(spec.engine_id)} (端口 {spec.port}{vram_note})")
+                    self._append_slot_log(slot, f"真实校验就绪！模型 {slot.served_model_id} 已挂载至 {format_engine_display(spec.engine_id, spec.internal_driver)} (端口 {spec.port}{vram_note})")
                     if self._on_state_change:
                         threading.Thread(target=self._safe_notify, args=("ready",), daemon=True).start()
                     return
@@ -1103,5 +1239,5 @@ class RuntimeSupervisor:
         self._fail_slot(
             slot,
             proc.poll(),
-            override_msg=f"等待 {engine_display_name(spec.engine_id)} 真实加载就绪超时（未通过 /health 与 /v1/models 校验）。",
+            override_msg=f"等待 {format_engine_display(spec.engine_id, spec.internal_driver)} 真实加载就绪超时（未通过 /health 与 /v1/models 校验）。",
         )

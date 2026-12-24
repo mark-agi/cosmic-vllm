@@ -5,9 +5,9 @@ import { pathToFileURL } from "node:url";
 import { verifyFile, verifyMacPublisher, verifyWindowsPublisher } from "./update-trust";
 import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, shell, Tray } from "electron";
 import { ChildProcess, spawn, spawnSync } from "node:child_process";
-import { chmodSync, closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
-import { delimiter, dirname, join, resolve } from "node:path";
+import { basename, delimiter, dirname, join, resolve } from "node:path";
 
 const factoryName = () => /^zh(?:-|$)/i.test(app.getLocale()) ? "奇点工厂" : "Cosmic Factory";
 const APP_VERSION = app.getVersion();
@@ -24,8 +24,55 @@ if (process.platform === "linux" && process.env.APPIMAGE) {
   }
   app.enableSandbox();
 }
-// Keep the existing Electron data directory and login items across upgrades.
-app.setName("Cosmic vLLM");
+function migrateLegacyUserData(): void {
+  try {
+    const appData = app.getPath("appData");
+    const legacyDir = join(appData, "Cosmic vLLM");
+    const nextDir = join(appData, "Cosmic Factory");
+    if (!existsSync(legacyDir)) return;
+    if (!existsSync(nextDir)) {
+      try {
+        renameSync(legacyDir, nextDir);
+        return;
+      } catch {
+        try {
+          cpSync(legacyDir, nextDir, {
+            recursive: true,
+            force: false,
+            errorOnExist: false,
+            filter: (src) => !basename(src).startsWith("Singleton"),
+          });
+          return;
+        } catch {
+          // Last-resort zero-data-loss guarantee: keep existing Electron userData path intact.
+          app.setPath("userData", legacyDir);
+          return;
+        }
+      }
+    }
+    const keyItems = ["desktop-prefs.json", "Local Storage", "Session Storage", "Partitions", "Preferences"];
+    const nextHasData = keyItems.some((item) => existsSync(join(nextDir, item)));
+    if (!nextHasData) {
+      for (const item of keyItems) {
+        const src = join(legacyDir, item);
+        const dst = join(nextDir, item);
+        if (existsSync(src) && !existsSync(dst)) {
+          try {
+            cpSync(src, dst, { recursive: true, force: false, errorOnExist: false });
+          } catch {
+            /* ignore locked file */
+          }
+        }
+      }
+    }
+  } catch {
+    /* never block startup */
+  }
+}
+
+// Unify app identity to Cosmic Factory while preserving legacy Electron userData seamlessly.
+app.setName("Cosmic Factory");
+migrateLegacyUserData();
 if (process.platform === "win32") {
   app.setAppUserModelId("ai.cosmic.vllm");
 }
@@ -36,8 +83,11 @@ if (process.platform === "linux") {
 // On Windows & Linux workstations, disabling Electron GPU compositing prevents
 // CUDA inference (V100/3080/4070/4090/5090 high-VRAM allocations) from crashing
 // Chromium's GPU process into a permanent black window. Set COSMICVLLM_ENABLE_GPU_UI=1 to opt out.
-if ((process.platform === "win32" || process.platform === "linux") && process.env.COSMICVLLM_ENABLE_GPU_UI !== "1") {
+const USE_SOFTWARE_UI = (process.platform === "win32" || process.platform === "linux") && process.env.COSMICVLLM_ENABLE_GPU_UI !== "1";
+if (USE_SOFTWARE_UI) {
   app.disableHardwareAcceleration();
+  app.commandLine.appendSwitch("js-flags", "--max-old-space-size=384");
+  app.commandLine.appendSwitch("disable-gpu-shader-disk-cache");
 }
 
 // Single-instance guard: double-clicking the desktop shortcut focuses the open window
@@ -48,6 +98,8 @@ if (!gotSingleInstanceLock) {
 
 let splashWindow: BrowserWindow | null = null;
 let mainWindow: BrowserWindow | null = null;
+let loginWindow: BrowserWindow | null = null;
+let loginAuthSessionHooked = false;
 let tray: Tray | null = null;
 let backend: ChildProcess | null = null;
 let activeGatewayPort = DEFAULT_GATEWAY_PORT;
@@ -261,13 +313,215 @@ function createTray(): void {
   }
 }
 
+function openExternalSafe(url: string): void {
+  try {
+    const parsed = new URL(url);
+    if (!["http:", "https:"].includes(parsed.protocol) || parsed.username || parsed.password) return;
+    const href = parsed.href;
+    if (process.platform === "linux") {
+      // On Linux (especially Ubuntu Snap Firefox/Chromium), Electron's shell.openExternal
+      // inherits LD_LIBRARY_PATH / GIO_EXTRA_MODULES and resolves its Promise even when
+      // the spawned browser immediately crashes. Always launch /usr/bin/xdg-open with a
+      // sanitized environment first, falling back to shell.openExternal only if spawn fails.
+      const cleanEnv = { ...process.env };
+      delete cleanEnv.LD_LIBRARY_PATH;
+      delete cleanEnv.LD_PRELOAD;
+      delete cleanEnv.PYTHONHOME;
+      delete cleanEnv.PYTHONPATH;
+      delete cleanEnv.APPDIR;
+      delete cleanEnv.APPIMAGE;
+      delete cleanEnv.GIO_EXTRA_MODULES;
+      delete cleanEnv.GTK_PATH;
+      delete cleanEnv.QT_PLUGIN_PATH;
+      try {
+        if (existsSync("/usr/bin/xdg-open")) {
+          const child = spawn("/usr/bin/xdg-open", [href], {
+            env: cleanEnv,
+            detached: true,
+            stdio: "ignore",
+          });
+          child.on("error", () => {
+            void shell.openExternal(href).catch(() => {});
+          });
+          child.unref();
+          return;
+        }
+      } catch {
+        /* fallback below */
+      }
+    }
+    void shell.openExternal(href).catch(() => {});
+  } catch {
+    /* ignore malformed url */
+  }
+}
+
+const ALLOWED_OAUTH_POPUP_HOSTS = new Set([
+  "cosmicagi.cn",
+  "cosmicagi.online",
+  "xn--api-o99fw79b.com",
+  "cosmicapi.online",
+  "cosmicapi.cn",
+  "open.weixin.qq.com",
+  "github.com",
+  "api.github.com",
+]);
+
+function closeLoginWindow(): void {
+  if (loginWindow && !loginWindow.isDestroyed()) {
+    loginWindow.close();
+  }
+  loginWindow = null;
+}
+
+function openLoginWindow(targetUrl: string): void {
+  const cleanUa = (app.userAgentFallback || "")
+    .replace(/\s*Electron\/\S+/g, "")
+    .replace(/\s*Cosmic[^/\s]*\/\S+/g, "")
+    .trim();
+
+  if (loginWindow && !loginWindow.isDestroyed()) {
+    if (loginWindow.isMinimized()) loginWindow.restore();
+    loginWindow.show();
+    loginWindow.focus();
+    loginWindow.moveTop();
+    void loginWindow.loadURL(targetUrl, cleanUa ? { userAgent: cleanUa } : undefined).catch(() => {});
+    return;
+  }
+
+  const win = new BrowserWindow({
+    width: 520,
+    height: 740,
+    minWidth: 420,
+    minHeight: 560,
+    parent: mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined,
+    modal: false,
+    show: true,
+    center: true,
+    title: "登录 Cosmic Factory",
+    icon: resolveAppIcon(),
+    autoHideMenuBar: true,
+    backgroundColor: "#FFFFFF",
+    webPreferences: {
+      partition: "persist:cosmic-auth",
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+    },
+  });
+  loginWindow = win;
+
+  win.show();
+  win.focus();
+  win.moveTop();
+  win.once("ready-to-show", () => {
+    if (!win.isDestroyed()) {
+      win.show();
+      win.focus();
+      win.moveTop();
+    }
+  });
+
+  if (!loginAuthSessionHooked) {
+    loginAuthSessionHooked = true;
+    win.webContents.session.webRequest.onCompleted({ urls: ["http://127.0.0.1/*"] }, (details) => {
+      if (
+        loginWindow &&
+        !loginWindow.isDestroyed() &&
+        details.webContentsId === loginWindow.webContents.id &&
+        details.url.startsWith(`http://127.0.0.1:${activeGatewayPort}/callback`) &&
+        details.statusCode >= 200 &&
+        details.statusCode < 400
+      ) {
+        const ref = loginWindow;
+        setTimeout(() => {
+          if (ref && !ref.isDestroyed()) ref.close();
+          showMainWindow();
+        }, 650);
+      }
+    });
+  }
+
+  win.webContents.setWindowOpenHandler(({ url }) => {
+    try {
+      const parsed = new URL(url);
+      if (!["http:", "https:"].includes(parsed.protocol) || parsed.username || parsed.password) {
+        return { action: "deny" };
+      }
+      const isPolicyPage = /^\/(terms|privacy)\b/i.test(parsed.pathname);
+      if (ALLOWED_OAUTH_POPUP_HOSTS.has(parsed.hostname) && !isPolicyPage) {
+        return {
+          action: "allow",
+          overrideBrowserWindowOptions: {
+            width: 520,
+            height: 700,
+            parent: !win.isDestroyed() ? win : undefined,
+            autoHideMenuBar: true,
+            backgroundColor: "#FFFFFF",
+            webPreferences: {
+              partition: "persist:cosmic-auth",
+              contextIsolation: true,
+              nodeIntegration: false,
+              sandbox: true,
+            },
+          },
+        };
+      }
+      // Google OAuth (accounts.google.com) and external links open in system browser
+      openExternalSafe(parsed.href);
+    } catch {
+      /* ignore malformed popup URL */
+    }
+    return { action: "deny" };
+  });
+
+  win.webContents.on("did-fail-load", (_event, errorCode, errorDescription, validatedURL, isMainFrame) => {
+    // Ignore ERR_ABORTED (-3) caused by normal OAuth JS/HTTP redirects
+    if (!isMainFrame || errorCode === -3 || win.isDestroyed()) return;
+    if (validatedURL.startsWith("data:")) return;
+    const safeDesc = String(errorDescription || `Error ${errorCode}`).replace(/[<>&"]/g, "");
+    const fallbackHtml = `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>登录页面加载失败</title>
+<body style="margin:0;display:grid;place-items:center;min-height:100vh;padding:28px;background:#faf9f5;color:#191815;font:14px/1.6 -apple-system,PingFang SC,Microsoft YaHei UI,sans-serif;text-align:center;">
+<div style="max-width:360px">
+  <h2 style="margin:0 0 8px;font-size:19px">无法加载登录页面</h2>
+  <p style="margin:0 0 18px;color:#666259">请检查网络或代理设置后重试，也可以返回奇点工厂主窗口点击「在默认浏览器中打开」。</p>
+  <p style="margin:0 0 18px;font-size:12px;color:#9b352a;font-family:monospace">${safeDesc}</p>
+  <button onclick="location.href=${JSON.stringify(targetUrl)}" style="padding:10px 22px;border:0;border-radius:999px;background:#191815;color:#fff;font-size:14px;cursor:pointer">重试加载</button>
+</div></body></html>`;
+    void win.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(fallbackHtml)}`).catch(() => {});
+  });
+
+  win.on("closed", () => {
+    if (loginWindow === win) loginWindow = null;
+  });
+
+  void win.loadURL(targetUrl, cleanUa ? { userAgent: cleanUa } : undefined).catch(() => {});
+}
+
 function registerDesktopIpc(): void {
-  ipcMain.handle("cosmic:open-login", async (event, url: string) => {
+  ipcMain.handle("cosmic:open-external", async (_event, url: string) => {
+    openExternalSafe(url);
+  });
+
+  ipcMain.handle("cosmic:open-login", async (event, url: string, mode?: "window" | "external") => {
     const frame = event.senderFrame;
     const trusted = () => !!frame && !!mainWindow && !mainWindow.isDestroyed() &&
       event.sender === mainWindow.webContents && frame === mainWindow.webContents.mainFrame;
     const target = await authorizeDesktopLogin(url, activeGatewayPort, trusted);
-    await shell.openExternal(target);
+    if (mode === "external") {
+      if (process.platform === "linux") {
+        openExternalSafe(target);
+      } else {
+        await shell.openExternal(target);
+      }
+      return;
+    }
+    openLoginWindow(target);
+  });
+
+  ipcMain.removeHandler("cosmic:close-login-window");
+  ipcMain.handle("cosmic:close-login-window", () => {
+    closeLoginWindow();
   });
 
   ipcMain.removeHandler("cosmic:get-desktop-prefs");
@@ -326,7 +580,9 @@ function registerDesktopIpc(): void {
 
       const lower = target.toLowerCase();
       const status = await fetch(`http://127.0.0.1:${activeGatewayPort}/api/app/update-status`, {
-        redirect: "error", signal: AbortSignal.timeout(5000),
+        headers: { "Sec-Cosmic-Desktop": desktopHeader },
+        redirect: "error",
+        signal: AbortSignal.timeout(5000),
       });
       if (!status.ok) throw new Error("无法复核下载状态");
       const verified = await status.json() as {
@@ -373,8 +629,13 @@ cleanup() {
 trap cleanup EXIT
 [ "$(shasum -a 256 "$DMG" | cut -d ' ' -f1)" = "$EXPECTED" ] || exit 4
 hdiutil attach "$DMG" -mountpoint "$MNT" -noautoopen -nobrowse -readonly >/dev/null
-SRC="$MNT/Cosmic vLLM.app"
-[ -d "$SRC" ] && [ ! -L "$SRC" ] || exit 2
+if [ -d "$MNT/Cosmic Factory.app" ] && [ ! -L "$MNT/Cosmic Factory.app" ]; then
+  SRC="$MNT/Cosmic Factory.app"
+elif [ -d "$MNT/Cosmic vLLM.app" ] && [ ! -L "$MNT/Cosmic vLLM.app" ]; then
+  SRC="$MNT/Cosmic vLLM.app"
+else
+  exit 2
+fi
 codesign --verify --strict --deep -R "$REQ" "$SRC"
 spctl --assess --type execute "$SRC"
 i=0
@@ -401,7 +662,7 @@ rmdir "$STAGE"
           isQuitting = true;
           stopBackend();
           app.releaseSingleInstanceLock();
-          const child = spawn("/bin/sh", ["-c", helperScript, "cosmicvllm-updater", String(process.pid), target, appBundle, requirement + ' and identifier "ai.cosmic.vllm"', verified.sha256], {
+          const child = spawn("/bin/sh", ["-c", helperScript, "cosmicvllm-updater", String(process.pid), target, appBundle, requirement + ' and (identifier "ai.cosmic.factory" or identifier "ai.cosmic.vllm")', verified.sha256], {
             detached: true,
             stdio: "ignore",
           });
@@ -435,8 +696,18 @@ rmdir "$STAGE"
         if (lower.endsWith(".deb")) {
           const checkPkexec = spawnSync("which", ["pkexec"], { encoding: "utf-8" });
           if (checkPkexec.status === 0) {
-            const res = spawnSync("pkexec", ["apt-get", "install", "-y", target], { encoding: "utf-8" });
-            if (res.status === 0) {
+            const pkCode = await new Promise<number | null>((resolveCode) => {
+              try {
+                const proc = spawn("pkexec", ["apt-get", "install", "-y", target], {
+                  stdio: "ignore",
+                });
+                proc.on("error", () => resolveCode(-1));
+                proc.on("close", (code) => resolveCode(code));
+              } catch {
+                resolveCode(-1);
+              }
+            });
+            if (pkCode === 0) {
               isQuitting = true;
               stopBackend();
               app.releaseSingleInstanceLock();
@@ -444,13 +715,21 @@ rmdir "$STAGE"
               app.quit();
               return { ok: true, mode: "inplace-relaunch" };
             }
+            if (pkCode === 126) {
+              return { ok: false, error: "已取消系统授权，更新未安装。" };
+            }
           }
         }
       }
 
       if (process.platform !== "linux" || !lower.endsWith(".deb")) throw new Error("更新文件与本机平台不匹配");
       const errMsg = await shell.openPath(target);
-      if (errMsg) return { ok: false, error: errMsg };
+      if (errMsg) {
+        return {
+          ok: false,
+          error: `${errMsg}。你也可以在终端执行：sudo apt-get install -y "${target}"`,
+        };
+      }
       return { ok: true, mode: "external-open" };
     } catch (e) {
       return { ok: false, error: e instanceof Error ? e.message : String(e) };
@@ -553,12 +832,12 @@ function createSplashWindow(): void {
     width: 420,
     height: 256,
     frame: false,
-    transparent: process.platform !== "linux",
+    transparent: process.platform === "darwin",
     resizable: false,
     movable: true,
     center: true,
     show: false,
-    backgroundColor: process.platform === "linux" ? "#F5F5F7" : "#00000000",
+    backgroundColor: process.platform === "darwin" ? "#00000000" : "#F5F5F7",
     icon: resolveAppIcon(),
     skipTaskbar: false,
     webPreferences: {
@@ -1055,7 +1334,13 @@ function createWindow(port: number): void {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
-      additionalArguments: [`--cosmic-api=http://127.0.0.1:${port}`, `--cosmic-language=${app.getPreferredSystemLanguages()[0] || app.getLocale()}`],
+      backgroundThrottling: true,
+      spellcheck: false,
+      additionalArguments: [
+        `--cosmic-api=http://127.0.0.1:${port}`,
+        `--cosmic-language=${app.getPreferredSystemLanguages()[0] || app.getLocale()}`,
+        `--cosmic-software-ui=${USE_SOFTWARE_UI ? "1" : "0"}`,
+      ],
     },
   });
 
@@ -1116,7 +1401,7 @@ function createWindow(port: number): void {
         (["cosmicapi.online", "xn--api-o99fw79b.com", "cosmicapi.cn"].includes(t.hostname) &&
          (t.pathname === "/sign-in" || t.pathname.includes("/desktop-auth/")));
       if (!login && !t.username && !t.password && ["http:", "https:"].includes(t.protocol)) {
-        void shell.openExternal(t.href);
+        openExternalSafe(t.href);
       }
     } catch { /* Malformed popup. */ }
     return { action: "deny" };
@@ -1168,6 +1453,7 @@ function createWindow(port: number): void {
     void mainWindow.loadFile(join(__dirname, "..", "renderer", "index.html"));
   }
   mainWindow.on("closed", () => {
+    closeLoginWindow();
     mainWindow = null;
     refreshTrayMenu();
   });
@@ -1226,6 +1512,7 @@ if (gotSingleInstanceLock) {
   });
   app.on("before-quit", () => {
     isQuitting = true;
+    closeLoginWindow();
     stopBackend();
   });
   app.on("will-quit", () => {

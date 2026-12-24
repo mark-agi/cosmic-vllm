@@ -42,8 +42,8 @@ def test_concrete_kt_request_cannot_launch_a_different_program(rig, platform, al
     monkeypatch.setenv("COSMICVLLM_EDITION", platform)
     model = dict(Q36, format="mlx") if platform == "macos" else Q36
     plan = a.preview_load_plan(model, cfg, {}, engine_override=alias)
-    assert not plan["available"] and not plan["backend_driver"] and "KTransformers" in plan["launch_error"]
-    with pytest.raises(RuntimeError, match="KTransformers"):
+    assert not plan["available"] and not plan["backend_driver"] and "Cosmic 压缩引擎" in plan["launch_error"]
+    with pytest.raises(RuntimeError, match="Cosmic 压缩引擎"):
         a.resolve_launch_spec(model, cfg, 18088, engine_override=alias)
 
 
@@ -101,7 +101,7 @@ def test_incompatible_model_hides_estimates_and_explains_auto_choice(rig):
     dense = dict(Q36, architecture="qwen35", name="Qwen3.6-27B", is_moe=False)
     plan = a.preview_load_plan(dense, cfg, {}, mode="memory_tier")
     assert plan["available"] and plan["backend_driver"] == "native_cuda_core"
-    assert "GGUF" in plan["fallback_reason"]
+    assert "Cosmic 原生推理核" in plan["fallback_reason"]
     for tier in ("cosmic_universe", "cosmic_compress"):
         row = plan["mode_estimates"][tier]
         assert not row["available"] and row["backend_driver"] is None and row["launch_error"]
@@ -154,7 +154,7 @@ def test_strata_drafting_switch_is_auto_or_off(rig):
         assert options["drafting_request"] == ("auto" if enabled else "off")
         assert spec.command[spec.command.index("--drafting")+1] == options["drafting_request"]
         assert "KV 由引擎管理" in options["plan_summary"]
-        assert options["actual_backend"] == "Strata"
+        assert options["actual_backend"] == "Cosmic 均衡引擎"
 
 
 @pytest.mark.parametrize("separator", ["-", " ", "_"])

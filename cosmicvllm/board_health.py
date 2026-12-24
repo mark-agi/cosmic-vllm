@@ -158,6 +158,22 @@ def _sensors(kind: re.Pattern) -> tuple[int, int, int, int | None]:
     return alarms, checked, missing, peak
 
 
+def _linux_edac() -> tuple[int, int, int]:
+    """Read kernel EDAC memory-controller ECC error counters (world-readable sysfs)."""
+    mcs = list(_entries(_SYS / "devices/system/edac/mc", r"mc[0-9]+", limit=16))
+    if not mcs:
+        return 0, 0, 0
+    ce = ue = 0
+    for mc in mcs:
+        c_txt = _read(mc / "ce_count")
+        u_txt = _read(mc / "ue_count")
+        if c_txt.isdigit():
+            ce += int(c_txt)
+        if u_txt.isdigit():
+            ue += int(u_txt)
+    return len(mcs), ce, ue
+
+
 def _linux_board() -> dict:
     dmi = _SYS / "class/dmi/id"
     fields = {"制造商": _read(dmi / "board_vendor"), "主板型号": _read(dmi / "board_name"),
@@ -165,6 +181,15 @@ def _linux_board() -> dict:
     alarms, checked, missing, _ = _sensors(_BOARD)
     if checked:
         fields["告警信号"] = f"{alarms} / {checked}"
+    mc_count, edac_ce, edac_ue = _linux_edac()
+    if mc_count:
+        fields["ECC 纠错"] = f"可纠正 {edac_ce} / 不可纠正 {edac_ue}"
+    if edac_ue > 0:
+        return _report("failed", "检测到不可纠正内存 ECC 错误", fields,
+                       "系统内存控制器记录到不可纠正硬件错误（UE），可能导致随机重启或崩溃，请尽快排查并更换异常内存条。")
+    if edac_ce >= 50:
+        return _report("warning", "检测到大量可纠正内存 ECC 错误", fields,
+                       "内存条出现持续可纠正 ECC 错误，存在老化或接触不良风险，建议停机重新插拔或更换。")
     if alarms:
         return _report("warning", "主板监控芯片有告警", fields, "请在固件监控页复查温度、风扇和供电。")
     if checked and not missing:
@@ -243,3 +268,107 @@ def board_check() -> dict:
 
 def disk_health() -> dict:
     return read_health()["disk"]
+
+
+_FATAL_XID_CODES = frozenset({31, 43, 45, 48, 61, 62, 63, 64, 68, 69, 74, 79, 92, 94, 95, 119, 120})
+_XID_RE = re.compile(r"NVRM:\s*Xid\s*\([^)]*\):\s*(\d+)")
+
+
+def read_xid_errors() -> dict:
+    """Read recent Linux kernel NVIDIA Xid error codes without leaking raw log text."""
+    if platform.system() != "Linux":
+        return {"available": False, "xids": [], "fatal_xids": [], "count": 0}
+    env = {"PATH": "/usr/bin:/bin", "LC_ALL": "C"}
+    text = ""
+    available = False
+    for cmd in (
+        ["/usr/bin/journalctl", "-k", "-n", "120", "--no-pager", "-q"],
+        ["/bin/dmesg", "-T"],
+        ["/usr/bin/dmesg"],
+    ):
+        if not os.path.isfile(cmd[0]):
+            continue
+        try:
+            proc = subprocess.run(
+                cmd,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                errors="replace",
+                timeout=2.5,
+            )
+            if proc.returncode == 0:
+                text = proc.stdout
+                available = True
+                break
+        except (OSError, subprocess.SubprocessError):
+            continue
+    if not available:
+        return {"available": False, "xids": [], "fatal_xids": [], "count": 0}
+    xids = [int(m.group(1)) for m in _XID_RE.finditer(text)]
+    fatal = [code for code in xids if code in _FATAL_XID_CODES]
+    return {"available": True, "xids": xids, "fatal_xids": fatal, "count": len(xids)}
+
+
+_WHEA_PS = r"""
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$events = @()
+try {
+    $events = @(Get-CimInstance -Query "SELECT RecordNumber, Message, TimeGenerated FROM Win32_NTLogEvent WHERE Logfile='System' AND SourceName='Microsoft-Windows-WHEA-Logger'" |
+        Sort-Object -Property RecordNumber -Descending |
+        Select-Object -First 64 RecordNumber, TimeGenerated, @{N='IsGpu';E={ ($_.Message -match 'PCI|NVIDIA|GPU|Display') }})
+} catch {
+    try {
+        $events = @(Get-WinEvent -FilterHashtable @{LogName='System'; ProviderName='Microsoft-Windows-WHEA-Logger'} -MaxEvents 64 -ErrorAction Stop |
+            Select-Object @{N='RecordNumber';E={$_.RecordId}}, @{N='TimeGenerated';E={$_.TimeCreated}}, @{N='IsGpu';E={ ($_.Message -match 'PCI|NVIDIA|GPU|Display') }})
+    } catch {}
+}
+@{ count = $events.Count; pci_gpu_count = @($events | Where-Object { $_.IsGpu }).Count; records = @($events | ForEach-Object { [int64]$_.RecordNumber }) } | ConvertTo-Json -Compress -Depth 2
+"""
+
+
+def read_whea_status() -> dict:
+    """Read Windows WHEA hardware error event counts via PowerShell CIM/EventLog."""
+    if platform.system() != "Windows":
+        return {"available": False, "count": 0, "pci_gpu_count": 0, "records": []}
+    exe = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    try:
+        proc = subprocess.run(
+            [str(exe), "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", _WHEA_PS],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=4,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if proc.returncode != 0 or len(proc.stdout) > 65536:
+            return {"available": False, "count": 0, "pci_gpu_count": 0, "records": []}
+        doc = json.loads(proc.stdout.decode("utf-8-sig"))
+        if not isinstance(doc, dict):
+            return {"available": False, "count": 0, "pci_gpu_count": 0, "records": []}
+        recs = [int(x) for x in (doc.get("records") or []) if isinstance(x, (int, float))]
+        return {
+            "available": True,
+            "count": int(doc.get("count") or 0),
+            "pci_gpu_count": int(doc.get("pci_gpu_count") or 0),
+            "records": recs,
+        }
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return {"available": False, "count": 0, "pci_gpu_count": 0, "records": []}
+
+
+def diff_whea_events(before: dict, after: dict) -> int:
+    """Count newly observed WHEA events using RecordNumber set diff (falling back to count diff if unrecorded)."""
+    if not isinstance(before, dict) or not isinstance(after, dict):
+        return 0
+    if not (before.get("available") and after.get("available")):
+        return 0
+    b_recs = before.get("records")
+    a_recs = after.get("records")
+    if isinstance(b_recs, list) and isinstance(a_recs, list):
+        return len(set(a_recs) - set(b_recs))
+    return max(0, int(after.get("count") or 0) - int(before.get("count") or 0))

@@ -123,7 +123,9 @@ export const DeveloperView: React.FC<Props> = ({
       });
     };
     poll();
-    const t = window.setInterval(poll, 1600);
+    const t = window.setInterval(() => {
+      if (!document.hidden) poll();
+    }, 4000);
     return () => window.clearInterval(t);
   }, []);
 
@@ -259,7 +261,7 @@ export const DeveloperView: React.FC<Props> = ({
   const unifiedRam = live?.hardware?.gpus?.some(gpu => gpu.unified_memory) ? live.hardware.ram : undefined;
   const { api: activeApiUrl, dashboard, listener } = gatewayAddresses(tunnel);
   const activeBaseUrl = activeApiUrl.replace(/\/v1$/, "");
-  const modelId = runtime?.served_model_id || runtime?.model?.name || models[0]?.name || "cosmic-vllm-model";
+  const modelId = runtime?.served_model_id || runtime?.model?.name || models[0]?.name || "cosmic-factory-model";
   const makeSnippets = (keyText: string): Record<SnippetTab, { label: string; code: string }> => ({
     curl: {
       label: "cURL",
@@ -529,7 +531,7 @@ MODEL=${modelId}`,
                 {unifiedRam && Number.isFinite(unifiedRam.used_gib) && Number.isFinite(unifiedRam.total_gib)
                   ? `${unifiedRam.used_gib.toFixed(1)} / ${unifiedRam.total_gib.toFixed(0)}G`
                   : live?.hardware?.gpus?.length
-                  ? `${(live.hardware.gpus.reduce((m, g) => m + g.vram_used_mib, 0) / 1024).toFixed(1)} / ${live.hardware.total_vram_gib.toFixed(0)}G`
+                  ? `${(live.hardware.gpus.reduce((m, g) => m + (g.vram_used_mib || 0), 0) / 1024).toFixed(1)} / ${(live.hardware.total_vram_gib ?? 0).toFixed(0)}G`
                   : "--"}
               </div>
             </div>
@@ -874,7 +876,7 @@ MODEL=${modelId}`,
                   </button>
                 ))}
               </div>
-              <button type="button" className="btn btn-sm btn-primary" onClick={() => copyText("snip", makeSnippets(apiKey.trim() || "sk-cvllm-local")[snippetTab].code)}>
+              <button type="button" className="btn btn-sm btn-primary" onClick={() => copyText("snip", makeSnippets(apiKey.trim() || "sk-cosmic-local")[snippetTab].code)}>
                 {copiedId === "snip" ? <IconCheck size={13} /> : <IconCopy size={13} />}
                 {copiedId === "snip" ? "已复制" : apiKey.trim() ? "复制（含密钥）" : "复制"}
               </button>
